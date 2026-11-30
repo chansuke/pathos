@@ -20,7 +20,9 @@ use pathos_core::{
 pub use pathos_dsp::{FREQUENCIES, Frame};
 use pathos_dsp::{Tone, Triangle};
 
-pub use crate::audio::{Assets, Audio, AudioCache, AudioError, AudioProblem, Samples, find};
+pub use crate::audio::{
+    Assets, Audio, AudioCache, AudioError, AudioProblem, Samples, at_rate, find,
+};
 use crate::track::{Frozen, Note};
 pub use crate::track::{Track, TrackState};
 

@@ -12,8 +12,10 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use pathos_assets::{Asset, AssetFolder, AssetProblem, Channels, PluginState, StateProblem};
-use pathos_core::{AssetRef, Command, Document, Edit, Reference};
-use pathos_folder::{FolderError, check, copy, freeze, load_assets, load_audio, set_state};
+use pathos_core::{AssetRef, Command, ContentHash, Document, Edit, Reference};
+use pathos_folder::{
+    FolderError, check, copy, freeze, load_assets, load_audio, load_state, set_state,
+};
 use pathos_render::{Assets, Audio, AudioError, AudioProblem, Samples};
 
 /// A directory of its own for each test, removed when it is dropped.
@@ -73,6 +75,13 @@ fn state(bytes: &[u8]) -> PluginState {
 
 fn reference(command: Command) -> Reference {
     Edit::Apply(command).reference().unwrap()
+}
+
+fn state_hash(state: &PluginState) -> ContentHash {
+    match reference(set_state(0, state)) {
+        Reference::State(hash) => hash,
+        other => panic!("{other:?}"),
+    }
 }
 
 fn asset_ref(asset: &Asset) -> AssetRef {
@@ -343,6 +352,27 @@ fn a_copy_that_fails_half_way_leaves_no_part_of_a_file() {
 
 /// The audio of an asset has its rate, its channels and its samples, and is
 /// checked like everything else.
+#[test]
+fn a_plugin_state_is_checked_and_loaded_even_if_it_is_empty() {
+    let scratch = Scratch::new("state");
+    let folder = scratch.folder("song.pathos");
+    let unsaved = load_state(None, state_hash(&state(b"one")));
+    assert!(matches!(unsaved, Err(FolderError::Unsaved)), "{unsaved:?}");
+    for bytes in [&b"one"[..], b""] {
+        let state = state(bytes);
+        let load = || load_state(Some(&folder), state_hash(&state));
+        let problem = |result| match result {
+            Err(FolderError::State(error)) => error.problem,
+            other => panic!("{other:?}"),
+        };
+        assert!(matches!(problem(load()), StateProblem::Missing));
+        folder.store_state(&state).unwrap();
+        assert_eq!(load().unwrap(), state);
+        fs::write(folder.state_file(state.id()), b"other").unwrap();
+        assert!(matches!(problem(load()), StateProblem::Changed));
+    }
+}
+
 #[test]
 fn the_audio_of_an_asset_is_checked_and_loaded() {
     let scratch = Scratch::new("audio");
