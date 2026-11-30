@@ -5,6 +5,7 @@
 //! came from.
 
 mod asset;
+mod flac;
 mod id;
 mod import;
 mod wav;

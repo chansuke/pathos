@@ -5,16 +5,16 @@ use std::fs::File;
 use std::io::{self, BufReader, Read};
 use std::path::Path;
 
-use crate::{Asset, InvalidAsset, wav};
+use crate::{Asset, InvalidAsset, flac, wav};
 
-/// Reads the audio of a WAV file, with one or two channels.
+/// Reads the audio of a WAV or FLAC file, with one or two channels.
 ///
 /// The first bytes of the file tell its format, not its name. WAV files hold
-/// integers of 8, 16, 24 or 32 bits or floats of 32 bits. The file is read to
-/// its end, and memory is only taken for samples that are in it, not for a
-/// length that it states.
+/// integers of 8, 16, 24 or 32 bits or floats of 32 bits, and FLAC files
+/// integers of up to 24 bits. The file is read to its end, and memory is only
+/// taken for samples that are in it, not for a length that it states.
 ///
-/// Integers become floats in the same way for every format: an integer of
+/// Integers become floats in the same way for both formats: an integer of
 /// `n` bits is divided by 2^(n-1), so the result is from -1 up to, but not
 /// including, 1. Up to 24 bits this is exact. An integer of 32 bits is
 /// rounded to the nearest `f32`, or to the even one of two that are as near,
@@ -24,7 +24,7 @@ pub fn import(path: &Path) -> Result<Asset, ImportError> {
 }
 
 /// Reads the audio of the bytes of a file, as [`import`] does.
-pub fn decode(file: impl Read) -> Result<Asset, ImportError> {
+pub fn decode(file: impl Read + Send + Sync) -> Result<Asset, ImportError> {
     let mut file = BufReader::new(file);
     let mut start = Vec::new();
     file.by_ref().take(4).read_to_end(&mut start)?;
@@ -32,8 +32,9 @@ pub fn decode(file: impl Read) -> Result<Asset, ImportError> {
     let file = start.as_slice().chain(file);
     match format.as_slice() {
         b"RIFF" => wav::read(file),
+        b"fLaC" => flac::read(file),
         _ => Err(ImportError::Unsupported(
-            "only WAV files can be imported".to_string(),
+            "only WAV and FLAC files can be imported".to_string(),
         )),
     }
 }
