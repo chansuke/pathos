@@ -68,6 +68,14 @@ is deleted, because an undo may bring the clip back; removing assets that no
 line of the file names is left for later. The commands for audio clips and
 for a sampler are later decisions, which change the model first.
 
+No command names an asset until then, and the first one is the freeze of
+ADR 41. So the parts of this decision come at two times. First come the parts
+that need no command: a crate, `pathos-assets`, with the asset, its hash, the
+import, the folder and the check of what a project refers to, and the
+resampler in `pathos-dsp`. The parts that need a command come with the freeze:
+a project file that names assets, the check before its first line is applied,
+and assets as an argument of the render.
+
 ### Consequences
 
 * Good, because the render is a function of the project file and the assets
@@ -86,10 +94,22 @@ for a sampler are later decisions, which change the model first.
 
 ### Confirmation
 
-* A test imports the same audio from two file formats and expects one hash.
-* Tests of loading expect a failure that names the asset when its file is
-  missing, when a sample was changed, and when the command states another
-  length.
+With `pathos-assets` and the resampler:
+
+* A test imports the same audio from WAV and from FLAC, mono and stereo, at
+  each number of bits that both can hold, and expects one hash.
+* A test compares the hashes of known assets with stored ones, and another
+  test does so for resampled audio. CI runs both on the three platforms.
+* A property test stores generated assets in a folder, loads them and expects
+  the same bits and the same hash.
+* Tests of the check of a folder expect a failure that names the asset when
+  its file is missing, when a sample was changed, and when a reference states
+  another length, sample rate or number of channels.
+
+With the freeze of ADR 41, whose command is the first to name an asset:
+
+* Tests of loading a project expect the same failures, and that nothing is
+  opened.
 * A property test saves and loads a generated project with assets and expects
   an equal history.
 * The hash test of `pathos-render` gains a scenario with an asset at another
