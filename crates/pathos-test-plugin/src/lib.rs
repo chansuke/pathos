@@ -263,9 +263,7 @@ pub struct TestEntry(PluginFactoryWrapper<Factory>);
 
 impl Entry for TestEntry {
     fn new(_plugin_path: Option<&CStr>) -> Result<Self, EntryLoadError> {
-        let descriptors = LAYOUTS
-            .iter()
-            .map(|layout| PluginDescriptor::new(layout.id, NAME));
+        let descriptors = const { &LAYOUTS }.iter().map(descriptor);
         Ok(Self(PluginFactoryWrapper::new(Factory(
             descriptors.collect(),
         ))))
@@ -276,8 +274,23 @@ impl Entry for TestEntry {
     }
 }
 
+/// It lives as long as the process, as the file does.
+fn descriptor(layout: &Layout) -> &'static PluginDescriptor {
+    let features = layout.features.unwrap_or_default().iter().copied();
+    let descriptor = PluginDescriptor::new(layout.id, NAME).with_features(features);
+    let descriptor: &PluginDescriptor = Box::leak(Box::new(descriptor));
+    if layout.features.is_some() {
+        return descriptor;
+    }
+    let mut raw = *descriptor.as_raw();
+    raw.features = std::ptr::null();
+    // SAFETY: the list of features may be null. All other fields are those of
+    // a descriptor that is never freed, and neither is this one.
+    unsafe { PluginDescriptor::from_raw(Box::leak(Box::new(raw))) }
+}
+
 /// The descriptors, in the order of [`LAYOUTS`].
-struct Factory(Vec<PluginDescriptor>);
+struct Factory(Vec<&'static PluginDescriptor>);
 
 impl PluginFactoryImpl for Factory {
     fn plugin_count(&self) -> u32 {
@@ -285,7 +298,7 @@ impl PluginFactoryImpl for Factory {
     }
 
     fn plugin_descriptor(&self, index: u32) -> Option<&PluginDescriptor> {
-        self.0.get(index as usize)
+        self.0.get(index as usize).copied()
     }
 
     fn create_plugin<'a>(

@@ -19,7 +19,9 @@ use pathos_plugin_ipc::block::{Event, EventKind, Frame, Transport};
 use pathos_plugin_ipc::message::VERSION;
 use pathos_plugin_ipc::ring::{NotSent, SLOTS, Taken};
 use pathos_plugin_ipc::wait::{Cancel, Deadline};
-use pathos_test_plugin::ports::{LAYOUTS, REAL_TIME_ONLY, REFUSES_OFFLINE};
+use pathos_test_plugin::ports::{
+    EFFECT, LAYOUTS, MONO_MAIN, NO_FLAG, OUTPUTS, REAL_TIME_ONLY, REFUSES_OFFLINE,
+};
 use pathos_test_plugin::{
     CALLBACKS, DEFAULT_GAIN, FAULT, FAULT_CRASH, FAULT_FAILED, FAULT_HANG, FAULT_LATE,
     FAULT_NOT_FINITE, GAIN, ID, LATENCY, NAME, OFFLINE, sample,
@@ -281,6 +283,13 @@ fn the_plugins_of_a_file_are_listed_and_bad_files_are_errors() {
     let expected: Vec<_> = LAYOUTS.iter().map(|layout| (layout.id, NAME)).collect();
     assert_eq!(found, expected);
     assert_eq!(found[0], (ID, NAME));
+    // These have no list of features, an empty one, features with other
+    // names that hold the word, and another feature.
+    let others = [OUTPUTS, NO_FLAG, MONO_MAIN, EFFECT];
+    for plugin in &plugins {
+        let expected = !others.contains(&&plugin.id[..]);
+        assert_eq!(plugin.instrument, expected, "{}", plugin.id);
+    }
 
     let not_a_plugin = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
     for file in [Path::new("/nonexistent/a.clap"), &not_a_plugin] {

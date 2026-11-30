@@ -6,6 +6,7 @@ use std::ffi::CStr;
 use clack_extensions::audio_ports::{
     AudioPortFlags, AudioPortInfo, AudioPortInfoWriter, AudioPortType,
 };
+use clack_plugin::plugin::features::{AUDIO_EFFECT, INSTRUMENT, STEREO as STEREO_FEATURE};
 use clack_plugin::prelude::*;
 
 #[derive(Clone, Copy)]
@@ -50,6 +51,8 @@ pub enum Offline {
 /// What one plugin of the file has.
 pub struct Layout {
     pub id: &'static str,
+    /// The list of features, or `None` if the plugin has no list.
+    pub features: Option<&'static [&'static CStr]>,
     pub inputs: &'static [Port],
     pub outputs: &'static [Port],
     /// The output with the flag for the main one.
@@ -99,6 +102,7 @@ impl Layout {
 
 const DEFAULT: Layout = Layout {
     id: crate::ID,
+    features: Some(&[INSTRUMENT]),
     inputs: &[],
     outputs: &[STEREO],
     flagged: Some(0),
@@ -159,11 +163,13 @@ pub const LAYOUTS: [Layout; 26] = [
     DEFAULT,
     Layout {
         id: OUTPUTS,
+        features: None,
         outputs: &[STEREO, STEREO, MONO],
         ..DEFAULT
     },
     Layout {
         id: ONE_INPUT,
+        features: Some(&[STEREO_FEATURE, INSTRUMENT]),
         inputs: &[STEREO],
         ..DEFAULT
     },
@@ -182,12 +188,14 @@ pub const LAYOUTS: [Layout; 26] = [
     },
     Layout {
         id: NO_FLAG,
+        features: Some(&[]),
         outputs: &[port(2), MONO],
         flagged: None,
         ..DEFAULT
     },
     Layout {
         id: MONO_MAIN,
+        features: Some(&[c"instruments", c"an instrument"]),
         outputs: &[MONO, STEREO],
         ..DEFAULT
     },
@@ -282,6 +290,7 @@ pub const LAYOUTS: [Layout; 26] = [
     },
     Layout {
         id: EFFECT,
+        features: Some(&[AUDIO_EFFECT]),
         inputs: &[STEREO],
         takes_notes: false,
         ..DEFAULT

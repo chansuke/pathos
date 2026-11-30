@@ -15,6 +15,7 @@ use clack_extensions::note_ports::{NoteDialect, NotePortInfoBuffer, PluginNotePo
 use clack_extensions::params::{ParamInfoBuffer, PluginParams};
 use clack_extensions::render::{PluginRender, RenderMode};
 use clack_extensions::state::PluginState;
+use clack_host::plugin::features::INSTRUMENT;
 use clack_host::prelude::*;
 use pathos_plugin_ipc::message::{
     Activation, MAX_BODY, MAX_ITEMS, MAX_TEXT, Mode, Parameter, PluginInfo, Reply,
@@ -71,6 +72,7 @@ pub fn list(file: &Path) -> Result<Vec<PluginInfo>, Failure> {
         (!id.is_empty() && id.len() <= MAX_TEXT).then(|| PluginInfo {
             id: id.to_owned(),
             name: text(descriptor.name().unwrap_or_default().to_bytes()),
+            instrument: descriptor.features().any(|feature| feature == INSTRUMENT),
         })
     });
     Ok(plugins.take(MAX_ITEMS).collect())
