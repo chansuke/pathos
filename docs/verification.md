@@ -9,7 +9,7 @@ lists the items below that the change triggers.
 |---|---|
 | `scripts/verify quick [--staged]` | `cargo fmt`, `cargo clippy`, `cargo deny`, the tests of every crate but the core, and `scripts/check-escape-hatches.sh` on the lines added since `origin/main` (or staged lines with `--staged`); the pre-commit hook runs `scripts/verify quick --staged` |
 | `scripts/verify` | `quick`, then `lake -d spec build`, the audit of `spec/theorems.txt` and `spec/definitions.txt`, `cargo test -p pathos-core` (which defaults to `PROPTEST_CASES=2000` locally; CI's Spec workflow runs with `PROPTEST_CASES=10000`), the check that new proptest seeds are committed, the loom tests and the ADR index |
-| `scripts/verify mutants` | `cargo mutants` on the lines of `crates/pathos-core`, `crates/pathos-agent`, `src/editor.rs`, `crates/pathos-measure` and `crates/pathos-render` changed since the merge-base with `origin/main`, as CI does for a pull request (weekly CI mutates `pathos-core`, `pathos-agent` and `src/editor.rs` in full; ADR 13) |
+| `scripts/verify mutants` | `cargo mutants` on the lines of `crates/pathos-core`, `crates/pathos-dsp`, `crates/pathos-agent`, `src/editor.rs`, `crates/pathos-measure` and `crates/pathos-render` changed since the merge-base with `origin/main`, as CI does for a pull request (weekly CI mutates `pathos-core`, `pathos-agent` and `src/editor.rs` in full; ADR 13) |
 | `scripts/verify tla` | TLC on each specification in `tla/` (ADR 17) |
 | `scripts/verify kani [--harness NAME]` | the Kani harnesses of the core, or one of them, plus the cover-property check (`scripts/check-kani-covers.sh`, ADR 11); run it outside `nix develop` |
 | `scripts/verify reaper` | the comparison with REAPER (ADR 33, ADR 34), on Linux |
@@ -61,7 +61,7 @@ a lint or a CI step now catches the mistake on its own.
 
 ### The render agrees with REAPER
 
-- Paths: `crates/pathos-core/*`, `crates/pathos-render/*`, `crates/pathos-reaper/*`
+- Paths: `crates/pathos-core/*`, `crates/pathos-dsp/*`, `crates/pathos-render/*`, `crates/pathos-reaper/*`
 - Check: The pre-push hook runs the comparison (`scripts/verify reaper`)
   before the push. Put the line it prints, `REAPER comparison: passed <key>`,
   in the pull request. The key (`scripts/reaper-key`) names the code that was
@@ -72,7 +72,7 @@ a lint or a CI step now catches the mistake on its own.
 
 ### The render is the same on every platform
 
-- Paths: `crates/pathos-render/src/*`
+- Paths: `crates/pathos-dsp/src/*`, `crates/pathos-render/src/*`
 - Check: The hash test in `crates/pathos-render/tests/render.rs` runs on
   Linux x86_64, Linux arm64 and macOS in CI. A deliberate change to the
   render changes the hash; write the new value with the reason in the commit.
@@ -80,11 +80,11 @@ a lint or a CI step now catches the mistake on its own.
 
 ### The audio thread stays within the hand-off
 
-- Paths: `crates/pathos-playback/src/*`, `tla/*`
-- Check: The engine does not allocate or free while it fills a block
-  (`tests/no_allocation.rs`). A change to `handoff.rs` keeps
+- Paths: `crates/pathos-playback/src/*`, `crates/pathos-dsp/src/*`, `crates/pathos-render/src/*`, `tla/*`
+- Check: The engine, with the devices it runs, does not allocate or free
+  while it fills a block (`tests/no_allocation.rs`). A change to `handoff.rs` keeps
   `tla/SnapshotHandoff.tla` in step; run `scripts/verify tla`.
-- Basis: ADR 17, ADR 18, ADR 25.
+- Basis: ADR 17, ADR 18, ADR 25, ADR 38.
 
 ### The window is looked at
 

@@ -1,7 +1,7 @@
 //! The properties ADR 15 asks of the render: silence where no note sounds, an
 //! onset at the scheduled sample, and the same output on every run and
-//! platform; the track volume and mute of ADR 20; and the stereo pan of
-//! ADR 21.
+//! platform; the track volume and mute of ADR 20; the stereo pan of ADR 21;
+//! and the reference render, the seek and the loop of ADR 38.
 
 #![expect(
     clippy::unwrap_used,
@@ -11,7 +11,7 @@
 use std::num::NonZeroU32;
 
 use pathos_core::{Command, Edit, Event, History, MAX_TICK, PPQ, Project};
-use pathos_render::{Frame, Score, render};
+use pathos_render::{FREQUENCIES, Frame, Score, State, render};
 use proptest::prelude::*;
 
 /// At 120 BPM, 960 ticks last half a second.
@@ -163,6 +163,7 @@ proptest! {
         let frames = 4 * rate.get() as usize;
         let whole = render(&project, rate, frames);
         let score = Score::new(&project, rate);
+        let mut state = score.new_state();
         let mut joined = Vec::new();
         let mut block = Vec::new();
         for size in sizes.iter().cycle() {
@@ -172,7 +173,7 @@ proptest! {
             // Leftover samples in the buffer must not leak into the block.
             block.clear();
             block.resize((*size).min(frames - joined.len()), [1.0; 2]);
-            score.render(joined.len() as u64, &mut block);
+            score.render(&mut state, joined.len() as u64, &mut block);
             joined.extend_from_slice(&block);
         }
         let bits = |frames: &[Frame]| frames.iter().flatten().map(|sample| sample.to_bits()).collect::<Vec<_>>();
@@ -414,10 +415,10 @@ fn a_loop_follows_the_tempo() {
     );
 }
 
-/// The frames from `start` of `score`.
+/// The frames from `start` of `score`, played from there from reset devices.
 fn play(score: &Score, start: u64, frames: usize) -> Vec<Frame> {
     let mut out = vec![[0.0; 2]; frames];
-    score.render(start, &mut out);
+    score.render(&mut score.new_state(), start, &mut out);
     out
 }
 
@@ -517,10 +518,16 @@ fn the_metronome_adds_to_the_notes_in_any_block() {
         fnv1a(&sum.concat())
     );
     for block in [1, 7, 441, 5000] {
+        // The note sounds from frame 0, so the blocks follow the frames
+        // before them.
         let start = 24_500;
+        let mut state = score.new_state();
+        score.render(&mut state, 0, &mut vec![[0.0; 2]; start]);
         let mut frames = Vec::new();
         while frames.len() < 30_000 {
-            frames.extend(play(&score, (start + frames.len()) as u64, block));
+            let mut out = vec![[0.0; 2]; block];
+            score.render(&mut state, (start + frames.len()) as u64, &mut out);
+            frames.extend(out);
         }
         frames.truncate(30_000);
         assert_eq!(
@@ -617,8 +624,12 @@ fn a_long_note_above_the_rate_is_the_same_everywhere() {
     ] {
         history.edit(Edit::Apply(command)).unwrap();
     }
-    let rate = NonZeroU32::new(8000).unwrap();
-    let last = play(&Score::new(history.present(), rate), 3599 * 8000, 8000);
+    let score = Score::new(history.present(), NonZeroU32::new(8000).unwrap());
+    let mut state = score.new_state();
+    let mut last = vec![[0.0; 2]; 8000];
+    for second in 0..3600 {
+        score.render(&mut state, second * 8000, &mut last);
+    }
     let hash = fnv1a(&last.concat());
     assert_eq!(hash, 0x99f8_febd_fd0a_58f5, "render hash {hash:#018x}");
 }
@@ -956,6 +967,7 @@ proptest! {
         prop_assert_eq!(score.looped_frames(), expected_loop);
 
         let whole = play(&score, 0, frames);
+        let mut state = score.new_state();
         let mut joined = Vec::with_capacity(frames);
         let mut block = Vec::new();
         for size in sizes.iter().cycle() {
@@ -964,7 +976,7 @@ proptest! {
             }
             block.clear();
             block.resize((*size).min(frames - joined.len()), [1.0; 2]);
-            score.render(joined.len() as u64, &mut block);
+            score.render(&mut state, joined.len() as u64, &mut block);
             joined.extend_from_slice(&block);
         }
         let bits = |frames: &[Frame]| {
@@ -1319,4 +1331,249 @@ fn short_note_envelope_peaks_below_one_and_is_symmetric() {
             assert!(peak < 1.0, "peak {peak} for {} frames", expected.len());
         }
     }
+}
+
+/// A note as it is heard: from frame `on` of the output up to `off`.
+#[derive(Clone, Copy, Debug)]
+struct Voice {
+    on: usize,
+    off: usize,
+    pitch: u8,
+    velocity: u8,
+}
+
+/// The notes of each track in the order of their note-ons, each as long as it
+/// is in the project.
+fn voices(project: &Project, rate: NonZeroU32) -> Vec<Vec<Voice>> {
+    let mut tracks: Vec<Vec<Voice>> = vec![Vec::new(); project.track_count() as usize];
+    for event in project.schedule(rate.get().into()) {
+        match event {
+            Event::On {
+                sample,
+                track,
+                pitch,
+                velocity,
+            } => tracks[track as usize].push(Voice {
+                on: sample as usize,
+                off: usize::MAX,
+                pitch,
+                velocity,
+            }),
+            Event::Off {
+                sample,
+                track,
+                pitch,
+            } => {
+                let note = tracks[track as usize]
+                    .iter_mut()
+                    .find(|note| note.pitch == pitch && note.off == usize::MAX);
+                note.unwrap().off = sample as usize;
+            }
+        }
+    }
+    tracks
+}
+
+/// The formula of the triangle wave for each of `voices`, added up track by
+/// track in the order given. It computes each sample from its frame, with no
+/// state.
+fn closed_form(
+    project: &Project,
+    rate: NonZeroU32,
+    voices: &[Vec<Voice>],
+    frames: usize,
+) -> Vec<Frame> {
+    let master = project.master_volume() as f32 / 1000.0;
+    let mut out = vec![[0.0; 2]; frames];
+    for (track, voices) in voices.iter().enumerate() {
+        let track = project.track(track as u64).unwrap();
+        let volume = track.volume as f32 / 1000.0;
+        let gains = [
+            volume * ((200.0 - track.pan as f32) / 100.0).min(1.0),
+            volume * (track.pan as f32 / 100.0).min(1.0),
+        ];
+        for voice in voices {
+            let cycles = f64::from(FREQUENCIES[usize::from(voice.pitch)]) / f64::from(rate.get());
+            let step = cycles - cycles.trunc();
+            let levels = gains.map(|gain| f32::from(voice.velocity) / 127.0 * gain * master);
+            for (frame, out) in (0..voice.off).zip(&mut out).skip(voice.on) {
+                let envelope = expected_envelope(frame, voice.on, voice.off, rate);
+                let turns = (frame - voice.on) as f64 * step;
+                let phase = (turns - turns.trunc()) as f32;
+                let wave = 4.0 * (phase - 0.5).abs() - 1.0;
+                for (sample, level) in out.iter_mut().zip(levels) {
+                    *sample += level * envelope * wave;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn bits(frames: &[Frame]) -> Vec<[u32; 2]> {
+    frames.iter().map(|frame| frame.map(f32::to_bits)).collect()
+}
+
+/// Renders `frames` frames from `start` on in blocks of `sizes` over and over.
+fn render_blocks(
+    score: &Score,
+    state: &mut State,
+    start: usize,
+    frames: usize,
+    sizes: &mut impl Iterator<Item = usize>,
+) -> Vec<Frame> {
+    let mut out = vec![[1.0; 2]; frames];
+    let mut done = 0;
+    while done < frames {
+        let end = (done + sizes.next().unwrap()).min(frames);
+        score.render(state, (start + done) as u64, &mut out[done..end]);
+        done = end;
+    }
+    out
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    /// The reference render is the formula of each note, added up track by
+    /// track in the order of the note-ons, bit for bit (ADR 38).
+    #[test]
+    fn the_reference_render_is_the_formula_of_each_note(
+        spec in rich_project_spec(),
+        rate in rate(),
+    ) {
+        let project = build_rich_project(&spec);
+        let frames = render_len(&spans(&project, rate), rate);
+        let expected = closed_form(&project, rate, &voices(&project, rate), frames);
+        prop_assert_eq!(bits(&render(&project, rate, frames)), bits(&expected));
+    }
+
+    /// After a reset, playback from a frame is the render that starts there
+    /// from reset devices: only the notes that start from there on are heard
+    /// (ADR 38).
+    #[test]
+    fn a_seek_plays_the_notes_that_start_after_it(
+        spec in rich_project_spec(),
+        rate in rate(),
+        played in any::<prop::sample::Index>(),
+        target in any::<prop::sample::Index>(),
+        sizes in prop::collection::vec(1usize..4096, 1..10),
+    ) {
+        let project = build_rich_project(&spec);
+        let frames = render_len(&spans(&project, rate), rate);
+        let (played, target) = (played.index(frames), target.index(frames));
+        let score = Score::new(&project, rate);
+        let mut sizes = sizes.into_iter().cycle();
+        let mut state = score.new_state();
+        render_blocks(&score, &mut state, 0, played, &mut sizes);
+        score.reset(&mut state);
+        let after = render_blocks(&score, &mut state, target, frames - target, &mut sizes);
+
+        prop_assert_eq!(bits(&after), bits(&play(&score, target as u64, frames - target)));
+        let mut voices = voices(&project, rate);
+        for voices in &mut voices {
+            voices.retain(|voice| voice.on >= target);
+            for voice in voices {
+                voice.on -= target;
+                voice.off -= target;
+            }
+        }
+        let expected = closed_form(&project, rate, &voices, frames - target);
+        prop_assert_eq!(bits(&after), bits(&expected));
+    }
+
+    /// At the end of a loop the notes that sound fade out over its start, and
+    /// those that start within the loop play again. A note that does not
+    /// cross the end is whole, and one that started before the loop is not
+    /// heard in it again (ADR 38).
+    #[test]
+    fn a_loop_releases_the_notes_that_cross_its_end(
+        spec in rich_project_spec(),
+        rate in rate(),
+        start in any::<prop::sample::Index>(),
+        length in any::<prop::sample::Index>(),
+        sizes in prop::collection::vec(1usize..4096, 1..10),
+    ) {
+        const PASSES: usize = 3;
+        let project = build_rich_project(&spec);
+        let frames = render_len(&spans(&project, rate), rate);
+        let fade = (rate.get() as usize / 200).max(1);
+        // At least a fade long, so that few voices sound at once.
+        let start = start.index(frames);
+        let end = start + fade + length.index(frames);
+
+        let score = Score::new(&project, rate);
+        let mut sizes = sizes.into_iter().cycle();
+        let mut state = score.new_state();
+        let mut played = render_blocks(&score, &mut state, 0, end, &mut sizes);
+        for _ in 0..PASSES {
+            score.release(&mut state);
+            played.extend(render_blocks(&score, &mut state, start, end - start, &mut sizes));
+        }
+
+        let heard: Vec<Vec<Voice>> = voices(&project, rate)
+            .iter()
+            .map(|voices| {
+                let mut heard = Vec::new();
+                for pass in 0..=PASSES {
+                    // The frames of the output and of the song at which the
+                    // pass starts.
+                    let (at, from) = match pass {
+                        0 => (0, 0),
+                        _ => (end + (pass - 1) * (end - start), start),
+                    };
+                    for voice in voices.iter().filter(|voice| (from..end).contains(&voice.on)) {
+                        heard.push(Voice {
+                            on: at + voice.on - from,
+                            off: at + voice.off.min(end + fade) - from,
+                            ..*voice
+                        });
+                    }
+                }
+                heard
+            })
+            .collect();
+        let expected = closed_form(&project, rate, &heard, played.len());
+        prop_assert_eq!(bits(&played), bits(&expected));
+    }
+}
+
+/// A note of every pitch starts where another of its pitch stops: the
+/// note-offs come first, and every voice sounds, bit for bit. A release in
+/// the middle then fades out all of them.
+#[test]
+fn notes_of_every_pitch_follow_each_other() {
+    let notes: Vec<_> = (0..4 * 128)
+        .map(|index| NoteSpec {
+            track: 0,
+            start: index / 128 * 240,
+            length: 240,
+            pitch: index % 128,
+            velocity: index % 127 + 1,
+        })
+        .collect();
+    let project = project(&notes);
+    let rate = NonZeroU32::new(8000).unwrap();
+    let mut voices = voices(&project, rate);
+    assert_eq!(voices[0].len(), 4 * 128);
+    let expected = closed_form(&project, rate, &voices, 5000);
+    assert_eq!(bits(&render(&project, rate, 5000)), bits(&expected));
+
+    // The third chord sounds from frame 2000 up to 3000.
+    let score = Score::new(&project, rate);
+    let mut state = score.new_state();
+    let mut played = vec![[0.0; 2]; 2500];
+    score.render(&mut state, 0, &mut played);
+    score.release(&mut state);
+    let mut tail = vec![[0.0; 2]; 100];
+    score.render(&mut state, 1100, &mut tail);
+    voices[0].truncate(3 * 128);
+    for voice in &mut voices[0] {
+        voice.off = voice.off.min(2500 + 40);
+    }
+    played.extend(tail);
+    assert_eq!(
+        bits(&played),
+        bits(&closed_form(&project, rate, &voices, 2600))
+    );
 }

@@ -27,9 +27,9 @@ jobs:
       - name: Build the Lean model
         run: nix develop -c lake -d spec build
       # A pull request mutates only the lines it changes, in the core, the
-      # agent interface, the editor, the measurements and the render; the
-      # schedule mutates the core, the agent interface and the editor in full
-      # (ADR 13).
+      # devices, the agent interface, the editor, the measurements and the
+      # render; the schedule mutates the core, the agent interface and the
+      # editor in full (ADR 13).
       - name: Select the mutants
         env:
           EVENT: ${{ github.event_name }}
@@ -46,6 +46,7 @@ jobs:
             [ -s "$RUNNER_TEMP/$name.diff" ] && echo "$name" >> "$RUNNER_TEMP/packages.txt"
           done <<'LIST'
           core crates/pathos-core
+          dsp crates/pathos-dsp
           agent crates/pathos-agent
           editor src/editor.rs
           measure crates/pathos-measure
@@ -62,6 +63,7 @@ jobs:
             args=()
             case $name in
               core) package=pathos-core ;;
+              dsp) package=pathos-dsp ;;
               agent) package=pathos-agent ;;
               editor)
                 package=pathos

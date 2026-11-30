@@ -10,10 +10,12 @@ use syn::visit::Visit;
 
 /// The workspace crates each crate may depend on, outside its
 /// dev-dependencies. pathos-core comes first and depends on nothing, so the
-/// Lean model is its whole specification (ADR 3).
+/// Lean model is its whole specification (ADR 3). pathos-dsp knows nothing of
+/// the project (ADR 38).
 const CRATES: &[(&str, &[&str])] = &[
     ("pathos-core", &[]),
-    ("pathos-render", &["pathos-core"]),
+    ("pathos-dsp", &[]),
+    ("pathos-render", &["pathos-core", "pathos-dsp"]),
     ("pathos-measure", &["pathos-core", "pathos-render"]),
     ("pathos-playback", &["pathos-core", "pathos-render"]),
     ("pathos-reaper", &["pathos-core", "pathos-render"]),
