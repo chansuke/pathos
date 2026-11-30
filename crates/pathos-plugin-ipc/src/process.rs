@@ -9,8 +9,8 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 
 use rustix::io::{FdFlags, fcntl_getfd, fcntl_setfd};
 use rustix::process::{
-    Pid, Signal, WaitId, WaitIdOptions, getpgrp, getpid, kill_current_process_group, kill_process,
-    kill_process_group, waitid,
+    Pid, Signal, WaitId, WaitIdOptions, WaitIdStatus, getpgrp, getpid, kill_current_process_group,
+    kill_process, kill_process_group, waitid,
 };
 
 use crate::channel::Channel;
@@ -111,7 +111,7 @@ impl Process {
         let options = WaitIdOptions::EXITED
             .union(WaitIdOptions::NOHANG)
             .union(WaitIdOptions::NOWAIT);
-        Ok(waitid(WaitId::Pid(pid), options)?.is_some())
+        Ok(waitid(WaitId::Pid(pid), options)?.is_some_and(|status| is_exit(&status)))
     }
 
     /// Kills every process of the group and reaps the host. The status is
@@ -136,6 +136,13 @@ impl Drop for Process {
         // A drop cannot report an error, and nothing else can end it.
         let _ = self.end();
     }
+}
+
+/// Whether a process with this status has exited. `waitid` on macOS reports a
+/// stopped process too, even if it is asked only for those that have exited:
+/// in its kernel, `WSTOPPED` is a mask that has the bit of `WEXITED`.
+fn is_exit(status: &WaitIdStatus) -> bool {
+    status.exited() || status.killed() || status.dumped()
 }
 
 /// Opens what the app passed to this process, in a host. `arguments` are
@@ -189,4 +196,50 @@ pub fn end_now() -> ! {
     }
     let _ = kill_process(getpid(), Signal::KILL);
     std::process::abort()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    use super::*;
+
+    /// Runs a script until it exits or stops, and leaves it to be reaped.
+    fn run(script: &str) -> (Process, WaitIdStatus) {
+        let mut command = Command::new("sh");
+        let child = command.args(["-c", script]).process_group(0).spawn();
+        let process = Process {
+            child: child.unwrap(),
+            ended: None,
+        };
+        let pid = WaitId::Pid(process.pid().unwrap());
+        let options = WaitIdOptions::EXITED
+            .union(WaitIdOptions::STOPPED)
+            .union(WaitIdOptions::NOWAIT);
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || sender.send(waitid(pid, options)).is_ok());
+        let status = receiver.recv_timeout(Duration::from_secs(30));
+        let status = status.expect("it neither exits nor stops").unwrap();
+        (process, status.unwrap())
+    }
+
+    #[test]
+    fn a_stopped_process_has_not_exited() {
+        let (process, status) = run("kill -STOP $$");
+        assert!(status.stopped(), "{status:?}");
+        // Linux does not report it to `has_exited`, so this checks the rule
+        // there too.
+        assert!(!is_exit(&status), "{status:?}");
+        assert!(!process.has_exited().unwrap(), "{status:?}");
+    }
+
+    #[test]
+    fn a_process_that_exits_or_is_killed_has_exited() {
+        for script in ["exit 3", "kill -KILL $$"] {
+            let (process, status) = run(script);
+            assert!(process.has_exited().unwrap(), "{script}: {status:?}");
+        }
+    }
 }
