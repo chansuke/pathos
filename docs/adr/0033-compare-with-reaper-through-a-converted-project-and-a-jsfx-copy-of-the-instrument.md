@@ -50,11 +50,17 @@ The crate `pathos-reaper` converts a project into a REAPER project file:
 * the clips of each track into one MIDI item from the start of the project, at
   960 ticks a quarter note, with their notes as note-ons and note-offs, a
   note-off before a note-on on the same tick;
+* each frozen track (ADR 41) into a track without the instrument, with one
+  item from the start of the project that plays the WAV file of the asset in
+  the project's folder, without a loop, a fade, a stretch or a gain of its
+  own, and each track whose plugin is not frozen into one without the
+  instrument or an item;
 * the master volume into the master track's gain; and
 * a render of a given number of frames to a 32-bit float WAV file, without
   dither or normalization, with REAPER's pan law at 0 dB.
 
-Two differences from REAPER are deliberate and the converter accounts for them:
+Two differences from REAPER are deliberate and the converter accounts for them.
+A third one, for audio at another rate, limits what is compared:
 
 * REAPER puts an item's start at a whole sample and the item's notes from
   there, so a note in an item that starts between samples can lie a sample
@@ -62,7 +68,13 @@ Two differences from REAPER are deliberate and the converter accounts for them:
   note at its nearest sample, as pathos places it (ADR 32).
 * REAPER plays a muted track that is soloed, while pathos does not (ADR 21).
   Such a track keeps its solo, which silences the tracks that are not soloed,
-  but loses its notes.
+  but loses its notes or its audio.
+* REAPER converts audio at another rate than the render with a resampler of
+  its own, whose samples differ from those of `pathos-dsp`. So a scenario with
+  frozen tracks is compared only at the rate of their assets. The conversion
+  is left to the tests of `pathos-dsp` and to a stored hash of a render with
+  assets at other rates. Tests make the assets of the scenarios, always the
+  same, so that no audio is kept in the repository.
 
 The JSFX instrument plays a triangle wave and fades a note in and out over
 `max(rate / 200, 1)` frames, as the built-in instrument does, with the same
@@ -76,12 +88,14 @@ The layers:
 
 * position: the instrument outputs an impulse of 1 on the left channel at each
   note-on and on the right at each note-off, with every gain at unity, and the
-  impulses must equal the events of the project's schedule at every sample; and
+  impulses must equal the events of the project's schedule, without those of
+  tracks with a plugin, at every sample; and
 * mix: the sound of the converted project must stay within 1e-4 (-80 dBFS) of
   pathos's render at every sample of both channels.
 
 Scenarios are project files in the crate, plus generated projects. Each runs
-at 44.1 kHz and 48 kHz. The tests that run REAPER are ignored by default and
+at 44.1 kHz and 48 kHz, except that one with frozen tracks runs at the rate of
+their assets. The tests that run REAPER are ignored by default and
 run with `cargo test -p pathos-reaper -- --ignored` in the dev shell
 `.#reaper`, which provides REAPER and, on Linux, a virtual display. CI runs
 them once a license for CI is settled (ADR 7).
