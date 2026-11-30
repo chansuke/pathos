@@ -38,6 +38,8 @@ pub struct Asked {
     pub restart: AtomicBool,
     /// To flush its parameters.
     pub flush: AtomicBool,
+    /// Whether its audio ports changed since the host began to read them.
+    pub ports_changed: AtomicBool,
     pub parameters_changed: AtomicBool,
     pub state_changed: AtomicBool,
 }
@@ -50,6 +52,7 @@ impl Asked {
             callback: AtomicBool::new(false),
             restart: AtomicBool::new(false),
             flush: AtomicBool::new(false),
+            ports_changed: AtomicBool::new(false),
             parameters_changed: AtomicBool::new(false),
             state_changed: AtomicBool::new(false),
         })
@@ -133,16 +136,22 @@ impl HostParamsImplMainThread for MainThread {
     fn clear(&self, _id: ClapId, _flags: ParamClearFlags) {}
 }
 
-/// The host does not follow changes of the ports. It looks at them before
-/// each activation, and the plugin may change them only while it is inactive.
+/// The host reads the ports before each activation, and CLAP lets the plugin
+/// change them only while it is inactive, so an allowed change needs nothing
+/// more. The flag tells the host about any other one. Names are not used.
 impl HostAudioPortsImpl for MainThread {
-    fn is_rescan_flag_supported(&self, _flag: AudioPortRescanFlags) -> bool {
-        false
+    fn is_rescan_flag_supported(&self, flag: AudioPortRescanFlags) -> bool {
+        !flag.is_empty()
     }
 
-    fn rescan(&self, _flags: AudioPortRescanFlags) {}
+    fn rescan(&self, flags: AudioPortRescanFlags) {
+        if flags.requires_deactivate() {
+            self.asked.set(&self.asked.ports_changed);
+        }
+    }
 }
 
+/// The host reads these ports before each activation too.
 impl HostNotePortsImpl for MainThread {
     fn supported_dialects(&self) -> NoteDialects {
         NoteDialects::CLAP | NoteDialects::MIDI
@@ -166,5 +175,81 @@ impl HostHandlers for Callbacks {
             .register::<HostParams>()
             .register::<HostState>()
             .register::<HostThreadCheck>();
+    }
+}
+
+/// The allocations and frees of the threads that are a plugin's audio thread.
+#[cfg(test)]
+pub mod allocations {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::AtomicUsize;
+
+    use super::{IS_AUDIO_THREAD, Ordering};
+
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+
+    pub fn start_again() {
+        COUNT.store(0, Ordering::SeqCst);
+    }
+
+    pub fn count() -> usize {
+        COUNT.load(Ordering::SeqCst)
+    }
+
+    struct Counting;
+
+    fn add() {
+        // `try_with` because the allocator also runs while thread locals are
+        // being torn down.
+        if IS_AUDIO_THREAD.try_with(|is| is.get()).unwrap_or(false) {
+            COUNT.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    // SAFETY: it forwards every call to the system allocator.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            add();
+            // SAFETY: the caller upholds the contract of `GlobalAlloc::alloc`.
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+            add();
+            // SAFETY: `pointer` came from this allocator, which is `System`'s.
+            unsafe { System.dealloc(pointer, layout) }
+        }
+
+        unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            add();
+            // SAFETY: `pointer` came from this allocator, which is `System`'s.
+            unsafe { System.realloc(pointer, layout, size) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: Counting = Counting;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_change_of_the_ports_that_needs_a_restart_is_kept() {
+        let main = MainThread {
+            asked: Asked::new(),
+            activating: false.into(),
+        };
+        let changed = || take(&main.asked.ports_changed);
+        for flag in AudioPortRescanFlags::all().iter() {
+            assert!(HostAudioPortsImpl::is_rescan_flag_supported(&main, flag));
+            HostAudioPortsImpl::rescan(&main, flag);
+            assert_eq!(changed(), flag != AudioPortRescanFlags::NAMES, "{flag:?}");
+        }
+        let unknown = AudioPortRescanFlags::empty();
+        assert!(!HostAudioPortsImpl::is_rescan_flag_supported(
+            &main, unknown
+        ));
     }
 }

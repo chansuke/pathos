@@ -10,6 +10,7 @@
 mod audio;
 mod callbacks;
 mod plugin;
+mod ports;
 
 use std::os::fd::AsFd;
 use std::process::ExitCode;

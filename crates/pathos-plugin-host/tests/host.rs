@@ -19,6 +19,7 @@ use pathos_plugin_ipc::block::{Event, EventKind, Frame};
 use pathos_plugin_ipc::message::VERSION;
 use pathos_plugin_ipc::ring::{NotSent, SLOTS, Taken};
 use pathos_plugin_ipc::wait::{Cancel, Deadline};
+use pathos_test_plugin::ports::LAYOUTS;
 use pathos_test_plugin::{
     CALLBACKS, DEFAULT_GAIN, FAULT, FAULT_CRASH, FAULT_FAILED, FAULT_HANG, FAULT_LATE,
     FAULT_NOT_FINITE, GAIN, ID, LATENCY, NAME, OFFLINE, sample,
@@ -241,7 +242,9 @@ fn the_plugins_of_a_file_are_listed_and_bad_files_are_errors() {
     let mut host = start();
     let plugins = host.list(&plugin(), soon()).unwrap();
     let found: Vec<_> = plugins.iter().map(|p| (&p.id[..], &p.name[..])).collect();
-    assert_eq!(found, [(ID, NAME)]);
+    let expected: Vec<_> = LAYOUTS.iter().map(|layout| (layout.id, NAME)).collect();
+    assert_eq!(found, expected);
+    assert_eq!(found[0], (ID, NAME));
 
     let not_a_plugin = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
     for file in [Path::new("/nonexistent/a.clap"), &not_a_plugin] {
