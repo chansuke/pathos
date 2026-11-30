@@ -312,6 +312,8 @@ struct Voice {
 pub struct Processor<'a> {
     shared: &'a Shared<'a>,
     rate: u32,
+    /// The end of the last block since the last reset.
+    end: u64,
     /// The layout after the activation.
     layout: &'static Layout,
     voices: Vec<Voice>,
@@ -386,9 +388,13 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, MainThread<'a>> for Processor<'a> 
             main_thread.layout.set(next);
             main_thread.tell_the_host_about_the_ports();
         }
+        if let Some(id) = main_thread.layout().becomes_later {
+            shared.set(PORTS_NOW, layout(id) as f64);
+        }
         main_thread.is_active.set(true);
         Ok(Self {
             shared,
+            end: 0,
             layout: main_thread.layout(),
             rate: config.sample_rate as u32,
             voices: Vec::with_capacity(256),
@@ -405,14 +411,18 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, MainThread<'a>> for Processor<'a> 
 
     fn process(
         &mut self,
-        _process: Process,
+        process: Process,
         mut audio: Audio,
         events: Events,
     ) -> Result<ProcessStatus, PluginError> {
         println!("a plugin prints while it processes");
         let frames = audio.frames_count() as usize;
         let main = self.layout.main();
-        let add = ports::check(&mut audio, self.layout);
+        let mut add = ports::check(&mut audio, self.layout);
+        match process.steady_time {
+            Some(time) if time >= self.end => self.end = time + frames as u64,
+            _ => add += ports::WRONG_TIME,
+        }
         let mut port = audio
             .output_port(main)
             .ok_or(PluginError::Message("no output"))?;
@@ -457,6 +467,7 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, MainThread<'a>> for Processor<'a> 
     }
 
     fn reset(&mut self) {
+        self.end = 0;
         self.voices.clear();
         self.delayed.fill([0.0; 2]);
         self.position = 0;

@@ -130,22 +130,26 @@ fn the_audio_thread_neither_allocates_nor_frees_with_many_ports() {
     assert!(allocations::count() >= 2);
 }
 
+/// Some plugins ask for the restart too.
 #[test]
 fn no_block_is_processed_between_a_change_of_the_ports_and_the_restart() {
-    let mut test = activate(OUTPUTS, Mode::Playback);
-    let (taken, _) = test.process(change(PORTS_NOW, INPUTS), MAX);
-    assert_eq!(taken, Taken::Sound);
-    test.plugin.call_back();
-    for _ in 0..3 {
-        assert_eq!(test.process(on(), MAX).0, Taken::Failed);
+    for asks_too in [false, true] {
+        let mut test = activate(OUTPUTS, Mode::Playback);
+        let (taken, _) = test.process(change(PORTS_NOW, INPUTS), MAX);
+        assert_eq!(taken, Taken::Sound);
+        test.plugin.call_back();
+        test.plugin.asked.restart.store(asks_too, Ordering::Release);
+        for _ in 0..3 {
+            assert_eq!(test.process(on(), MAX).0, Taken::Failed);
+        }
+        assert_eq!(test.plugin.serve(), Ok(vec![Reply::Restarted(0)]));
+        let (taken, out) = test.process(on(), MAX);
+        assert_eq!(taken, Taken::Sound);
+        for (age, out) in (0..).zip(out) {
+            assert_eq!(out, expected(age));
+        }
+        assert_eq!(test.plugin.serve(), Ok(Vec::new()), "one restart is enough");
     }
-    assert_eq!(test.plugin.serve(), Ok(vec![Reply::Restarted(0)]));
-    let (taken, out) = test.process(on(), MAX);
-    assert_eq!(taken, Taken::Sound);
-    for (age, out) in (0..).zip(out) {
-        assert_eq!(out, expected(age));
-    }
-    assert_eq!(test.plugin.serve(), Ok(Vec::new()), "one restart is enough");
 }
 
 #[test]

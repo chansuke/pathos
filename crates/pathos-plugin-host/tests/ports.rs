@@ -2,7 +2,7 @@
 //! process (ADR 41). Each plugin fills its inputs and its other outputs with
 //! loud values in every block. It changes the samples of its main output if
 //! an input was not silent before that, if a buffer is missing or too many,
-//! or if two channels share samples.
+//! if two channels share samples, or if the time goes back.
 
 #![expect(
     clippy::unwrap_used,
@@ -20,16 +20,17 @@ use pathos_plugin_ipc::block::{Event, EventKind, Frame};
 use pathos_plugin_ipc::ring::Taken;
 use pathos_plugin_ipc::wait::{Cancel, Deadline};
 use pathos_test_plugin::ports::{
-    BECOMES_INPUTS, EFFECT, INPUTS, LAYOUTS, MAIN_LATER, MONO_MAIN, MOST_CHANNELS, MOST_PORTS,
-    NO_CHANNELS, NO_FLAG, NO_OUTPUT, NOT_DESCRIBED, ONE_INPUT, OUTPUTS, RESTLESS, SURROUND,
-    SURROUND_TYPE, TOO_MANY_CHANNELS, TOO_MANY_INPUTS, TOO_MANY_OUTPUTS, TOO_WIDE, WIDEST, layout,
+    BECOMES_INPUTS, BECOMES_INPUTS_LATER, EFFECT, INPUTS, LAYOUTS, MAIN_LATER, MONO_MAIN,
+    MOST_CHANNELS, MOST_PORTS, NO_CHANNELS, NO_FLAG, NO_OUTPUT, NOT_DESCRIBED, ONE_INPUT, OUTPUTS,
+    RESTLESS, SURROUND, SURROUND_TYPE, TOO_MANY_CHANNELS, TOO_MANY_INPUTS, TOO_MANY_OUTPUTS,
+    TOO_WIDE, WIDEST, layout,
 };
 use pathos_test_plugin::{DEFAULT_GAIN, ID, PORTS, PORTS_NOW, sample};
 
 const RATE: u32 = 48_000;
 const KEY: u8 = 60;
 
-const SUPPORTED: [&str; 10] = [
+const SUPPORTED: [&str; 11] = [
     ID,
     OUTPUTS,
     ONE_INPUT,
@@ -40,6 +41,7 @@ const SUPPORTED: [&str; 10] = [
     MOST_PORTS,
     MOST_CHANNELS,
     BECOMES_INPUTS,
+    BECOMES_INPUTS_LATER,
 ];
 
 /// Long enough for a busy machine. Only a failure waits for all of it.

@@ -48,6 +48,9 @@ pub struct Layout {
     /// The layout that the plugin changes to while it is activated, which
     /// CLAP forbids. It tells the host.
     pub becomes: Option<&'static str>,
+    /// The same, but the plugin changes in its first `on_main_thread` after
+    /// the activation.
+    pub becomes_later: Option<&'static str>,
 }
 
 impl Layout {
@@ -87,6 +90,7 @@ const DEFAULT: Layout = Layout {
     flagged: Some(0),
     takes_notes: true,
     becomes: None,
+    becomes_later: None,
 };
 
 pub const OUTPUTS: &str = "pathos.test-plugin.outputs";
@@ -102,6 +106,9 @@ pub const MOST_PORTS: &str = "pathos.test-plugin.most-ports";
 pub const MOST_CHANNELS: &str = "pathos.test-plugin.most-channels";
 /// Has the ports of [`INPUTS`] once it was activated.
 pub const BECOMES_INPUTS: &str = "pathos.test-plugin.becomes-inputs";
+
+/// Has the ports of [`INPUTS`] once it was called back after that.
+pub const BECOMES_INPUTS_LATER: &str = "pathos.test-plugin.becomes-inputs-later";
 
 pub const SURROUND: &str = "pathos.test-plugin.surround";
 pub const SURROUND_TYPE: &str = "pathos.test-plugin.surround-type";
@@ -128,7 +135,7 @@ const MANY_CHANNELS: [Port; 17] = {
 };
 
 /// The plugins of the file. A layout is set by its index.
-pub const LAYOUTS: [Layout; 22] = [
+pub const LAYOUTS: [Layout; 23] = [
     DEFAULT,
     Layout {
         id: OUTPUTS,
@@ -183,6 +190,11 @@ pub const LAYOUTS: [Layout; 22] = [
     Layout {
         id: BECOMES_INPUTS,
         becomes: Some(INPUTS),
+        ..DEFAULT
+    },
+    Layout {
+        id: BECOMES_INPUTS_LATER,
+        becomes_later: Some(INPUTS),
         ..DEFAULT
     },
     Layout {
@@ -277,6 +289,8 @@ pub fn not_silent(index: usize) -> f32 {
 
 /// What it gets if the host gave the plugin buffers for other ports.
 pub const WRONG_PORTS: f32 = 1024.0;
+/// What it gets if the time of the block is before the end of the last one.
+pub const WRONG_TIME: f32 = 4096.0;
 /// What it is if two channels of the other ports share samples. A main output
 /// that shares its samples holds what was written into the other channel.
 pub const SHARED: f32 = 2048.0;
