@@ -13,8 +13,9 @@ env:
 
 jobs:
   # Fast harnesses run together in one batch job to avoid installing Kani on
-  # dozens of runners; slow note and split harnesses each get a runner to
-  # themselves so their solvers run side by side within the limits (ADR 16).
+  # dozens of runners; the harnesses of notes, splits, plugins and freezes each
+  # get a runner to themselves, with its memory, so that their solvers run side
+  # by side within the limits (ADR 16).
   list:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -38,8 +39,8 @@ jobs:
         run: |
           cargo kani list --format json
           jq -e '[."standard-harnesses"[][]] | length > 0' kani-list.json > /dev/null
-          echo "fast=$(jq -c '[."standard-harnesses"[][] | select(test("split_clip|note") | not)]' kani-list.json)" >> "$GITHUB_OUTPUT"
-          echo "slow=$(jq -c '[."standard-harnesses"[][] | select(test("split_clip|note"))]' kani-list.json)" >> "$GITHUB_OUTPUT"
+          echo "fast=$(jq -c '[."standard-harnesses"[][] | select(test("split_clip|note|plugin|freeze") | not)]' kani-list.json)" >> "$GITHUB_OUTPUT"
+          echo "slow=$(jq -c '[."standard-harnesses"[][] | select(test("split_clip|note|plugin|freeze"))]' kani-list.json)" >> "$GITHUB_OUTPUT"
 
   fast:
     needs: list
