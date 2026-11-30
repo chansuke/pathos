@@ -70,6 +70,15 @@ own window becomes one command when it ends, so that it is one step of undo.
 The model treats the identifier, the hash and the values as tokens: it
 specifies that they are kept, undone and saved, not what they sound like.
 
+An identifier is one word of 1 to 128 printable ASCII characters, a hash is 64
+lowercase hex digits, and a value is the bits of a 64-bit float as a decimal
+number. A line with another word in their place does not parse. A parameter
+identifier of 2^32 or more, or an asset whose frames or rate are not from 1 to
+2^32 - 1 or that does not have one or two channels, is rejected. Setting a
+plugin starts it with no state, no parameters and no freeze, even when it is
+the plugin the track has. A state holds a value of every parameter, so setting
+it empties the parameters, and those set later apply on top of it.
+
 A track with a plugin is outside the reference render. Freezing the track
 plays it through the host from frame 0 and stores the result as an asset; a
 command records the asset on the track. The reference render, the
@@ -78,7 +87,11 @@ whose plugin is not frozen is silent in the reference render, and the render
 reports which tracks those are, so that a review does not take the silence
 for the song. An edit that changes what a frozen track would play, such as a
 note or a parameter of the plugin, removes the freeze; the model states which
-edits do. Playback uses the frozen audio where a track is frozen and the
+edits do. It compares the tempo changes, the notes of the track in ticks of
+the song, and the plugin with its state and parameters before and after each
+command, and removes the freeze of each track for which they differ. A volume,
+a pan, a mute, a solo or an empty clip therefore keeps it. Undo and redo
+restore a freeze with the rest of the project. Playback uses the frozen audio where a track is frozen and the
 plugin otherwise.
 
 ### Consequences
