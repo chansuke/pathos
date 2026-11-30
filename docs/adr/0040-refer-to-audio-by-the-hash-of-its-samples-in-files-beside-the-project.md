@@ -50,6 +50,16 @@ and writes the asset as a 32-bit float WAV file named by the hash into the
 folder `<project file>.assets`. The file the user chose is not referred to
 again.
 
+A FLAC file is imported only if it states the MD5 hash of its samples and they
+match it. The frames of a FLAC file have checksums, but these cover the
+encoded bytes and not the samples: random tests found files with the right
+checksums whose samples wrapped in the decoder, and without an MD5 nothing
+refused them. So a file without one is refused, also when it is valid, and the
+user converts it to a FLAC file that has one or to WAV. The MD5 shows whether
+the samples are the ones it was calculated from. It does not show that those
+were right, it does not protect against someone who makes a file with an MD5
+to match, and it does not show who made the file.
+
 A command that uses an asset carries its hash, its number of frames, its
 sample rate and its number of channels. The model treats the hash as a token
 and uses the numbers in its rules. The core does not read files. Loading a
@@ -89,6 +99,7 @@ and assets as an argument of the render.
 * Bad, because 32-bit float audio is large, and importing copies it.
 * Bad, because importing a long file hashes all of it before the edit is
   accepted.
+* Bad, because a valid FLAC file without an MD5 has to be converted first.
 * Neutral, because sharing assets between projects, and a library of them, is
   left to a later decision.
 
@@ -100,6 +111,9 @@ With `pathos-assets` and the resampler:
   each number of bits that both can hold, and expects one hash.
 * A test compares the hashes of known assets with stored ones, and another
   test does so for resampled audio. CI runs both on the three platforms.
+* Tests expect a FLAC file without an MD5 to be refused, also when it is
+  valid, and so is one whose samples wrapped in the decoder and do not match
+  its MD5.
 * A property test stores generated assets in a folder, loads them and expects
   the same bits and the same hash.
 * Tests of the check of a folder expect a failure that names the asset when
