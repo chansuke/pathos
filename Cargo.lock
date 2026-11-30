@@ -4057,6 +4057,7 @@ dependencies = [
 name = "pathos-assets"
 version = "0.1.0"
 dependencies = [
+ "hound",
  "proptest",
  "sha2 0.11.1",
 ]

@@ -6,6 +6,9 @@
 
 mod asset;
 mod id;
+mod import;
+mod wav;
 
 pub use asset::{Asset, AssetRef, Channels, InvalidAsset};
 pub use id::{AssetId, InvalidAssetId};
+pub use import::{ImportError, decode, import};
