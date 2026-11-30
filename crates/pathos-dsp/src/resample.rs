@@ -92,8 +92,7 @@ pub fn resample<const CHANNELS: usize>(
     let down = u64::from(from.get() / divisor);
     let up = u64::from(to.get() / divisor);
 
-    let length = (frames.len() as u128 * u128::from(up)).div_ceil(u128::from(down));
-    let length = usize::try_from(length).map_err(|_| ResampleError::TooLong)?;
+    let length = output_length(frames.len(), up, down)?;
     let mut out = Vec::new();
     out.try_reserve_exact(length)
         .map_err(|_| ResampleError::TooLong)?;
@@ -119,6 +118,12 @@ pub fn resample<const CHANNELS: usize>(
         rest %= up;
     }
     Ok(out)
+}
+
+/// `frames * up / down`, rounded up.
+fn output_length(frames: usize, up: u64, down: u64) -> Result<usize, ResampleError> {
+    let length = (frames as u128 * u128::from(up)).div_ceil(u128::from(down));
+    usize::try_from(length).map_err(|_| ResampleError::TooLong)
 }
 
 /// The weights of the input frames for each phase.
@@ -256,4 +261,29 @@ const SINE: [f64; 12] = {
 
 const fn gcd(a: u32, b: u32) -> u32 {
     if b == 0 { a } else { gcd(b, a % b) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only an input of frames without channels can be long enough for a
+    /// length that does not fit. A call of `resample` with one would go
+    /// through every frame if it did not refuse it, so this checks the
+    /// lengths alone, and also the longest ones that fit.
+    #[test]
+    fn a_length_is_exact_or_refused() {
+        assert_eq!(output_length(441, 160, 147), Ok(480));
+        assert_eq!(output_length(442, 160, 147), Ok(482));
+        assert_eq!(output_length(usize::MAX, 1, 32), Ok(1 << 59));
+        assert_eq!(output_length(usize::MAX, 1, 1), Ok(usize::MAX));
+        assert_eq!(
+            output_length(usize::MAX, 147, 146),
+            Err(ResampleError::TooLong)
+        );
+        assert_eq!(
+            ResampleError::TooLong.to_string(),
+            "the audio at the new rate does not fit in memory"
+        );
+    }
 }

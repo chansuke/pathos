@@ -43,6 +43,11 @@ rust-version = "1.99"
 license = "MIT"
 repository = "https://github.com/chansuke/pathos"
 
+# The resampler computes its weights when it starts, which takes most of the
+# time of its tests without optimization.
+[profile.dev.package.pathos-dsp]
+opt-level = 2
+
 # A broken FLAC file can hold samples that overflow in the decoder. They wrap
 # in a release build, and in a debug build too with this.
 [profile.dev.package.symphonia-bundle-flac]

@@ -46,8 +46,7 @@ fn stereo(length: std::ops::Range<usize>) -> impl Strategy<Value = Vec<[f32; 2]>
 }
 
 proptest! {
-    // Each case computes the weights of its rates, which is slow in a debug
-    // build.
+    // Each case computes the weights of its rates, which is slow.
     #![proptest_config(ProptestConfig::with_cases(64))]
 
     /// The result holds the frames whose time is before the end of the input:
@@ -356,18 +355,5 @@ fn extreme_rates_are_converted_or_refused() {
     assert_eq!(
         ResampleError::RatioTooLarge.to_string(),
         "one sample rate is more than 32 times the other"
-    );
-}
-
-/// A length past the memory is an error. Frames without channels take no
-/// memory, so there can be as many as `usize` counts.
-#[test]
-fn a_result_that_does_not_fit_in_memory_is_refused() {
-    let frames = vec![[0.0f32; 0]; usize::MAX];
-    let error = resample(&frames, rate(1), rate(2)).unwrap_err();
-    assert_eq!(error, ResampleError::TooLong);
-    assert_eq!(
-        error.to_string(),
-        "the audio at the new rate does not fit in memory"
     );
 }
