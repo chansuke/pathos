@@ -7,12 +7,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Read;
+use std::io::{self, Read};
 use std::num::NonZeroU32;
 use std::ops::Deref;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Barrier;
+use std::sync::{Barrier, mpsc};
 use std::thread;
+use std::time::Duration;
 
 use pathos_assets::{Asset, AssetFolder, AssetId, AssetProblem, AssetRef, Channels, ImportError};
 use proptest::prelude::*;
@@ -257,6 +259,73 @@ fn storing_beside_a_missing_folder_is_an_error() {
     let folder = AssetFolder::beside(&missing.join("song.pathos")).unwrap();
     assert!(folder.store(&sound()).is_err());
     assert!(!missing.exists());
+}
+
+/// Stores the sound while `path` has the permissions `mode`, and gives them
+/// all back after it. A store that does not end fails the test.
+fn store_with(project: &Project, path: &Path, mode: u32) -> io::Result<()> {
+    let set = |mode| fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    let folder = project.folder.clone();
+    let (sender, receiver) = mpsc::channel();
+    set(mode);
+    thread::spawn(move || sender.send(folder.store(&sound())));
+    let stored = receiver.recv_timeout(Duration::from_secs(5));
+    set(0o700);
+    stored.expect("the store ends")
+}
+
+/// A folder that cannot be made is an error that says why.
+#[test]
+fn storing_where_no_folder_can_be_made_is_an_error() {
+    let project = Project::new("no-new-folder");
+    let error = store_with(&project, &project.directory, 0o500).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert!(!project.path().exists());
+}
+
+/// A folder that nothing can be written to is an error, and the store does
+/// not try again and again.
+#[test]
+fn storing_in_a_folder_without_write_access_is_an_error() {
+    let project = Project::new("no-write");
+    fs::create_dir(project.path()).unwrap();
+    let error = store_with(&project, project.path(), 0o500).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert!(project.files().is_empty());
+}
+
+/// When a folder cannot be opened to put its names on the disk, storing is an
+/// error, for the folder of the assets and for the one that holds it. The
+/// asset is whole. This does not cover a machine that stops.
+#[test]
+fn storing_reports_names_that_are_not_on_the_disk() {
+    for outer in [false, true] {
+        let project = Project::new(&format!("no-sync-{outer}"));
+        fs::create_dir(project.path()).unwrap();
+        let path = if outer {
+            &*project.directory
+        } else {
+            project.path()
+        };
+        let error = store_with(&project, path, 0o300).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(project.load(&sound().reference()).unwrap(), sound());
+    }
+}
+
+/// A project without a folder in its path is in the working directory.
+#[test]
+fn a_project_in_the_working_directory_stores_its_assets_there() {
+    let name = format!("pathos-assets-{}.pathos", std::process::id());
+    let folder = AssetFolder::beside(Path::new(&name)).unwrap();
+    // Dropping this removes the folder.
+    let project = Project {
+        directory: folder.path().to_path_buf(),
+        folder,
+    };
+    assert_eq!(project.path().parent(), Some(Path::new("")));
+    project.store(&sound()).unwrap();
+    assert_eq!(project.load(&sound().reference()).unwrap(), sound());
 }
 
 /// What a program that stopped while it wrote leaves behind is not used, and
