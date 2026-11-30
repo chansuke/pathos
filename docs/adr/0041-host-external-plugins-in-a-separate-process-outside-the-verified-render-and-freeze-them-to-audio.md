@@ -1,0 +1,143 @@
+---
+number: 41
+title: Host external plugins in a separate process, outside the verified render, and freeze them to audio
+status: proposed
+date: 2026-11-30
+---
+
+# Host external plugins in a separate process, outside the verified render, and freeze them to audio
+
+## Context and Problem Statement
+
+The built-in devices (ADR 38) will cover a sampler, a few synthesizers and the
+common effects. They will not cover what the instruments and effects on the
+market offer, and producers already own those. ADR 15 left plugin hosting to a
+later decision. A plugin is native code from a third party: it can crash,
+block, call the platform's math library, and give different samples on
+different runs. pathos is developed and used on Linux and on macOS, and both
+count the same. How does pathos host plugins without giving up the render
+that the tests and the review rely on?
+
+## Decision Drivers
+
+* A crash or a hang in a plugin must not take the project or the playback of
+  the other tracks with it.
+* The reference render (ADR 38) stays the same bit for bit on every run and
+  platform.
+* The project changes only by commands (ADR 2), so that undo, saving (ADR 19)
+  and agents (ADR 35) work for plugins as for everything else.
+* Unsafe code and foreign functions stay out of the app's process as far as
+  possible.
+* Linux and macOS are supported equally, with as little code as possible that
+  only one of them runs.
+* The license of a plugin format must allow an open-source host.
+
+## Considered Options
+
+* A separate host process, outside the reference render, frozen to audio;
+  CLAP first, then VST3, then Audio Units
+* Plugins loaded into the app's process
+* No external plugins: built-in devices only
+
+## Decision Outcome
+
+Chosen option: "A separate host process, outside the reference render, frozen
+to audio; CLAP first, then VST3, then Audio Units", because it gives users
+their plugins while the part of pathos that is verified stays verifiable.
+
+A new binary, `pathos-plugin-host`, loads plugins. The app starts it and
+exchanges audio and events with it through shared memory, block by block. The
+audio thread never waits for the host: a block that the host has not
+delivered in time plays as silence on that track, and the window shows it. If
+the host dies, the app keeps playing the other tracks and can start the host
+again. A plugin's own window is opened by the host process as a window of its
+own, not inside the window that gpui draws.
+
+The formats come in this order:
+
+1. CLAP, because it is a C interface under the MIT license, the same on Linux
+   and macOS, and has a host library in Rust.
+2. VST3, which is under the MIT license since version 3.8 and is the format
+   most commercial plugins ship in on both platforms.
+3. Audio Units, on macOS only, for the plugins that ship in no other format.
+
+A plugin is a kind of device on a track. In the project it is a format, the
+plugin's identifier and its state. The state is a blob that only the plugin
+understands; it is stored beside the project under its hash, as an asset is
+(ADR 40), and a command names the hash. A parameter is set by a command that
+carries the parameter's identifier and its value. A gesture in the plugin's
+own window becomes one command when it ends, so that it is one step of undo.
+The model treats the identifier, the hash and the values as tokens: it
+specifies that they are kept, undone and saved, not what they sound like.
+
+A track with a plugin is outside the reference render. Freezing the track
+plays it through the host from frame 0 and stores the result as an asset; a
+command records the asset on the track. The reference render, the
+measurements (ADR 36) and the stored hashes use the frozen audio. A track
+whose plugin is not frozen is silent in the reference render, and the render
+reports which tracks those are, so that a review does not take the silence
+for the song. An edit that changes what a frozen track would play, such as a
+note or a parameter of the plugin, removes the freeze; the model states which
+edits do. Playback uses the frozen audio where a track is frozen and the
+plugin otherwise.
+
+### Consequences
+
+* Good, because a plugin that crashes costs the sound of its track, not the
+  session.
+* Good, because the unsafe code that calls plugins lives in one binary, apart
+  from the app and from the crates that the model specifies.
+* Good, because the reference render needs no plugin installed: a project
+  with frozen tracks renders the same on a machine without them.
+* Good, because CLAP and VST3 are each written once for both platforms.
+* Bad, because passing audio between processes costs time in every block and
+  may add a block of latency.
+* Bad, because an agent can measure a plugin track only after it is frozen,
+  and freezing a long track takes as long as rendering it.
+* Bad, because three formats are three hosts to write and keep working.
+* Bad, because a project with a plugin that is not frozen sounds different,
+  or not at all, on a machine without that plugin.
+* Neutral, because a format of sandboxed devices that keeps the render
+  deterministic, for example in WebAssembly, is left to a later decision.
+
+### Confirmation
+
+* A test kills the host process during playback and expects the other tracks
+  to play on, with silence on the plugin's track.
+* A test renders a project with a frozen plugin track without the plugin and
+  expects the stored hash.
+* `tests/architecture.rs` allows the crates that bind plugin formats only as
+  dependencies of `pathos-plugin-host`.
+* `tests/no_allocation.rs` covers the audio thread while it exchanges blocks
+  with the host.
+* Locally, as for ADR 34, REAPER loads the same plugin with the same state
+  from a converted project, and the two renders are compared by measurements,
+  to check the host's timing of events and its compensation of delay.
+
+## Pros and Cons of the Options
+
+### A separate host process, outside the reference render, frozen to audio; CLAP first, then VST3, then Audio Units
+
+* Good, because the determinism of the render does not depend on any plugin.
+* Bad, because the exchange between processes is a protocol of its own, which
+  needs a specification as the hand-off did (ADR 17).
+
+### Plugins loaded into the app's process
+
+* Good, because it is the least code and has no cost per block.
+* Bad, because one bad plugin ends the session, and its code runs on the
+  audio thread without any guarantee.
+* Bad, because the calls into plugins put unsafe code in the app.
+
+### No external plugins: built-in devices only
+
+* Good, because every sound stays inside the reference render.
+* Bad, because the sounds of a current pop production cannot all be rebuilt,
+  and users cannot bring the instruments they own.
+
+## More Information
+
+* The VST3 license: <https://steinbergmedia.github.io/vst3_dev_portal/pages/VST+3+Licensing/VST3+License>
+* The CLAP host library in Rust: <https://github.com/prokopyl/clack>
+* Not yet checked: that REAPER loads CLAP plugins from a converted project on
+  Linux, and that plugin windows open as separate windows under Wayland.

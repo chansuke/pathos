@@ -38,3 +38,4 @@
 * [38. Process sound through devices that keep state, with the render from the start as the reference](0038-process-sound-through-devices-that-keep-state-with-the-render-from-the-start-as-the-reference.md)
 * [39. Hand the audio thread a plan and keep the state of each device on it](0039-hand-the-audio-thread-a-plan-and-keep-the-state-of-each-device-on-it.md)
 * [40. Refer to audio by the hash of its samples, in files beside the project](0040-refer-to-audio-by-the-hash-of-its-samples-in-files-beside-the-project.md)
+* [41. Host external plugins in a separate process, outside the verified render, and freeze them to audio](0041-host-external-plugins-in-a-separate-process-outside-the-verified-render-and-freeze-them-to-audio.md)
