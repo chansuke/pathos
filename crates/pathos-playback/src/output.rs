@@ -289,4 +289,59 @@ mod tests {
             );
         }
     }
+
+    /// A stream without an audio device. The test runs the engine instead.
+    #[cfg(not(loom))]
+    struct NoDevice;
+
+    #[cfg(not(loom))]
+    impl StreamTrait for NoDevice {
+        fn play(&self) -> Result<(), cpal::Error> {
+            Ok(())
+        }
+
+        fn pause(&self) -> Result<(), cpal::Error> {
+            Ok(())
+        }
+
+        fn buffer_size(&self) -> Result<cpal::FrameCount, cpal::Error> {
+            Ok(0)
+        }
+
+        fn now(&self) -> cpal::StreamInstant {
+            cpal::StreamInstant::ZERO
+        }
+    }
+
+    /// Each published snapshot is played from the next block on. Publishing
+    /// one also frees the one before, so that the third is not held back.
+    #[cfg(not(loom))]
+    #[test]
+    fn publish_hands_each_snapshot_to_the_engine() {
+        let (publisher, player) = handoff();
+        let transport = Arc::new(Transport::default());
+        let mut engine = Engine::new(player, transport.clone());
+        let sample_rate = NonZeroU32::new(8000).unwrap();
+        let output = Output {
+            _stream: cpal::platform::CustomStream::from_stream(NoDevice).into(),
+            publisher,
+            transport,
+            sample_rate,
+        };
+        output.transport().play();
+        let mut states = crate::state::States::default();
+        // The metronome clicks on frame 0, so a snapshot with it sounds there.
+        for metronome in [true, false, true] {
+            let project = pathos_core::Project::default();
+            let mut score = pathos_render::Score::new(&project, output.sample_rate());
+            if metronome {
+                score = score.with_metronome();
+            }
+            output.publish(Snapshot::new(score, &mut states));
+            output.transport().seek(0);
+            let mut out = [0.0; 64];
+            engine.fill(&mut out, 2);
+            assert_eq!(out.iter().any(|&sample| sample != 0.0), metronome);
+        }
+    }
 }
