@@ -27,8 +27,8 @@ jobs:
       - name: Build the Lean model
         run: nix develop -c lake -d spec build
       # A pull request mutates only the lines it changes, in the core, the
-      # devices, the assets, the agent interface, the editor, the measurements
-      # and the render; the schedule mutates the core, the agent interface and
+      # devices, the assets, the folder, the agent interface, the editor, the
+      # measurements and the render; the schedule mutates the core, the agent interface and
       # the editor in full (ADR 13).
       - name: Select the mutants
         env:
@@ -48,6 +48,7 @@ jobs:
           core crates/pathos-core
           dsp crates/pathos-dsp
           assets crates/pathos-assets
+          folder crates/pathos-folder
           agent crates/pathos-agent
           editor src/editor.rs
           measure crates/pathos-measure
@@ -66,6 +67,7 @@ jobs:
               core) package=pathos-core ;;
               dsp) package=pathos-dsp ;;
               assets) package=pathos-assets ;;
+              folder) package=pathos-folder ;;
               agent) package=pathos-agent ;;
               editor)
                 package=pathos
