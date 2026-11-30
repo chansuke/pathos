@@ -4054,6 +4054,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "pathos-assets"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "sha2 0.11.1",
+]
+
+[[package]]
 name = "pathos-core"
 version = "0.1.0"
 dependencies = [

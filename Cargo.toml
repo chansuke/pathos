@@ -27,6 +27,7 @@ workspace = true
 [workspace]
 members = [
     "crates/pathos-agent",
+    "crates/pathos-assets",
     "crates/pathos-core",
     "crates/pathos-dsp",
     "crates/pathos-measure",
