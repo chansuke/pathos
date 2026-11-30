@@ -267,6 +267,20 @@ const fn gcd(a: u32, b: u32) -> u32 {
 mod tests {
     use super::*;
 
+    /// A factor that both rates have does not change the length. These rates
+    /// are low, so a ratio that keeps the factor still gives a short result.
+    /// With the usual rates it would be tens of thousands of times too long,
+    /// and the other tests would not end in time.
+    #[test]
+    fn a_common_factor_does_not_change_the_length() {
+        let length = |from, to| {
+            let rate = |rate| NonZeroU32::new(rate).unwrap();
+            resample(&[[0.0]; 10], rate(from), rate(to)).map(|out| out.len())
+        };
+        assert_eq!(length(2, 4), Ok(20));
+        assert_eq!(length(4, 2), Ok(5));
+    }
+
     /// Only an input of frames without channels can be long enough for a
     /// length that does not fit. A call of `resample` with one would go
     /// through every frame if it did not refuse it, so this checks the
