@@ -113,6 +113,12 @@ which CLAP does not let a host change. A request has at most 16384 values, and
 a plugin with more than a million parameters is refused. The host does not
 compare the values afterwards, since a plugin can round them.
 
+CLAP says that a host should not save and restore the values of a plugin
+without its state extension. The values of a project would do that, so the
+host refuses them for such a plugin, and the freeze fails with that reason.
+They are never left out, since the plugin would then play something else than
+the project says. Without stored values, such a plugin can be frozen.
+
 Freezing sends one block at a time and waits for each, up to a deadline and
 unless it is cancelled. It gives every frame or an error, and after an error
 it gives nothing more. Each block has the song at its first frame: the

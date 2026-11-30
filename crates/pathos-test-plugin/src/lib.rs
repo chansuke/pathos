@@ -127,6 +127,7 @@ pub struct Shared<'a> {
     offline: AtomicU32,
     flushes: AtomicU32,
     parameter_count: AtomicU32,
+    has_state: bool,
     plays_song: AtomicBool,
     /// The layout that the main thread changes to.
     next_layout: AtomicU32,
@@ -247,14 +248,16 @@ impl Plugin for TestPlugin {
     type Shared<'a> = Shared<'a>;
     type MainThread<'a> = MainThread<'a>;
 
-    fn declare_extensions(builder: &mut PluginExtensions<Self>, _shared: Option<&Shared<'_>>) {
+    fn declare_extensions(builder: &mut PluginExtensions<Self>, shared: Option<&Shared<'_>>) {
         builder
             .register::<PluginAudioPorts>()
             .register::<PluginLatency>()
             .register::<PluginNotePorts>()
             .register::<PluginParams>()
-            .register::<PluginRender>()
-            .register::<PluginState>();
+            .register::<PluginRender>();
+        if shared.is_none_or(|shared| shared.has_state) {
+            builder.register::<PluginState>();
+        }
     }
 }
 
@@ -340,6 +343,7 @@ fn new_shared(host: HostSharedHandle<'_>, layout: usize) -> Shared<'_> {
         offline: AtomicU32::new(0),
         flushes: AtomicU32::new(0),
         parameter_count: AtomicU32::new(PARAMETERS.len() as u32),
+        has_state: LAYOUTS.get(layout).is_none_or(|layout| layout.has_state),
         plays_song: AtomicBool::new(false),
         next_layout: AtomicU32::new(layout as u32),
         change_now: AtomicBool::new(false),

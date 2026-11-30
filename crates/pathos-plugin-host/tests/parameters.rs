@@ -15,6 +15,7 @@ use pathos_plugin_ipc::app::{Host, HostError, HostProgram, Offline, Status};
 use pathos_plugin_ipc::block::{Event, EventKind, Frame, Transport};
 use pathos_plugin_ipc::message::{BadMessage, MAX_ITEMS};
 use pathos_plugin_ipc::wait::{Cancel, Deadline};
+use pathos_test_plugin::ports::NO_STATE;
 use pathos_test_plugin::{
     CALLBACKS, DEFAULT_GAIN, FLUSHES, GAIN, ID, LATENCY, MAX_LATENCY, NO_RANGE, OFFLINE,
     PARAMETER_COUNT, REVERSED_RANGE, sample,
@@ -38,15 +39,19 @@ fn soon() -> Deadline {
     Deadline::after(Duration::from_secs(15))
 }
 
-/// A host with the test plugin, whose home is a folder of the tests.
 fn load() -> Host {
+    load_plugin(ID)
+}
+
+/// A host with a plugin of the test file, whose home is a folder of the tests.
+fn load_plugin(id: &str) -> Host {
     let home = Path::new(env!("CARGO_TARGET_TMPDIR")).join("home");
     std::fs::create_dir_all(&home).unwrap();
     let program = HostProgram::new(env!("CARGO_BIN_EXE_pathos-plugin-host")).env("HOME", home);
     let mut host = Host::start(program, soon()).unwrap();
     let name = format!("{DLL_PREFIX}pathos_test_plugin{DLL_SUFFIX}");
     let plugin = std::env::current_exe().unwrap().with_file_name(name);
-    host.load(&plugin, ID, soon()).unwrap();
+    host.load(&plugin, id, soon()).unwrap();
     host
 }
 
@@ -181,6 +186,28 @@ fn parameters_are_set_only_in_a_plugin_that_is_loaded_and_inactive() {
     assert_eq!(value(&mut host, GAIN), DEFAULT_GAIN);
     assert_eq!(value(&mut host, FLUSHES), 0.0);
     assert_eq!(*host.check(Duration::ZERO), Status::Running);
+}
+
+/// CLAP says that a host should not save and restore the values of a plugin
+/// without the state extension. They are refused and not left out, so the
+/// plugin does not play something else than the project says.
+#[test]
+fn values_are_not_restored_in_a_plugin_without_a_state() {
+    let mut host = load_plugin(NO_STATE);
+    let expected =
+        "the plugin cannot save its state, so CLAP does not let a host restore its parameters";
+    for values in [&[(GAIN, 0.25)][..], &[(GAIN, 0.25), (LATENCY, 8.0)]] {
+        assert_eq!(refusal(host.set_parameters(values, soon())), expected);
+    }
+    assert_eq!(value(&mut host, FLUSHES), 0.0, "the plugin got nothing");
+    assert_eq!(value(&mut host, GAIN), DEFAULT_GAIN);
+    let refused = host.load_state(Vec::new(), soon());
+    assert_eq!(refusal(refused), "the plugin has no state");
+
+    // Without values it can be frozen.
+    let (mut offline, latency) = host.offline(RATE, BLOCK as u32, soon()).unwrap();
+    assert_eq!(latency, 0);
+    check(&render(&mut offline, &[]), 0, DEFAULT_GAIN);
 }
 
 #[test]

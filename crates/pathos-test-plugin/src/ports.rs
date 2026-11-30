@@ -68,6 +68,8 @@ pub struct Layout {
     /// prints [`HANGS`](crate::HANGS).
     pub hangs: bool,
     pub offline: Offline,
+    /// Whether the plugin has CLAP's state extension.
+    pub has_state: bool,
 }
 
 impl Layout {
@@ -111,6 +113,7 @@ const DEFAULT: Layout = Layout {
     becomes_later: None,
     hangs: false,
     offline: Offline::Works,
+    has_state: true,
 };
 
 pub const OUTPUTS: &str = "pathos.test-plugin.outputs";
@@ -149,6 +152,8 @@ pub const EFFECT: &str = "pathos.test-plugin.effect";
 pub const RESTLESS: &str = "pathos.test-plugin.restless";
 pub const REAL_TIME_ONLY: &str = "pathos.test-plugin.real-time-only";
 pub const REFUSES_OFFLINE: &str = "pathos.test-plugin.refuses-offline";
+/// Has parameters, but not CLAP's state extension.
+pub const NO_STATE: &str = "pathos.test-plugin.no-state";
 /// Cannot be loaded, since making it hangs.
 pub const HANGS_ON_LOAD: &str = "pathos.test-plugin.hangs-on-load";
 
@@ -159,7 +164,7 @@ const MANY_CHANNELS: [Port; 17] = {
 };
 
 /// The plugins of the file. A layout is set by its index.
-pub const LAYOUTS: [Layout; 26] = [
+pub const LAYOUTS: [Layout; 27] = [
     DEFAULT,
     Layout {
         id: OUTPUTS,
@@ -308,6 +313,11 @@ pub const LAYOUTS: [Layout; 26] = [
     Layout {
         id: REFUSES_OFFLINE,
         offline: Offline::Refuses,
+        ..DEFAULT
+    },
+    Layout {
+        id: NO_STATE,
+        has_state: false,
         ..DEFAULT
     },
     Layout {
