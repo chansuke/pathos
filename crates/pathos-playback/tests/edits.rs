@@ -1,16 +1,24 @@
 //! What an edit during playback does to the notes that sound (ADR 39).
 
+#![expect(
+    clippy::unwrap_used,
+    reason = "helpers outside #[test] functions fail the test by panicking"
+)]
 #![cfg(not(loom))]
 
+use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::ops::Range;
 use std::sync::Arc;
 
-use pathos_core::{Command, Edit, History, PPQ, Project, Tick};
+use pathos_core::{Command, Edit, Event, History, PPQ, Project, Tick};
 use pathos_playback::engine::{Engine, Snapshot, Transport};
 use pathos_playback::handoff::{Publisher, handoff};
 use pathos_playback::state::States;
-use pathos_render::{Frame, Score, Track, TrackState, render};
+use pathos_render::{FREQUENCIES, Frame, Score, Track, TrackState, render};
+use proptest::prelude::*;
+use proptest::strategy::ValueTree;
+use proptest::test_runner::TestRunner;
 
 /// At 120 BPM a beat lasts 4000 frames.
 const RATE: NonZeroU32 = NonZeroU32::new(8000).unwrap();
@@ -21,6 +29,9 @@ const FADE: usize = 40;
 /// Blocks of these sizes cut the edits and the events in different ways. The
 /// last is longer than the engine renders at once.
 const BLOCKS: [usize; 4] = [1, 64, 441, 5000];
+
+/// How often the generated steps must reach each rule.
+const MIN_HITS: usize = 30;
 
 /// A project with its playback, as the window holds them.
 struct Window {
@@ -559,5 +570,429 @@ fn a_track_that_comes_back_does_not_bring_its_old_sound() {
         assert!(old[0].upgrade().is_some());
         assert!(old[1].upgrade().is_none(), "the old state is freed");
         assert!(new[1].upgrade().is_some());
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Step {
+    Edit(Edit),
+    Loop(Option<Range<Tick>>),
+    /// Makes a snapshot and publishes it.
+    Publish,
+    /// Makes a snapshot and drops it.
+    Discard,
+    Collect,
+    Seek(u64),
+    Play(bool),
+    /// Fills `frames` frames in blocks of `block`.
+    Fill {
+        frames: usize,
+        block: usize,
+    },
+}
+
+/// Commands on a small song, so that many are accepted and many change a note
+/// that sounds.
+fn command() -> impl Strategy<Value = Command> {
+    let track = 0u64..4;
+    let id = 0u64..4;
+    let note = (id.clone(), 0u64..8, 1u64..8, 60u64..63, 1u64..128);
+    let note = note.prop_map(|(id, start, length, pitch, velocity)| {
+        add_note(id, start * 120, length * 120, pitch, velocity)
+    });
+    prop_oneof![
+        3 => Just(Command::AddTrack),
+        2 => (track.clone(), 0u64..4, 1u64..5).prop_map(|(track, start, length)| {
+            Command::AddClip {
+                track,
+                start: start * 480,
+                length: length * 480,
+            }
+        }),
+        2 => (id.clone(), track.clone(), 0u64..8).prop_map(|(id, track, start)| {
+            Command::MoveClip {
+                id,
+                track,
+                start: start * 240,
+            }
+        }),
+        1 => (id.clone(), 1u64..1900).prop_map(|(id, tick)| Command::SplitClip { id, tick }),
+        1 => id.clone().prop_map(|id| Command::DeleteClip { id }),
+        10 => note,
+        6 => (id, 0u64..8, 60u64..63)
+            .prop_map(|(id, start, pitch)| remove_note(id, start * 120, pitch)),
+        4 => (0u64..4, 1u64..5).prop_map(|(tick, tempo)| Command::SetTempo {
+            tick: tick * 500,
+            us_per_quarter: tempo * 250_000,
+        }),
+        1 => (1u64..4).prop_map(|tick| Command::RemoveTempo { tick: tick * 500 }),
+        1 => (track.clone(), 0u64..=2000)
+            .prop_map(|(track, volume)| Command::SetTrackVolume { track, volume }),
+        1 => (track.clone(), 0u64..=200)
+            .prop_map(|(track, pan)| Command::SetTrackPan { track, pan }),
+        1 => (track.clone(), any::<bool>())
+            .prop_map(|(track, muted)| Command::SetTrackMute { track, muted }),
+        1 => (track, any::<bool>())
+            .prop_map(|(track, solo)| Command::SetTrackSolo { track, solo }),
+        1 => (0u64..=2000).prop_map(|volume| Command::SetMasterVolume { volume }),
+    ]
+}
+
+fn steps() -> impl Strategy<Value = Vec<Step>> {
+    let looped = prop::option::of((0u64..1000, 0u64..600));
+    let step = prop_oneof![
+        12 => command().prop_map(|command| Step::Edit(Edit::Apply(command))),
+        3 => Just(Step::Edit(Edit::Undo)),
+        2 => Just(Step::Edit(Edit::Redo)),
+        3 => looped.prop_map(|looped| {
+            Step::Loop(looped.map(|(start, length)| start..start + length))
+        }),
+        8 => Just(Step::Publish),
+        1 => Just(Step::Discard),
+        7 => Just(Step::Collect),
+        1 => (0u64..4000).prop_map(Step::Seek),
+        1 => any::<bool>().prop_map(Step::Play),
+        4 => Just(Step::Play(true)),
+        10 => (1usize..1000, 1usize..500)
+            .prop_map(|(frames, block)| Step::Fill { frames, block }),
+    ];
+    prop::collection::vec(step, 1..150)
+}
+
+/// A song that sounds from the start, for the steps to change.
+fn song() -> Vec<Command> {
+    vec![
+        Command::AddTrack,
+        add_clip(0, 0),
+        add_note(0, 0, 8 * 120, 60, 100),
+        add_note(0, 120, 7 * 120, 61, 50),
+        add_note(0, 8 * 120, 8 * 120, 60, 100),
+        Command::AddTrack,
+        add_clip(1, 0),
+        add_note(1, 0, 4 * PPQ, 62, 70),
+    ]
+}
+
+/// The frames on which a note starts and stops, its pitch and its velocity.
+type Note = (u64, u64, u8, u8);
+
+/// A voice as the rules say it is heard.
+#[derive(Debug)]
+struct Voice {
+    /// The note that started it, until its note-off.
+    note: Option<Note>,
+    pitch: u8,
+    velocity: u8,
+    /// How many frames it has sounded for, and how many it lasts.
+    elapsed: usize,
+    length: usize,
+}
+
+impl Voice {
+    fn release(&mut self) {
+        if self.note.take().is_some() {
+            self.length = self.length.min(self.elapsed + FADE);
+        }
+    }
+
+    /// Adds its next frame to `out`.
+    fn add(&mut self, track: &Part, out: &mut Frame) {
+        let envelope = ((self.elapsed + 1) as f32 / FADE as f32)
+            .min((self.length - self.elapsed) as f32 / FADE as f32)
+            .min(1.0);
+        let cycles = f64::from(FREQUENCIES[usize::from(self.pitch)]) / f64::from(RATE.get());
+        let turns = self.elapsed as f64 * cycles.fract();
+        let wave = 4.0 * (turns.fract() as f32 - 0.5).abs() - 1.0;
+        for (sample, gain) in out.iter_mut().zip(track.gains) {
+            let level = f32::from(self.velocity) / 127.0 * gain * track.master;
+            *sample += level * envelope * wave;
+        }
+        self.elapsed += 1;
+    }
+}
+
+/// A track of a snapshot as the rules know it.
+#[derive(Debug)]
+struct Part {
+    /// No other track ever has this number.
+    number: usize,
+    gains: Frame,
+    master: f32,
+    notes: Vec<Note>,
+}
+
+/// A snapshot as the rules know it.
+#[derive(Debug)]
+struct Plan {
+    looped: Option<Range<u64>>,
+    tracks: Vec<Part>,
+    /// Whether it has played a frame.
+    played: bool,
+}
+
+/// What the rules say is heard, worked out frame by frame from a list of
+/// every note.
+#[derive(Debug, Default)]
+struct Oracle {
+    /// The number of each track of the project, and of the next new track.
+    tracks: Vec<usize>,
+    next: usize,
+    /// The snapshot in the slot, the one that plays, and whether the one
+    /// before it waits to be collected (ADR 18).
+    slot: Option<Plan>,
+    current: Option<Plan>,
+    retired: bool,
+    playing: bool,
+    seek: Option<u64>,
+    position: u64,
+    /// The voices of each track by its number, in the order in which they
+    /// started.
+    voices: BTreeMap<usize, Vec<Voice>>,
+    reached: Reached,
+}
+
+/// How often each rule decided what becomes of a note that sounds.
+#[derive(Debug, Default)]
+struct Reached {
+    kept: usize,
+    changed: usize,
+    looped: usize,
+    reset: usize,
+    removed: usize,
+}
+
+impl Oracle {
+    /// Follows an edit that left `count` tracks.
+    fn edited(&mut self, count: usize) {
+        self.tracks.truncate(count);
+        while self.tracks.len() < count {
+            self.tracks.push(self.next);
+            self.next += 1;
+        }
+    }
+
+    fn plan(&self, project: &Project, looped: Option<Range<u64>>) -> Plan {
+        let master = project.master_volume() as f32 / 1000.0;
+        let numbers = self.tracks.iter().enumerate();
+        let mut tracks: Vec<_> = numbers
+            .map(|(track, &number)| {
+                let track = project.track(track as u64).unwrap();
+                let volume = track.volume as f32 / 1000.0;
+                let gains = [
+                    volume * ((200.0 - track.pan as f32) / 100.0).min(1.0),
+                    volume * (track.pan as f32 / 100.0).min(1.0),
+                ];
+                Part {
+                    number,
+                    gains,
+                    master,
+                    notes: Vec::new(),
+                }
+            })
+            .collect();
+        for event in project.schedule(RATE.get().into()) {
+            match event {
+                Event::On {
+                    sample,
+                    track,
+                    pitch,
+                    velocity,
+                } => tracks[track as usize]
+                    .notes
+                    .push((sample as u64, u64::MAX, pitch, velocity)),
+                Event::Off {
+                    sample,
+                    track,
+                    pitch,
+                } => {
+                    let mut notes = tracks[track as usize].notes.iter_mut();
+                    let note = notes.find(|note| note.1 == u64::MAX && note.2 == pitch);
+                    note.unwrap().1 = sample as u64;
+                }
+            }
+        }
+        Plan {
+            looped,
+            tracks,
+            played: false,
+        }
+    }
+
+    fn fill(&mut self, frames: usize) -> Vec<Frame> {
+        let mut out = vec![[0.0; 2]; frames];
+        if !self.retired
+            && let Some(plan) = self.slot.take()
+        {
+            self.retired = self.current.replace(plan).is_some();
+        }
+        if let Some(frame) = self.seek.take() {
+            self.position = frame;
+            let sounding = self.voices.values().flatten();
+            self.reached.reset += sounding.filter(|voice| voice.note.is_some()).count();
+            self.voices.clear();
+        }
+        if let Some(plan) = &mut self.current
+            && self.playing
+        {
+            if !plan.played {
+                plan.played = true;
+                let numbers: Vec<_> = plan.tracks.iter().map(|track| track.number).collect();
+                let before = self.voices.len();
+                self.voices.retain(|number, _| numbers.contains(number));
+                self.reached.removed += before - self.voices.len();
+                for Part { number, notes, .. } in &plan.tracks {
+                    for voice in self.voices.entry(*number).or_default() {
+                        let Some((on, off, pitch, _)) = voice.note else {
+                            continue;
+                        };
+                        // The velocity may differ.
+                        if notes.iter().any(|n| (n.0, n.1, n.2) == (on, off, pitch)) {
+                            self.reached.kept += 1;
+                        } else {
+                            voice.release();
+                            self.reached.changed += 1;
+                        }
+                    }
+                }
+            }
+            for out in &mut out {
+                for part in &plan.tracks {
+                    let voices = self.voices.entry(part.number).or_default();
+                    for voice in voices.iter_mut() {
+                        if voice.note.is_some_and(|note| note.1 == self.position) {
+                            voice.release();
+                        }
+                    }
+                    for note in part.notes.iter().filter(|note| note.0 == self.position) {
+                        voices.push(Voice {
+                            note: Some(*note),
+                            pitch: note.2,
+                            velocity: note.3,
+                            elapsed: 0,
+                            length: (note.1 - note.0) as usize,
+                        });
+                    }
+                    voices.retain(|voice| voice.elapsed < voice.length);
+                    for voice in voices {
+                        voice.add(part, out);
+                    }
+                }
+                self.position += 1;
+                if let Some(looped) = &plan.looped
+                    && self.position == looped.end
+                {
+                    self.position = looped.start;
+                    for voice in self.voices.values_mut().flatten() {
+                        self.reached.looped += usize::from(voice.note.is_some());
+                        voice.release();
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Runs `steps` on a window and on the oracle, and checks that they play the
+/// same frames, bit for bit. Returns how often the rules were reached.
+fn run(steps: &[Step]) -> Result<Reached, TestCaseError> {
+    let mut window = Window::new(&[]);
+    let mut oracle = Oracle {
+        playing: true,
+        ..Oracle::default()
+    };
+    for command in song() {
+        window.apply(&[command]);
+        oracle.edited(window.project().track_count() as usize);
+    }
+    let first = [Step::Publish, Step::Collect];
+    for (index, step) in first.iter().chain(steps).enumerate() {
+        match step {
+            Step::Edit(edit) => {
+                window.edit(*edit);
+                oracle.edited(window.project().track_count() as usize);
+            }
+            Step::Loop(looped) => window.looped = looped.clone(),
+            Step::Publish => {
+                let snapshot = window.snapshot();
+                window.publisher.publish(snapshot);
+                let looped = window.score().looped_frames();
+                oracle.slot = Some(oracle.plan(window.project(), looped));
+            }
+            Step::Discard => drop(window.snapshot()),
+            Step::Collect => {
+                window.publisher.collect();
+                oracle.retired = false;
+            }
+            Step::Seek(frame) => {
+                window.transport.seek(*frame);
+                oracle.seek = Some(*frame);
+            }
+            Step::Play(playing) => {
+                if *playing {
+                    window.transport.play();
+                } else {
+                    window.transport.stop();
+                }
+                oracle.playing = *playing;
+            }
+            &Step::Fill { frames, block } => {
+                let played = window.play(frames, block);
+                let mut expected = Vec::new();
+                while expected.len() < frames {
+                    expected.extend(oracle.fill(block.min(frames - expected.len())));
+                }
+                let differs = (0..frames).find(|&frame| {
+                    played[frame].map(f32::to_bits) != expected[frame].map(f32::to_bits)
+                });
+                prop_assert!(
+                    differs.is_none(),
+                    "step {index}, frame {differs:?} of {frames}: played {:?}, expected {:?}",
+                    differs.map(|frame| played[frame]),
+                    differs.map(|frame| expected[frame])
+                );
+                prop_assert_eq!(window.transport.position(), oracle.position);
+            }
+        }
+    }
+    Ok(oracle.reached)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    /// Whatever the edits, seeks, loops and blocks, and whenever snapshots
+    /// are made, published, taken and collected, playback is what the rules
+    /// of ADR 38 and ADR 39 say, bit for bit. So no note sounds longer than
+    /// they allow.
+    #[test]
+    fn playback_follows_the_rules_for_any_edits(steps in steps()) {
+        run(&steps)?;
+    }
+}
+
+/// The steps that the property test generates reach each rule often.
+#[test]
+fn the_steps_reach_each_rule() {
+    let mut runner = TestRunner::deterministic();
+    let mut total = Reached::default();
+    for _ in 0..128 {
+        let steps = steps().new_tree(&mut runner).unwrap().current();
+        let reached = run(&steps).unwrap();
+        total.kept += reached.kept;
+        total.changed += reached.changed;
+        total.looped += reached.looped;
+        total.reset += reached.reset;
+        total.removed += reached.removed;
+    }
+    let Reached {
+        kept,
+        changed,
+        looped,
+        reset,
+        removed,
+    } = total;
+    for hits in [kept, changed, looped, reset, removed] {
+        assert!(hits >= MIN_HITS, "{total:?}");
     }
 }
