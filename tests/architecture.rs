@@ -31,7 +31,9 @@ const CRATES: &[(&str, &[&str])] = &[
         "pathos",
         &[
             "pathos-agent",
+            "pathos-assets",
             "pathos-core",
+            "pathos-folder",
             "pathos-playback",
             "pathos-render",
         ],

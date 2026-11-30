@@ -4089,10 +4089,13 @@ version = "0.1.0"
 dependencies = [
  "gpui",
  "pathos-agent",
+ "pathos-assets",
  "pathos-core",
+ "pathos-folder",
  "pathos-playback",
  "pathos-render",
  "proc-macro2",
+ "proptest",
  "serde_json",
  "syn 2.0.119",
 ]

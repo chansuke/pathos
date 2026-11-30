@@ -7,9 +7,10 @@ use std::path::PathBuf;
 
 use pathos_agent::{Proposals, Request, Response};
 use pathos_core::{Document, Tick};
+use pathos_folder::{FolderError, load_audio};
 use pathos_playback::engine::Snapshot;
 use pathos_playback::state::States;
-use pathos_render::{Assets, AudioCache, AudioError, Score, TrackState, find};
+use pathos_render::{AudioCache, Score, TrackState};
 
 use crate::editor::{self, Editor, Input, Key};
 use crate::file::{self, Saved};
@@ -139,7 +140,7 @@ impl Controller {
     /// gives its tracks new states, so that nothing of the tracks of the old
     /// document is heard.
     pub fn replace(&mut self, document: Document, path: PathBuf) {
-        self.saved = Saved::new(Some(path), &document);
+        self.saved = Saved::new(path, &document);
         self.editor = Editor::new(document);
         self.states = States::default();
         self.looping = None;
@@ -173,7 +174,7 @@ impl Controller {
         if path.exists() {
             self.open_path(path)
         } else {
-            self.saved = Saved::new(Some(path), self.editor.document());
+            self.saved = Saved::planned(path, self.editor.document());
             false
         }
     }
@@ -257,10 +258,10 @@ impl Controller {
         self.unplayable.is_none()
     }
 
-    fn score(&mut self, sample_rate: NonZeroU32) -> Result<Score, AudioError> {
+    fn score(&mut self, sample_rate: NonZeroU32) -> Result<Score, FolderError> {
         let heard = self.editor.heard();
-        let assets = Assets::new();
-        let load = |asset: &_| find(&assets, asset);
+        let folder = self.saved.folder();
+        let load = |asset: &_| load_audio(folder.as_ref(), asset);
         let mut score = Score::cached(&heard, sample_rate, &mut self.audio, load)?;
         if let Some(ticks) = &self.looping {
             score = score.looped(ticks.clone());
@@ -313,7 +314,9 @@ mod tests {
     use std::sync::Arc;
 
     use pathos_agent::Status;
+    use pathos_assets::{Asset, AssetFolder, Channels, MAX_STATE_BYTES, PluginState};
     use pathos_core::{Command, Edit, PPQ};
+    use pathos_folder::{freeze, set_state};
     use pathos_playback::engine::{Engine, Transport};
     use pathos_playback::handoff::{Publisher, handoff};
 
@@ -341,9 +344,14 @@ mod tests {
         fn sounds(&mut self, controller: &mut Controller) -> bool {
             self.publisher.publish(controller.snapshot(RATE).unwrap());
             self.publisher.collect();
+            self.block().iter().any(|&sample| sample != 0.0)
+        }
+
+        /// The next block.
+        fn block(&mut self) -> [f32; 256] {
             let mut out = [0.0; 256];
             self.engine.fill(&mut out, 2);
-            out.iter().any(|&sample| sample != 0.0)
+            out
         }
     }
 
@@ -669,5 +677,225 @@ mod tests {
                 length: 3840,
             })
         }));
+    }
+
+    /// A quarter of a second at 24 kHz on both channels.
+    fn recording() -> Asset {
+        let rate = NonZeroU32::new(24_000).unwrap();
+        let samples = (0..6_000u16).map(|index| f32::from(index % 50) / 100.0);
+        Asset::new(rate, Channels::Mono, samples.collect()).unwrap()
+    }
+
+    fn plugin_state() -> PluginState {
+        PluginState::new(b"state".to_vec()).unwrap()
+    }
+
+    /// A track with a plugin that has a state and is frozen.
+    fn frozen() -> Document {
+        let mut document = document(&["add-track", "set-plugin 0 clap synth"]);
+        for command in [set_state(0, &plugin_state()), freeze(0, &recording())] {
+            document.edit(Edit::Apply(command)).unwrap();
+        }
+        document
+    }
+
+    /// The file `name` with the project `frozen` and its folder.
+    fn store_frozen(scratch: &Scratch, name: &str) -> (PathBuf, AssetFolder) {
+        let path = scratch.0.join(name);
+        fs::write(&path, frozen().save()).unwrap();
+        let folder = AssetFolder::beside(&path).unwrap();
+        folder.store(&recording()).unwrap();
+        folder.store_state(&plugin_state()).unwrap();
+        (path, folder)
+    }
+
+    /// Whatever is wrong in the folder of a file, the error names it, nothing
+    /// opens, nothing on the disk changes, and the open document, what is
+    /// shown of it and what is heard stay as they were.
+    #[test]
+    fn a_file_whose_references_are_wrong_does_not_open() {
+        let scratch = Scratch::new("references");
+        let (open_path, _) = store_frozen(&scratch, "open.pathos");
+        let (asset, state) = (recording(), plugin_state());
+        let stating = |frames: u64, rate: u64, channels: u64| {
+            let hash = asset.id();
+            format!("freeze-track 0 {hash} {frames} {rate} {channels}\n")
+        };
+        let right = Edit::Apply(freeze(0, &asset)).to_string() + "\n";
+        type Damage<'a> = &'a dyn Fn(&std::path::Path, &AssetFolder);
+        let replace = |path: &std::path::Path, with: String| {
+            let text = fs::read_to_string(path).unwrap().replace(&right, &with);
+            fs::write(path, text).unwrap();
+        };
+        let no_state: Damage = &|_, folder| fs::remove_file(folder.state_file(state.id())).unwrap();
+        let frames: Damage = &|path, _| replace(path, stating(6_001, 24_000, 1));
+        let rate: Damage = &|path, _| replace(path, stating(6_000, 24_001, 1));
+        let channels: Damage = &|path, _| replace(path, stating(6_000, 24_000, 2));
+        // The second one is undone.
+        let disagree: Damage =
+            &|path, _| replace(path, format!("{right}{}undo\n", stating(1, 24_000, 1)));
+        let no_folder: Damage = &|_, folder| fs::remove_dir_all(folder.path()).unwrap();
+        let undone: Damage = &|path, folder| {
+            replace(path, format!("{right}undo\n"));
+            fs::remove_file(folder.file(asset.id())).unwrap();
+        };
+        let sample: Damage = &|_, folder| {
+            let file = folder.file(asset.id());
+            let mut bytes = fs::read(&file).unwrap();
+            *bytes.last_mut().unwrap() ^= 1;
+            fs::write(file, bytes).unwrap();
+        };
+        let cut: Damage = &|_, folder| {
+            let file = folder.file(asset.id());
+            let bytes = fs::read(&file).unwrap();
+            fs::write(file, &bytes[..bytes.len() - 1]).unwrap();
+        };
+        let byte: Damage = &|_, folder| {
+            fs::write(folder.state_file(state.id()), b"statf").unwrap();
+        };
+        let large: Damage = &|_, folder| {
+            let file = fs::File::create(folder.state_file(state.id())).unwrap();
+            file.set_len(MAX_STATE_BYTES as u64 + 1).unwrap();
+        };
+        let cases: [(&str, Damage, &str); 11] = [
+            ("asset", undone, "its file is missing"),
+            ("asset", no_folder, "its file is missing"),
+            ("asset", sample, "its file holds other audio"),
+            ("asset", cut, "its file is damaged: the file is cut off"),
+            ("asset", frames, "it has 6000 frames and not 6001"),
+            (
+                "asset",
+                rate,
+                "its sample rate is 24000 Hz and not 24001 Hz",
+            ),
+            ("asset", channels, "its number of channels is 1 and not 2"),
+            ("asset", disagree, "it has 6000 frames and not 1"),
+            ("plugin state", no_state, "its file is missing"),
+            ("plugin state", byte, "its file holds another state"),
+            ("plugin state", large, "its file has more than 64 MiB"),
+        ];
+        for (case, (kind, damage, problem)) in cases.into_iter().enumerate() {
+            let mut controller = Controller::default();
+            assert!(controller.open_path(open_path.clone()));
+            let mut playback = Playback::new();
+            let mut undisturbed = Playback::new();
+            assert!(playback.sounds(&mut controller));
+            assert!(undisturbed.sounds(&mut controller));
+            controller.toggle_loop();
+            let looping = controller.looping.clone();
+            let Response::Proposed { id } = controller.handle_request(Request::Propose {
+                summary: String::new(),
+                commands: vec!["mute-track 0".into()],
+                anchor: None,
+            }) else {
+                panic!("expected Proposed");
+            };
+
+            let name = format!("wrong-{case}.pathos");
+            let (path, folder) = store_frozen(&scratch, &name);
+            damage(&path, &folder);
+            let listing = || {
+                let entries = fs::read_dir(folder.path());
+                let entries = entries.into_iter().flatten().map(|entry| entry.unwrap());
+                let mut files: Vec<_> = entries
+                    .map(|entry| {
+                        let data = entry.metadata().unwrap();
+                        (entry.path(), data.len(), data.modified().unwrap())
+                    })
+                    .collect();
+                files.sort();
+                files
+            };
+            let (files, text) = (listing(), fs::read_to_string(&path).unwrap());
+            assert!(!controller.open_path(path.clone()), "case {case}");
+            let id_of = if kind == "asset" {
+                asset.id().to_string()
+            } else {
+                state.id().to_string()
+            };
+            let expected = format!("cannot open {}: {kind} {id_of}: {problem}", path.display());
+            assert_eq!(controller.status(None), Some((expected, true)));
+            assert_eq!(listing(), files);
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+
+            assert_eq!(controller.editor.document(), &frozen());
+            assert_eq!(controller.saved.path(), Some(open_path.as_path()));
+            assert_eq!(controller.looping, looping);
+            assert_eq!(controller.proposals.status(id), Some(Status::Pending));
+            assert!(controller.playable());
+            assert!(playback.sounds(&mut controller));
+            let expected = undisturbed.block();
+            assert_eq!(playback.block(), undisturbed.block());
+            assert_ne!(expected, [0.0; 256]);
+        }
+    }
+
+    /// A frozen track plays from the folder, whatever edit follows. What it
+    /// plays is loaded once, so an edit does not need its file again, until
+    /// nothing plays it. Then playback cannot go on until the file is back.
+    #[test]
+    fn a_frozen_track_plays_from_the_folder() {
+        let scratch = Scratch::new("plays");
+        let (path, folder) = store_frozen(&scratch, "song.pathos");
+        let file = folder.file(recording().id());
+        let aside = scratch.0.join("aside");
+        let mut controller = Controller::default();
+        let mut playback = Playback::new();
+        assert!(controller.open_path(path));
+        assert!(playback.sounds(&mut controller));
+
+        fs::rename(&file, &aside).unwrap();
+        assert!(controller.handle(Input::Key(Key::AddTrack)));
+        assert!(playback.sounds(&mut controller));
+        for _ in 0..2 {
+            assert!(controller.handle(Input::Key(Key::Undo)));
+        }
+        // The second one took the freeze back, so its track is silent.
+        assert!(!playback.sounds(&mut controller));
+        assert_eq!(controller.status(None), None);
+
+        // The snapshot that the engine retired is the last with the audio.
+        playback.publisher.collect();
+        assert!(controller.handle(Input::Key(Key::Redo)));
+        assert!(controller.snapshot(RATE).is_none());
+        assert!(!controller.playable());
+        let missing = format!(
+            "cannot play: asset {}: its file is missing",
+            recording().id()
+        );
+        assert_eq!(
+            controller.status(Some("no device")),
+            Some((missing.clone(), true))
+        );
+        // A saved file does not hide it, and a failure comes first.
+        controller.notice = Some(Notice::Saved(PathBuf::from("x")));
+        assert_eq!(controller.status(None), Some((missing, true)));
+        controller.notice = Some(Notice::Failed("no".into()));
+        assert_eq!(controller.status(None), Some(("no".into(), true)));
+        controller.notice = None;
+
+        fs::rename(&aside, &file).unwrap();
+        assert!(playback.sounds(&mut controller));
+        assert!(controller.playable());
+        assert_eq!(controller.status(None), None);
+    }
+
+    /// Audio that cannot be converted to the rate of the device is an error
+    /// that is shown, and the project opens.
+    #[test]
+    fn audio_that_cannot_be_converted_is_shown() {
+        let scratch = Scratch::new("ratio");
+        let (path, _) = store_frozen(&scratch, "song.pathos");
+        let mut controller = Controller::default();
+        assert!(controller.open_path(path));
+        let rate = NonZeroU32::new(32 * 24_000 + 1).unwrap();
+        assert!(controller.snapshot(rate).is_none());
+        let expected = format!(
+            "cannot play: asset {}: it cannot be converted from 24000 Hz to 768001 Hz: \
+             one sample rate is more than 32 times the other",
+            recording().id()
+        );
+        assert_eq!(controller.status(None), Some((expected, true)));
+        assert!(controller.snapshot(RATE).is_some());
     }
 }
