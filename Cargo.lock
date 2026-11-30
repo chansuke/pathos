@@ -4245,8 +4245,11 @@ dependencies = [
 name = "pathos-plugins"
 version = "0.1.0"
 dependencies = [
+ "pathos-assets",
  "pathos-core",
+ "pathos-measure",
  "pathos-plugin-ipc",
+ "proptest",
 ]
 
 [[package]]

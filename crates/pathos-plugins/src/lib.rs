@@ -6,6 +6,7 @@
 //! thread that may wait, after the user has asked for it.
 
 pub mod find;
+pub mod freeze;
 
 pub use pathos_plugin_ipc::app::HostProgram;
 pub use pathos_plugin_ipc::wait::Cancel;

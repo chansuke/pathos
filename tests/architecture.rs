@@ -29,7 +29,10 @@ const CRATES: &[(&str, &[&str])] = &[
     ("pathos-plugin-host", &["pathos-plugin-ipc"]),
     // It starts processes, so only the window may use it, and no agent can
     // (ADR 41). The tests with the real host are in pathos-plugin-host.
-    ("pathos-plugins", &["pathos-core", "pathos-plugin-ipc"]),
+    (
+        "pathos-plugins",
+        &["pathos-assets", "pathos-core", "pathos-plugin-ipc"],
+    ),
     // Only the tests of pathos-plugin-host use it, so it is never shipped.
     ("pathos-test-plugin", &[]),
     ("pathos-reaper", &["pathos-core", "pathos-render"]),
