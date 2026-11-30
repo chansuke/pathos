@@ -34,7 +34,7 @@ jobs:
             echo "::endgroup::"
 
             echo "::group::Check licenses, advisories and sources"
-            cargo deny check
+            cargo deny --workspace check
             echo "::endgroup::"
 
             # Every crate except pathos-core (which runs against the Lean model

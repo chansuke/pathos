@@ -168,7 +168,7 @@ quick() {
   step clippy "fix each warning; do not add #[allow] to pass it" \
     cargo clippy --locked --workspace --all-targets -- -D warnings
   step deny "read the advisory or license in the log; update or replace the crate (ADR 8)" \
-    cargo deny check
+    cargo deny --workspace check
   step test "fix the code or the test the log names" \
     cargo test --locked --workspace --exclude pathos-core
   if $staged; then
