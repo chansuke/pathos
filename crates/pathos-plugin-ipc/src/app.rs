@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use rustix::event::PollFlags;
 
-use crate::block::{Event, Frame};
+use crate::block::{Event, Frame, Transport};
 use crate::channel::{Channel, ChannelError};
 use crate::memory::SharedRing;
 use crate::message::{Activation, BadMessage, Mode, Parameter, PluginInfo, Reply, Request};
@@ -762,12 +762,13 @@ impl Offline {
     }
 
     /// Fills `out` with the frames of the next block, whose events are
-    /// `events`. Blocks can have different lengths. The plugin is reset
+    /// `events`. `transport` is the song at its first frame. Blocks can have different lengths. The plugin is reset
     /// before the first one. After any error but [`OfflineError::Invalid`],
     /// every later call fails.
     pub fn render(
         &mut self,
         events: &[Event],
+        transport: Transport,
         out: &mut [Frame],
         deadline: Deadline,
         cancel: &Cancel,
@@ -775,7 +776,7 @@ impl Offline {
         if self.progress == Progress::Failed {
             return Err(OfflineError::AfterAnError);
         }
-        let result = self.try_render(events, out, deadline, cancel);
+        let result = self.try_render(events, transport, out, deadline, cancel);
         match result {
             Ok(()) => self.progress = Progress::Later,
             Err(OfflineError::Invalid) => {}
@@ -787,6 +788,7 @@ impl Offline {
     fn try_render(
         &mut self,
         events: &[Event],
+        transport: Transport,
         out: &mut [Frame],
         deadline: Deadline,
         cancel: &Cancel,
@@ -798,7 +800,8 @@ impl Offline {
             stop_notes: false,
             reset: self.progress == Progress::First,
         };
-        let sent = match self.sender.send(out.len(), events, before) {
+        let transport = Some(transport);
+        let sent = match self.sender.send(out.len(), events, transport, before) {
             Ok(sent) => sent,
             Err(NotSent::Invalid) => return Err(OfflineError::Invalid),
             // Each block is taken before the next is sent, so a full ring
@@ -949,6 +952,12 @@ mod tests {
         (host, Channel::new(theirs).unwrap(), raw)
     }
 
+    const START: Transport = Transport {
+        beats: 0.0,
+        seconds: 0.0,
+        tempo: 120.0,
+    };
+
     fn passed() -> Deadline {
         Deadline::after(Duration::ZERO)
     }
@@ -1070,7 +1079,7 @@ mod tests {
         let (_host, ends, _wakes) = start(Mode::Offline);
         let mut offline = Offline::new(ends);
         let cancel = Cancel::new().unwrap();
-        let error = offline.render(&[], &mut out, passed(), &cancel);
+        let error = offline.render(&[], START, &mut out, passed(), &cancel);
         assert!(matches!(error, Err(OfflineError::TimedOut)), "{error:?}");
         assert!(is_left(&offline.done), "offline");
 
@@ -1198,7 +1207,7 @@ mod tests {
             let mut ends = host.activate(48_000, 4, mode, soon()).unwrap().0;
             assert_eq!(*host.check(HANG * 2), Status::Running, "no block waits");
             let mut sender = Sender::new(ends.ring.clone());
-            sender.send(4, &[], Before::default()).unwrap();
+            sender.send(4, &[], None, Before::default()).unwrap();
             ends.max_frames = 4;
             let expected = if hangs { Status::Hung } else { Status::Running };
             assert_eq!(*host.check(HANG), expected);

@@ -15,7 +15,7 @@ use std::time::Duration;
 use pathos_plugin_ipc::app::{
     HANG, Host, HostError, HostProgram, Offline, OfflineError, Playback, Played, Status,
 };
-use pathos_plugin_ipc::block::{Event, EventKind, Frame};
+use pathos_plugin_ipc::block::{Event, EventKind, Frame, Transport};
 use pathos_plugin_ipc::message::VERSION;
 use pathos_plugin_ipc::ring::{NotSent, SLOTS, Taken};
 use pathos_plugin_ipc::wait::{Cancel, Deadline};
@@ -29,6 +29,13 @@ const RATE: u32 = 48_000;
 const BLOCK: usize = 128;
 const SIGNAL_KILL: i32 = 9;
 const SIGNAL_ABORT: i32 = 6;
+
+/// The start of a song, for tests whose plugin does not use it.
+const START: Transport = Transport {
+    beats: 0.0,
+    seconds: 0.0,
+    tempo: 120.0,
+};
 
 /// Long enough for a busy machine. Only a failure waits for all of it.
 fn soon() -> Deadline {
@@ -157,7 +164,9 @@ fn render(offline: &mut Offline, events: &[Event], frames: usize, block: usize) 
                 ..*event
             })
             .collect();
-        offline.render(&events, out, soon(), &cancel).unwrap();
+        offline
+            .render(&events, START, out, soon(), &cancel)
+            .unwrap();
     }
     out
 }
@@ -525,13 +534,15 @@ fn offline_gives_an_error_for_a_crash_a_hang_a_cancel_and_a_failure() {
         let (mut offline, _) = host.offline(RATE, BLOCK as u32, soon()).unwrap();
         let mut out = [[9.0; 2]; BLOCK];
         let mut too_long = [[0.0; 2]; BLOCK + 1];
-        let invalid = offline.render(&[], &mut too_long, soon(), &goes_on);
+        let invalid = offline.render(&[], START, &mut too_long, soon(), &goes_on);
         assert!(matches!(invalid, Err(OfflineError::Invalid)), "{invalid:?}");
-        offline.render(&[], &mut out, soon(), &goes_on).unwrap();
-        let error = offline.render(&[set(FAULT, fault)], &mut out, deadline, cancel);
+        offline
+            .render(&[], START, &mut out, soon(), &goes_on)
+            .unwrap();
+        let error = offline.render(&[set(FAULT, fault)], START, &mut out, deadline, cancel);
         let error = error.unwrap_err();
         assert!(is_expected(&error), "{fault}: {error:?}");
-        let after = offline.render(&[], &mut out, soon(), &goes_on);
+        let after = offline.render(&[], START, &mut out, soon(), &goes_on);
         assert!(
             matches!(after, Err(OfflineError::AfterAnError)),
             "{after:?}"

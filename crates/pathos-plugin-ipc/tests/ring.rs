@@ -14,8 +14,8 @@ use std::ops::Deref;
 use loom::sync::{Arc, Condvar, Mutex};
 use loom::thread;
 
-use pathos_plugin_ipc::block::{Event, EventKind};
-use pathos_plugin_ipc::ring::{Before, NotSent, Player, Receiver, Ring, SLOTS, Taken};
+use pathos_plugin_ipc::block::{Event, EventKind, Transport};
+use pathos_plugin_ipc::ring::{Before, NotSent, Player, Receiver, Ring, SLOTS, Sender, Taken};
 
 #[derive(Clone)]
 struct Shared(Arc<Box<Ring>>);
@@ -168,4 +168,54 @@ fn a_seek_resets_the_plugin_and_drops_the_result() {
         };
         assert_eq!(done, [(1, Before::default()), (2, reset)]);
     });
+}
+
+/// A transport arrives whole with its own block, also in a slot that held
+/// another one, and a block without one does not get an old one.
+#[test]
+fn a_transport_arrives_with_its_own_block() {
+    loom::model(|| {
+        let ring = ring();
+        let mut sender = Sender::new(ring.clone());
+        // Blocks 1 and 3 use one slot. Block 2 has no transport.
+        let song = |block: u32| {
+            let number = f64::from(block);
+            (block != 2).then_some(Transport {
+                beats: number,
+                seconds: number,
+                tempo: number,
+            })
+        };
+        let host = thread::spawn(move || {
+            let mut host = Receiver::new(ring, 1);
+            for _ in 0..2 {
+                do_with_song(&mut host, song);
+            }
+            host
+        });
+        for block in 1..=SLOTS as u32 {
+            let sent = sender.send(1, &[named(block)], song(block), Before::default());
+            sent.unwrap();
+        }
+        let last = SLOTS as u32 + 1;
+        let sent = sender.send(1, &[named(last)], song(last), Before::default());
+        let mut host = host.join().unwrap();
+        if let Err(error) = sent {
+            assert_eq!(error, NotSent::Full);
+        }
+        while do_with_song(&mut host, song) {}
+    });
+}
+
+/// Does the next block, if there is one, and checks its transport.
+fn do_with_song(host: &mut Receiver<Shared>, song: impl Fn(u32) -> Option<Transport>) -> bool {
+    let Some(block) = host.receive().unwrap() else {
+        return false;
+    };
+    let EventKind::Parameter { id, .. } = block.events()[0].kind else {
+        panic!("another event than the one that was sent");
+    };
+    assert_eq!(block.transport(), song(id), "block {id}");
+    block.finish(Some([&[0.0], &[0.0]]));
+    true
 }

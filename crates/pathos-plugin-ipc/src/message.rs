@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 /// The version of the messages and of the shared memory. Change it with
 /// either.
-pub const VERSION: u16 = 2;
+pub const VERSION: u16 = 3;
 /// The largest body of a message. The state of a plugin is the largest one.
 pub const MAX_BODY: usize = 64 << 20;
 pub(crate) const HEADER: usize = 8;

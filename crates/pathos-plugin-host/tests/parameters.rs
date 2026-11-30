@@ -12,7 +12,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use pathos_plugin_ipc::app::{Host, HostError, HostProgram, Offline, Status};
-use pathos_plugin_ipc::block::{Event, EventKind, Frame};
+use pathos_plugin_ipc::block::{Event, EventKind, Frame, Transport};
 use pathos_plugin_ipc::message::{BadMessage, MAX_ITEMS};
 use pathos_plugin_ipc::wait::{Cancel, Deadline};
 use pathos_test_plugin::{
@@ -25,6 +25,13 @@ use proptest::test_runner::TestRunner;
 const RATE: u32 = 48_000;
 const BLOCK: usize = 128;
 const KEY: u8 = 60;
+
+/// The start of a song, for tests whose plugin does not use it.
+const START: Transport = Transport {
+    beats: 0.0,
+    seconds: 0.0,
+    tempo: 120.0,
+};
 
 /// Long enough for a busy machine. Only a failure waits for all of it.
 fn soon() -> Deadline {
@@ -66,7 +73,9 @@ fn render(offline: &mut Offline, events: &[Event]) -> Vec<Frame> {
     let events = [events, &[on]].concat();
     let mut out = vec![[9.0; 2]; BLOCK];
     let cancel = Cancel::new().unwrap();
-    offline.render(&events, &mut out, soon(), &cancel).unwrap();
+    offline
+        .render(&events, START, &mut out, soon(), &cancel)
+        .unwrap();
     out
 }
 

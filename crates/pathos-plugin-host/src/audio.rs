@@ -7,10 +7,13 @@ use std::thread::{self, JoinHandle};
 
 use clack_extensions::note_ports::NoteDialect;
 use clack_extensions::params::PluginParams;
-use clack_host::events::Match;
-use clack_host::events::event_types::{MidiEvent, NoteOffEvent, NoteOnEvent, ParamValueEvent};
+use clack_host::events::event_types::{
+    MidiEvent, NoteOffEvent, NoteOnEvent, ParamValueEvent, TransportEvent, TransportFlags,
+};
+use clack_host::events::{EventFlags, Match};
 use clack_host::prelude::*;
-use pathos_plugin_ipc::block::{Event, EventKind};
+use clack_host::utils::{BeatTime, SecondsTime};
+use pathos_plugin_ipc::block::{Event, EventKind, Transport};
 use pathos_plugin_ipc::memory::SharedRing;
 use pathos_plugin_ipc::process::end_now;
 use pathos_plugin_ipc::ring::{Before, MAX_EVENTS, Receiver};
@@ -20,6 +23,8 @@ use crate::callbacks::{Asked, Callbacks, become_audio_thread, take};
 use crate::ports::{Layout, PortBuffers};
 
 const KEYS: u8 = 128;
+/// The beats of a bar. The song has no other meter than 4/4 yet.
+const BEATS_IN_BAR: u16 = 4;
 /// The most events of a block for the plugin: a note-off for each key and
 /// MIDI's "all notes off", and then the block's own.
 const MAX_INPUT: usize = KEYS as usize + 1 + MAX_EVENTS;
@@ -110,6 +115,7 @@ fn run(
                 Ok(Some(block)) => {
                     let before = block.before();
                     let frames = block.frames();
+                    let song = block.transport().map(song);
                     if before.reset {
                         processor.reset();
                         exchange.keys = 0;
@@ -126,7 +132,13 @@ fn run(
                     // The buffers fit only the ports that were read. After
                     // a change, the blocks fail until the next activation.
                     let processed = !asked.ports_changed.load(Ordering::Acquire)
-                        && process(&mut processor, buffers, frames, exchange.time);
+                        && process(
+                            &mut processor,
+                            buffers,
+                            frames,
+                            exchange.time,
+                            song.as_ref(),
+                        );
                     exchange.time += frames as u64;
                     block.finish(buffers.ports.main().filter(|_| processed));
                     exchange.done.wake();
@@ -169,6 +181,7 @@ fn process(
     buffers: &mut Buffers,
     frames: usize,
     time: u64,
+    song: Option<&TransportEvent>,
 ) -> bool {
     let Ok(processor) = processor.as_started_mut() else {
         return false;
@@ -181,9 +194,40 @@ fn process(
             &buffers.events.as_input(),
             &mut OutputEvents::void(),
             Some(time),
-            None,
+            song,
         )
         .is_ok()
+}
+
+/// What CLAP calls the transport, which was checked, at the first frame of a
+/// block. The bar follows from the position that the plugin gets, since that
+/// can be rounded up to the next bar.
+fn song(transport: Transport) -> TransportEvent {
+    let beats = BeatTime::from_float(transport.beats);
+    // A valid position is less than 2 to the power of 32, so the bar fits.
+    let bar = beats.to_int() / i64::from(BEATS_IN_BAR);
+    TransportEvent {
+        header: EventHeader::new_core(0, EventFlags::empty()),
+        flags: TransportFlags::from_iter([
+            TransportFlags::HAS_TEMPO,
+            TransportFlags::HAS_BEATS_TIMELINE,
+            TransportFlags::HAS_SECONDS_TIMELINE,
+            TransportFlags::HAS_TIME_SIGNATURE,
+            TransportFlags::IS_PLAYING,
+        ]),
+        song_pos_beats: beats,
+        song_pos_seconds: SecondsTime::from_float(transport.seconds),
+        tempo: transport.tempo,
+        tempo_inc: 0.0,
+        loop_start_beats: BeatTime::default(),
+        loop_end_beats: BeatTime::default(),
+        loop_start_seconds: SecondsTime::default(),
+        loop_end_seconds: SecondsTime::default(),
+        bar_start: BeatTime::from_int(bar * i64::from(BEATS_IN_BAR)),
+        bar_number: bar as i32,
+        time_signature_numerator: BEATS_IN_BAR,
+        time_signature_denominator: 4,
+    }
 }
 
 /// Adds the events of a block for the plugin. Before them, if the block says

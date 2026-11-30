@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::array;
 use std::ops::Deref;
 
-use crate::block::{EVENT_WORDS, Event, EventKind, Frame, are_valid};
+use crate::block::{EVENT_WORDS, Event, EventKind, Frame, TRANSPORT_WORDS, Transport, are_valid};
 
 /// The number of blocks that can wait for the host.
 pub const SLOTS: usize = if cfg!(loom) { 2 } else { 4 };
@@ -31,8 +31,10 @@ pub const MAX_EVENTS: usize = if cfg!(loom) { 1 } else { 1024 };
 
 const STOP_NOTES: u32 = 1;
 const RESET: u32 = 2;
+/// The words of the transport are written.
+const TRANSPORT: u32 = 4;
 /// Every flag that there is.
-const FLAGS: u32 = 3;
+const FLAGS: u32 = 7;
 
 const PROCESSED: u32 = 1;
 const FAILED: u32 = 2;
@@ -52,6 +54,7 @@ struct Slot {
     frames: AtomicU32,
     event_count: AtomicU32,
     outcome: AtomicU32,
+    transport: [AtomicU64; TRANSPORT_WORDS],
     events: [[AtomicU64; EVENT_WORDS]; MAX_EVENTS],
     samples: [[AtomicU32; 2]; MAX_FRAMES],
 }
@@ -83,6 +86,7 @@ impl Ring {
                     frames: zero(0),
                     event_count: zero(0),
                     outcome: zero(0),
+                    transport: array::from_fn(|_| AtomicU64::new(0)),
                     events: array::from_fn(|_| array::from_fn(|_| AtomicU64::new(0))),
                     samples: array::from_fn(|_| array::from_fn(zero)),
                 }),
@@ -147,7 +151,7 @@ pub enum NotSent {
     /// The host has not done the block that was last sent in the slot.
     Full,
     /// The block has no frames, too many frames or too many events, or an
-    /// event that is not valid or not in order.
+    /// event or a transport that is not valid, or an event out of order.
     Invalid,
     /// The host wrote a value that the protocol does not allow.
     Broken,
@@ -205,12 +209,14 @@ impl<R: Deref<Target = Ring>> Sender<R> {
         &mut self,
         frames: usize,
         events: &[Event],
+        transport: Option<Transport>,
         before: Before,
     ) -> Result<Sent, NotSent> {
         let length = u32::try_from(frames).map_err(|_| NotSent::Invalid)?;
         if !(1..=MAX_FRAMES).contains(&frames)
             || events.len() > MAX_EVENTS
             || !are_valid(events, length)
+            || transport.is_some_and(|transport| !transport.is_valid())
         {
             return Err(NotSent::Invalid);
         }
@@ -221,18 +227,24 @@ impl<R: Deref<Target = Ring>> Sender<R> {
             Reached::NotYet => return Err(NotSent::Full),
             Reached::Broken => return Err(NotSent::Broken),
         }
-        let flags = match (before.stop_notes, before.reset) {
-            (false, false) => 0,
-            (true, false) => STOP_NOTES,
-            (false, true) => RESET,
-            (true, true) => FLAGS,
-        };
+        let flags = [
+            (before.stop_notes, STOP_NOTES),
+            (before.reset, RESET),
+            (transport.is_some(), TRANSPORT),
+        ];
+        let flags = flags.iter().filter(|(is_set, _)| *is_set);
+        let flags = flags.map(|(_, flag)| flag).sum();
         slot.flags.store(flags, Ordering::Relaxed);
         slot.frames.store(length, Ordering::Relaxed);
         slot.event_count
             .store(events.len() as u32, Ordering::Relaxed);
         for (place, event) in slot.events.iter().zip(events) {
             for (place, word) in place.iter().zip(event.to_words()) {
+                place.store(word, Ordering::Relaxed);
+            }
+        }
+        if let Some(transport) = transport {
+            for (place, word) in slot.transport.iter().zip(transport.to_words()) {
                 place.store(word, Ordering::Relaxed);
             }
         }
@@ -338,10 +350,18 @@ impl<R: Deref<Target = Ring>> Receiver<R> {
         if !are_valid(events, length) {
             return Err(Broken);
         }
+        let transport = (flags & TRANSPORT != 0).then(|| {
+            let words = array::from_fn(|word| slot.transport[word].load(Ordering::Relaxed));
+            Transport::from_words(words)
+        });
+        if transport.is_some_and(|transport| !transport.is_valid()) {
+            return Err(Broken);
+        }
         Ok(Some(Received {
             slot,
             next: &mut self.next,
             frames,
+            transport,
             before: Before {
                 stop_notes: flags & STOP_NOTES != 0,
                 reset: flags & RESET != 0,
@@ -356,6 +376,7 @@ pub struct Received<'a> {
     slot: &'a Slot,
     next: &'a mut u64,
     frames: usize,
+    transport: Option<Transport>,
     before: Before,
     events: &'a [Event],
 }
@@ -363,6 +384,10 @@ pub struct Received<'a> {
 impl Received<'_> {
     pub fn frames(&self) -> usize {
         self.frames
+    }
+
+    pub fn transport(&self) -> Option<Transport> {
+        self.transport
     }
 
     pub fn before(&self) -> Before {
@@ -451,7 +476,7 @@ impl<R: Deref<Target = Ring>> Player<R> {
         let sent = if out.len() > max_frames {
             Err(NotSent::Invalid)
         } else {
-            self.sender.send(out.len(), events, self.before)
+            self.sender.send(out.len(), events, None, self.before)
         };
         let sent = match sent {
             Ok(sent) => {
@@ -576,7 +601,7 @@ mod tests {
             stop_notes: true,
             reset: true,
         };
-        Sender::new(ring).send(1, &[], both).unwrap();
+        Sender::new(ring).send(1, &[], None, both).unwrap();
         assert_eq!(answer(&mut host, 0.0), both);
     }
 
@@ -609,13 +634,13 @@ mod tests {
             ([0.0, f32::NAN], [0.0; 2], Taken::NotFinite),
             ([0.0; 2], [f32::INFINITY, 0.0], Taken::NotFinite),
         ] {
-            let sent = sender.send(2, &[], Before::default()).unwrap();
+            let sent = sender.send(2, &[], None, Before::default()).unwrap();
             let block = host.receive().unwrap().unwrap();
             block.finish(Some([&left, &right]));
             silent(&sender, &sent, expected);
         }
         for result in [None, Some([&[0.0; 2][..], &[0.0; 1][..]])] {
-            let sent = sender.send(2, &[], Before::default()).unwrap();
+            let sent = sender.send(2, &[], None, Before::default()).unwrap();
             assert!(!sender.is_done(&sent));
             host.receive().unwrap().unwrap().finish(result);
             assert!(sender.is_done(&sent));
@@ -628,7 +653,7 @@ mod tests {
     fn a_block_that_is_not_valid_is_not_sent() {
         let mut sender = Sender::new(ring());
         let mut send =
-            |frames, events: &[Event]| sender.send(frames, events, Before::default()).err();
+            |frames, events: &[Event]| sender.send(frames, events, None, Before::default()).err();
         let invalid = Some(NotSent::Invalid);
         assert_eq!(send(0, &[]), invalid);
         assert_eq!(send(MAX_FRAMES + 1, &[]), invalid);
@@ -641,7 +666,7 @@ mod tests {
     fn the_host_refuses_every_value_that_is_out_of_range() {
         let cases: [fn(&Slot); 6] = [
             |slot| slot.sent.0.store(9, Ordering::Relaxed),
-            |slot| slot.flags.store(4, Ordering::Relaxed),
+            |slot| slot.flags.store(FLAGS + 1, Ordering::Relaxed),
             |slot| slot.frames.store(0, Ordering::Relaxed),
             |slot| slot.frames.store(5, Ordering::Relaxed),
             |slot| slot.event_count.store(u32::MAX, Ordering::Relaxed),
@@ -651,16 +676,76 @@ mod tests {
             let ring = ring();
             let mut host = Receiver::new(ring.clone(), 4);
             let mut sender = Sender::new(ring.clone());
-            sender.send(4, &[ON], Before::default()).unwrap();
+            sender.send(4, &[ON], None, Before::default()).unwrap();
             corrupt(ring.slot(1));
             assert!(host.receive().is_err(), "case {case}");
         }
         // The event is after the end of a block that became shorter.
         let ring = ring();
         let mut sender = Sender::new(ring.clone());
-        sender.send(4, &[ON], Before::default()).unwrap();
+        sender.send(4, &[ON], None, Before::default()).unwrap();
         ring.slot(1).frames.store(1, Ordering::Relaxed);
         assert!(Receiver::new(ring, 4).receive().is_err());
+    }
+
+    const SONG: Transport = Transport {
+        beats: 1.5,
+        seconds: 0.75,
+        tempo: 120.0,
+    };
+
+    #[test]
+    fn each_block_has_its_own_transport_or_none() {
+        let ring = ring();
+        let mut host = Receiver::new(ring.clone(), 1);
+        let mut sender = Sender::new(ring.clone());
+        for block in 0..4 * SLOTS {
+            // Each slot has some blocks with a transport and some without.
+            let transport = (block % 3 != 0).then_some(Transport {
+                beats: block as f64,
+                ..SONG
+            });
+            let before = Before {
+                stop_notes: block % 2 == 0,
+                reset: block % 5 == 0,
+            };
+            sender.send(1, &[], transport, before).unwrap();
+            assert_eq!(host.receive().unwrap().unwrap().transport(), transport);
+            assert_eq!(answer(&mut host, 0.0), before, "{block}");
+        }
+    }
+
+    #[test]
+    fn neither_side_takes_a_transport_that_is_not_valid() {
+        let bad = Transport { tempo: 0.0, ..SONG };
+        let mut sender = Sender::new(ring());
+        let sent = sender.send(1, &[], Some(bad), Before::default());
+        assert_eq!(sent, Err(NotSent::Invalid));
+
+        let words = [-1.0, f64::NAN, 0.0].map(f64::to_bits);
+        for (place, word) in words.into_iter().enumerate() {
+            let ring = ring();
+            let mut host = Receiver::new(ring.clone(), 1);
+            let mut sender = Sender::new(ring.clone());
+            for transport in [Some(SONG), None] {
+                let sent = sender.send(1, &[], transport, Before::default());
+                let slot = ring.slot(sent.unwrap().block);
+                slot.transport[place].store(word, Ordering::Relaxed);
+            }
+            assert!(host.receive().is_err(), "word {place}");
+            ring.slot(1).flags.store(0, Ordering::Relaxed);
+            answer(&mut host, 0.0);
+            assert_eq!(host.receive().unwrap().unwrap().transport(), None);
+        }
+    }
+
+    /// Playback sends none yet.
+    #[test]
+    fn a_player_sends_no_transport() {
+        let ring = ring();
+        let mut host = Receiver::new(ring.clone(), 1);
+        Player::new(ring).exchange(&[], false, &mut [[0.0; 2]]);
+        assert_eq!(host.receive().unwrap().unwrap().transport(), None);
     }
 
     #[test]
@@ -668,7 +753,7 @@ mod tests {
         let ring = ring();
         let mut host = Receiver::new(ring.clone(), 4);
         let mut sender = Sender::new(ring.clone());
-        let sent = sender.send(4, &[], Before::default()).unwrap();
+        let sent = sender.send(4, &[], None, Before::default()).unwrap();
         answer(&mut host, 0.5);
         let mut out = [[9.0; 2]; 4];
         ring.slot(1).outcome.store(7, Ordering::Relaxed);
@@ -677,7 +762,7 @@ mod tests {
         assert_eq!(sender.take(&sent, &mut out), Taken::Broken);
         assert_eq!(out, [[0.0; 2]; 4]);
         ring.slot(2).done.0.store(1, Ordering::Relaxed);
-        let next = sender.send(4, &[], Before::default());
+        let next = sender.send(4, &[], None, Before::default());
         assert_eq!(next, Err(NotSent::Broken));
     }
 }

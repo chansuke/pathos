@@ -9,7 +9,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use pathos_plugin_ipc::block::{Event, EventKind, Frame};
+use pathos_plugin_ipc::block::{Event, EventKind, Frame, Transport};
 use pathos_plugin_ipc::memory::SharedRing;
 use pathos_plugin_ipc::ring::{Before, Receiver, Sender, Taken};
 use pathos_plugin_ipc::wait::pipe;
@@ -74,10 +74,19 @@ fn activate(id: &str, mode: Mode) -> Test {
 impl Test {
     /// Sends one block, and returns its result once it is done.
     fn process(&mut self, event: Option<EventKind>, frames: usize) -> (Taken, Vec<Frame>) {
+        self.process_in_song(event, None, frames)
+    }
+
+    fn process_in_song(
+        &mut self,
+        event: Option<EventKind>,
+        transport: Option<Transport>,
+        frames: usize,
+    ) -> (Taken, Vec<Frame>) {
         let event = event.map(|kind| Event { frame: 0, kind });
         let sent = self
             .sender
-            .send(frames, event.as_slice(), Before::default())
+            .send(frames, event.as_slice(), transport, Before::default())
             .unwrap();
         self.waker.wake();
         self.done.recv_timeout(Duration::from_secs(15)).unwrap();
@@ -110,8 +119,13 @@ fn expected(age: u64) -> Frame {
 fn the_audio_thread_neither_allocates_nor_frees_with_many_ports() {
     for id in [ID, MOST_PORTS, MOST_CHANNELS] {
         let mut test = activate(id, Mode::Playback);
-        for frames in [1, MAX, 17, MAX] {
-            let (taken, out) = test.process(on(), frames);
+        let song = Transport {
+            beats: 1.5,
+            seconds: 0.75,
+            tempo: 120.0,
+        };
+        for (frames, song) in [(1, None), (MAX, None), (17, Some(song)), (MAX, Some(song))] {
+            let (taken, out) = test.process_in_song(on(), song, frames);
             assert_eq!(taken, Taken::Sound, "{id}");
             assert_ne!(out, vec![[0.0; 2]; frames], "{id}");
         }

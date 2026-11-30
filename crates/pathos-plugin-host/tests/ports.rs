@@ -16,7 +16,7 @@ use std::time::Duration;
 use pathos_plugin_ipc::app::{
     Host, HostError, HostProgram, Offline, OfflineError, Playback, Played, Status,
 };
-use pathos_plugin_ipc::block::{Event, EventKind, Frame};
+use pathos_plugin_ipc::block::{Event, EventKind, Frame, Transport};
 use pathos_plugin_ipc::ring::Taken;
 use pathos_plugin_ipc::wait::{Cancel, Deadline};
 use pathos_test_plugin::ports::{
@@ -43,6 +43,13 @@ const SUPPORTED: [&str; 11] = [
     BECOMES_INPUTS,
     BECOMES_INPUTS_LATER,
 ];
+
+/// The start of a song, for tests whose plugin does not use it.
+const START: Transport = Transport {
+    beats: 0.0,
+    seconds: 0.0,
+    tempo: 120.0,
+};
 
 /// Those that another test loads.
 const ELSEWHERE: [&str; 4] = [RESTLESS, REAL_TIME_ONLY, REFUSES_OFFLINE, HANGS_ON_LOAD];
@@ -100,7 +107,7 @@ fn expected(id: &str, age: usize) -> Frame {
 }
 
 fn render(offline: &mut Offline, events: &[Event], out: &mut [Frame]) -> Result<(), OfflineError> {
-    offline.render(events, out, soon(), &Cancel::new().unwrap())
+    offline.render(events, START, out, soon(), &Cancel::new().unwrap())
 }
 
 /// Exchanges a block once the block before it is done.

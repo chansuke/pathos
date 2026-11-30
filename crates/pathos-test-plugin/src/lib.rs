@@ -5,6 +5,7 @@
 //! It is never shipped.
 
 pub mod ports;
+pub mod song;
 
 use std::cell::Cell;
 use std::ffi::CStr;
@@ -69,6 +70,9 @@ pub const PARAMETER_COUNT: u32 = 9;
 /// than the smallest one.
 pub const NO_RANGE: u32 = 10;
 pub const REVERSED_RANGE: u32 = 11;
+/// If it is 1, the left channel of each block starts with the samples from
+/// which [`song::heard`] reads what the host says about the song.
+pub const SONG: u32 = 12;
 
 pub const DEFAULT_GAIN: f64 = 0.5;
 pub const MAX_LATENCY: u32 = 4096;
@@ -98,7 +102,7 @@ pub fn sample(age: u64, rate: u32, key: u8, velocity: f64, gain: f64) -> f32 {
 
 /// Each parameter: its identifier, name, largest value and whether the host
 /// cannot set it. The smallest value is always 0.
-const PARAMETERS: [(u32, &str, f64, bool); 11] = [
+const PARAMETERS: [(u32, &str, f64, bool); 12] = [
     (GAIN, "Gain", 1.0, false),
     (LATENCY, "Latency", MAX_LATENCY as f64, false),
     (FAULT, "Fault", FAULT_HANG_MAIN, false),
@@ -110,6 +114,7 @@ const PARAMETERS: [(u32, &str, f64, bool); 11] = [
     (PARAMETER_COUNT, "Parameter count", u32::MAX as f64, false),
     (NO_RANGE, "No range", f64::NAN, false),
     (REVERSED_RANGE, "Reversed range", -1.0, false),
+    (SONG, "Song", 1.0, false),
 ];
 
 pub struct TestPlugin;
@@ -122,6 +127,7 @@ pub struct Shared<'a> {
     offline: AtomicU32,
     flushes: AtomicU32,
     parameter_count: AtomicU32,
+    plays_song: AtomicBool,
     /// The layout that the main thread changes to.
     next_layout: AtomicU32,
     /// Whether the next `on_main_thread` changes the layout.
@@ -161,6 +167,7 @@ impl Shared<'_> {
                 self.host.request_callback();
             }
             PARAMETER_COUNT => self.parameter_count.store(value as u32, Ordering::Relaxed),
+            SONG => self.plays_song.store(value == 1.0, Ordering::Relaxed),
             FAULT => return Some(value),
             _ => {}
         }
@@ -320,6 +327,7 @@ fn new_shared(host: HostSharedHandle<'_>, layout: usize) -> Shared<'_> {
         offline: AtomicU32::new(0),
         flushes: AtomicU32::new(0),
         parameter_count: AtomicU32::new(PARAMETERS.len() as u32),
+        plays_song: AtomicBool::new(false),
         next_layout: AtomicU32::new(layout as u32),
         change_now: AtomicBool::new(false),
         hang_main: AtomicBool::new(false),
@@ -468,6 +476,14 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, MainThread<'a>> for Processor<'a> 
                 for (channel, sample) in channels.iter_mut().zip(frame) {
                     channel[index] = sample + add;
                 }
+            }
+        }
+        if self.shared.plays_song.load(Ordering::Relaxed)
+            && let Some(left) = channels.iter_mut().next()
+        {
+            let samples = song::samples(song::words(process.transport));
+            for (place, sample) in left.iter_mut().zip(samples) {
+                *place = sample;
             }
         }
         match fault {
@@ -625,6 +641,9 @@ impl PluginMainThreadParams for MainThread<'_> {
             OFFLINE => Some(count(&shared.offline)),
             FLUSHES => Some(count(&shared.flushes)),
             PARAMETER_COUNT => Some(count(&shared.parameter_count)),
+            SONG => Some(f64::from(u8::from(
+                shared.plays_song.load(Ordering::Relaxed),
+            ))),
             NO_RANGE | REVERSED_RANGE => Some(0.0),
             PORTS | PORTS_NOW => Some(self.layout.get() as f64),
             _ => None,
