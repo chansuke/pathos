@@ -431,14 +431,14 @@ impl Project {
         self.plugin_index(track).map_err(|_| EditError::NoPlugin)
     }
 
-    /// Removes the freeze of `track`. The model compares what each track
-    /// plays before and after a command (`Project.thaw`); here each command
-    /// that changes it removes the freeze.
-    fn thaw(&mut self, track: u64) {
-        for (owner, plugin) in &mut self.plugins {
-            if *owner == track {
-                plugin.freeze = None;
-            }
+    /// Removes the freeze of `track` in `next`, which has the plugins of this
+    /// project. The model compares what each track plays before and after a
+    /// command (`Project.thaw`); here each command that changes it removes the
+    /// freeze. The search reads only this project and `next` is written at
+    /// most once, which keeps the Kani harnesses small.
+    fn thaw(&self, next: &mut Project, track: u64) {
+        if let Some(index) = self.plugins.iter().position(|(owner, _)| *owner == track) {
+            next.plugins[index].1.freeze = None;
         }
     }
 
@@ -517,8 +517,8 @@ impl Project {
                 }
                 next.clips[index] = moved;
                 if moved != clip && !self.note_range(id).is_empty() {
-                    next.thaw(clip.track);
-                    next.thaw(track);
+                    self.thaw(&mut next, clip.track);
+                    self.thaw(&mut next, track);
                 }
             }
             Command::SplitClip { id, tick } => {
@@ -549,7 +549,7 @@ impl Project {
                     }
                 }
                 if cut {
-                    next.thaw(clip.track);
+                    self.thaw(&mut next, clip.track);
                 }
                 // The new clip has the highest id, so its notes come last.
                 let moved = range.end - split;
@@ -566,7 +566,7 @@ impl Project {
                 let clip = next.clips.remove(index);
                 let notes = self.note_range(id);
                 if !notes.is_empty() {
-                    next.thaw(clip.track);
+                    self.thaw(&mut next, clip.track);
                 }
                 next.notes.drain(notes);
             }
@@ -642,16 +642,16 @@ impl Project {
                 }
                 // No note has the key of the new one, which would overlap it.
                 let (Ok(at) | Err(at)) = self.note_index(id, note.key());
+                self.thaw(&mut next, self.clips[index].track);
                 next.notes.insert(at, (id, note));
-                next.thaw(self.clips[index].track);
             }
             Command::RemoveNote { id, start, pitch } => {
                 let index = self.clip_index(id).ok_or(EditError::UnknownClip)?;
                 let at = self
                     .note_index(id, (start, pitch))
                     .map_err(|_| EditError::UnknownNote)?;
+                self.thaw(&mut next, self.clips[index].track);
                 next.notes.remove(at);
-                next.thaw(self.clips[index].track);
             }
             Command::SetTrackVolume { track, volume } => {
                 let settings = self.track(track).ok_or(EditError::UnknownTrack)?;
