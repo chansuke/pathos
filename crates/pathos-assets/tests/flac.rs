@@ -23,6 +23,10 @@ const HASH: usize = 26;
 /// Where the metadata of a file of flacenc ends.
 const METADATA: usize = 42;
 
+/// The error of a file without a hash of its samples.
+const NO_HASH: &str = "not supported: a FLAC file that has no hash of its samples; \
+                       it can be converted to a FLAC file that has one, or to WAV";
+
 /// A FLAC file with frames of 256 samples for each channel.
 fn flac(samples: &[i32], channels: usize, bits: usize, rate: usize) -> Vec<u8> {
     let config = flacenc::config::Encoder::default().into_verified().unwrap();
@@ -89,6 +93,12 @@ fn with_length(mut file: Vec<u8>, length: u64) -> Vec<u8> {
     file
 }
 
+/// The same file without a hash of its samples, which zeros stand for.
+fn without_hash(mut file: Vec<u8>) -> Vec<u8> {
+    file[HASH..METADATA].fill(0);
+    file
+}
+
 /// The same sound from WAV and FLAC, with one id, for each layout and size
 /// that both have.
 #[test]
@@ -136,20 +146,41 @@ fn a_cut_off_file_is_an_error() {
     }
 }
 
-/// A changed bit in any byte of the frames is an error, with and without a
-/// hash of the samples, since each frame has a checksum.
+/// A file without a hash is refused, also when it is whole, since nothing
+/// else shows that its samples are the ones that were encoded.
+#[test]
+fn a_file_without_a_hash_is_refused() {
+    for channels in [1, 2] {
+        let file = flac(&waves(channels, 16), channels, 16, 48_000);
+        assert!(read(&file).is_ok());
+        let error = read(&without_hash(file)).unwrap_err();
+        assert!(matches!(error, ImportError::Unsupported(_)));
+        assert_eq!(error.to_string(), NO_HASH);
+    }
+}
+
+/// A changed bit in any byte of the frames is an error. This does not cover
+/// damage whose checksums are right. Without a hash the file is refused as it
+/// is when it is whole, so its samples are not decoded, unless the header of
+/// its first frame is damaged.
 #[test]
 fn a_damaged_file_is_an_error() {
     let file = flac(&waves(1, 16), 1, 16, 48_000);
-    let mut without_hash = file.clone();
-    without_hash[HASH..METADATA].fill(0);
-    assert_eq!(read(&without_hash).unwrap(), read(&file).unwrap());
-    for mut file in [file, without_hash] {
+    let without_hash = without_hash(file.clone());
+    assert_eq!(message(&without_hash), NO_HASH);
+    assert!(read(&file).is_ok());
+    for mut file in [file, without_hash.clone()] {
         for at in METADATA..file.len() {
             file[at] ^= 0x10;
             assert!(read(&file).is_err(), "byte {at}");
             file[at] ^= 0x10;
         }
+    }
+    // The header of a frame and its checksum take 6 bytes.
+    for at in METADATA + 6..without_hash.len() {
+        let mut file = without_hash.clone();
+        file[at] ^= 0x10;
+        assert_eq!(message(&file), NO_HASH, "byte {at}");
     }
 }
 
@@ -187,12 +218,11 @@ fn a_wrong_length_is_an_error() {
     ));
 }
 
-/// A frame that is missing in the middle, with the others whole and with no
-/// hash that would show it.
+/// A frame that is missing in the middle, with the others whole. It is found
+/// before the hash of the samples is compared.
 #[test]
 fn a_missing_frame_is_an_error() {
     let mut file = flac(&waves(1, 16), 1, 16, 48_000);
-    file[HASH..METADATA].fill(0);
     // A frame starts with a code, its layout and its number.
     let starts: Vec<usize> = (METADATA..file.len() - 5)
         .filter(|&at| {
@@ -281,13 +311,12 @@ fn checksum(bytes: &[u8], polynomial: u32, bits: u32) -> u32 {
     })
 }
 
-/// A whole frame whose samples have far more bits than it states, so that the
-/// sum of its two channels does not fit in 32 bits. Its checksums are right,
-/// and only the hash shows that the samples are not what was encoded.
-#[test]
-fn samples_out_of_range_do_not_overflow() {
+/// A stereo file of 16 bits with one frame. Each channel is the same `sample`
+/// 16 times, stored in `bits` bits, which can be more than 16. The channels
+/// are a middle and a difference. The checksums are right, and the hash is
+/// the one of other samples.
+fn out_of_range(sample: u32, bits: u32) -> Vec<u8> {
     let mut header = Bits::default();
-    // A frame of 16 samples whose channels are a middle and a difference.
     header.push(0xfff8_60a0, 32);
     header.push(0, 8);
     header.push(15, 8);
@@ -295,12 +324,12 @@ fn samples_out_of_range_do_not_overflow() {
     frame.push(checksum(&frame, 0x107, 8) as u8);
     let mut channels = Bits::default();
     for _ in 0..2 {
-        // Samples that are stored as they are, in 31 bits each.
+        // Nothing is predicted, and nothing is compressed.
         channels.push(0b0001_0000, 8);
         channels.push(0b00_0000_1111, 10);
-        channels.push(31, 5);
+        channels.push(bits, 5);
         for _ in 0..16 {
-            channels.push(0x3fff_ffff, 31);
+            channels.push(sample, bits);
         }
     }
     frame.extend(channels.bytes());
@@ -313,8 +342,23 @@ fn samples_out_of_range_do_not_overflow() {
     // How long they are in bytes is not known.
     file[12..18].fill(0);
     file.splice(METADATA.., frame);
-    assert_eq!(
-        message(&file),
-        "the file is broken: its samples do not have the hash that it states"
-    );
+    file
+}
+
+/// Samples that do not fit in the 16 bits of their file wrap in the decoder:
+/// the first ones only do not fit in 16 bits, and the others not in 32 either.
+/// With a hash of other samples the file is broken, and without one it is
+/// refused. This does not cover a file whose hash was made for the samples
+/// that wrapped.
+#[test]
+fn samples_out_of_range_are_refused() {
+    for (sample, bits) in [(40_000, 17), (0x3fff_ffff, 31)] {
+        let file = out_of_range(sample, bits);
+        assert_eq!(
+            message(&file),
+            "the file is broken: its samples do not have the hash that it states",
+            "{bits} bits"
+        );
+        assert_eq!(message(&without_hash(file)), NO_HASH, "{bits} bits");
+    }
 }

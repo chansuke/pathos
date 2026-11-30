@@ -14,6 +14,10 @@ use crate::{Asset, InvalidAsset, flac, wav};
 /// integers of up to 24 bits. The file is read to its end, and memory is only
 /// taken for samples that are in it, not for a length that it states.
 ///
+/// A FLAC file must state its length and an MD5 hash of its samples, and the
+/// samples must match both. A valid file can leave them out, and it is
+/// refused too. A hash that matches does not show who made the file.
+///
 /// Integers become floats in the same way for both formats: an integer of
 /// `n` bits is divided by 2^(n-1), so the result is from -1 up to, but not
 /// including, 1. Up to 24 bits this is exact. An integer of 32 bits is

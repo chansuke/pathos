@@ -22,10 +22,16 @@ const MOST_BITS: u32 = 24;
 
 /// Reads a FLAC file.
 ///
-/// The decoder leaves out frames that are damaged. This checks that the
-/// frames follow each other up to the length that the file states, and that
-/// the samples have the hash that it states, if it does. A file that does not
-/// state its length is refused, since it could be cut off.
+/// The decoder leaves out frames that are damaged, and it wraps samples that
+/// do not fit in the bits that the file states. This checks that the frames
+/// follow each other up to the length that the file states, and that the
+/// samples have the MD5 hash that it states. A file that does not state its
+/// length is refused, since it could be cut off. One that does not state a
+/// hash is refused before its samples are decoded, also when it is whole,
+/// since nothing else shows that they are the ones that were encoded.
+///
+/// The hash is for damage and for faults of the encoder and the decoder. It
+/// does not protect against someone who makes a file with a hash to match.
 pub(crate) fn read(file: impl Read + Send + Sync) -> Result<Asset, ImportError> {
     let source = Box::new(ReadOnlySource::new(file));
     let stream = MediaSourceStream::new(source, Default::default());
@@ -57,6 +63,12 @@ pub(crate) fn read(file: impl Read + Send + Sync) -> Result<Asset, ImportError> 
         None => return Err(broken("it does not state the bits of a sample")),
     }
     check_size(rate, channels, length)?;
+    if parameters.verification_check.is_none() {
+        return Err(unsupported(
+            "a FLAC file that has no hash of its samples; \
+             it can be converted to a FLAC file that has one, or to WAV",
+        ));
+    }
 
     let options = AudioDecoderOptions::default().verify(true);
     let mut decoder = FlacDecoder::try_new(parameters, &options)?;
@@ -79,7 +91,8 @@ pub(crate) fn read(file: impl Read + Send + Sync) -> Result<Asset, ImportError> 
     if frames < length {
         return Err(ImportError::CutOff);
     }
-    if decoder.finalize().verify_ok == Some(false) {
+    // Without a result the samples were not compared with the hash.
+    if decoder.finalize().verify_ok != Some(true) {
         return Err(broken("its samples do not have the hash that it states"));
     }
     Ok(Asset::new(rate, channels, samples)?)
