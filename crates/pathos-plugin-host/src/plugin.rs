@@ -388,3 +388,6 @@ impl Drop for Plugin {
         let _ = self.deactivate();
     }
 }
+
+#[cfg(test)]
+mod tests;
