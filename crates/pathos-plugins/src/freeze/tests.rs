@@ -199,7 +199,6 @@ fn a_result_fits_exactly_if_the_track_still_plays_the_same() {
 fn a_result_that_fits_is_one_edit() {
     let mut document = song();
     let frozen = finished(&document, "c");
-    assert_eq!(frozen.track(), 0);
     let ready = frozen.ready(&document, Some(&folder())).unwrap();
     assert_eq!((ready.hash, ready.end), (hash("c"), FreezeEnd::Quiet));
     assert!(ready.playback.is_none());

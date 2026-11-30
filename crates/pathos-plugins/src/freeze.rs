@@ -375,10 +375,6 @@ impl fmt::Display for StaleFreeze {
 impl std::error::Error for StaleFreeze {}
 
 impl FrozenTrack {
-    pub fn track(&self) -> u64 {
-        self.track
-    }
-
     /// How to put it into `document`, whose folder is `folder` now, if it
     /// still fits. The caller makes sure that the document is the one of the
     /// request: another one can have the same tracks. This reads no file,

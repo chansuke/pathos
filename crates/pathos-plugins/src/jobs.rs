@@ -246,7 +246,7 @@ impl Jobs {
                 (Some(Arc::new(catalog)), Outcome::Scanned(Ok(())))
             }
             (Message::Scanned(Err(error)), _) => (None, Outcome::Scanned(Err(error))),
-            (Message::Frozen(done), Some(track)) if !cancelled => {
+            (Message::Frozen(done), Some(track)) => {
                 let frozen = done.result.map_err(NotFrozen::Failed);
                 let result = frozen.and_then(|frozen| {
                     let ready = frozen.ready(document, folder);
@@ -254,7 +254,7 @@ impl Jobs {
                 });
                 (done.catalog, Outcome::Frozen { track, result })
             }
-            (Message::Frozen(done), _) => (done.catalog, Outcome::Nothing),
+            (Message::Frozen(done), None) => (done.catalog, Outcome::Nothing),
         };
         self.running = None;
         if let Some(catalog) = catalog {
