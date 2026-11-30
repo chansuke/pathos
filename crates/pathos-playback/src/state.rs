@@ -1,4 +1,5 @@
-//! The states that the snapshots share (ADR 39).
+//! The states that the snapshots share (ADR 39), as
+//! `tla/SnapshotHandoff.tla` specifies them.
 //!
 //! What a track keeps from one frame to the next is one allocation, shared by
 //! every snapshot that contains the track, so an edit leaves its sound. The
