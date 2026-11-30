@@ -38,8 +38,8 @@ catches tests that weaken later.
 
 The Mutants workflow builds the model and runs `cargo mutants` on the crates
 covered by the suite. On a pull request it mutates only the lines changed in
-`crates/pathos-core`, `crates/pathos-agent`, `src/editor.rs`,
-`crates/pathos-measure` and `crates/pathos-render` (matching
+`crates/pathos-core`, `crates/pathos-dsp`, `crates/pathos-agent`,
+`src/editor.rs`, `crates/pathos-measure` and `crates/pathos-render` (matching
 `scripts/verify mutants`); on Mondays it mutates `pathos-core`, `pathos-agent`
 and `src/editor.rs` in full. It fails when a mutant is missed or times out and
 lists the missed mutants in the job summary.
