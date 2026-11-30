@@ -967,6 +967,21 @@ mod tests {
     }
 
     #[test]
+    fn nothing_is_read_or_waited_for_when_no_block_is_due() {
+        let (mut host, mut control, _raw) = fake();
+        control.send(&Reply::Latency(0), soon()).unwrap();
+        let (done, wakes) = pipe().unwrap();
+        if let Some(run) = &mut host.run {
+            run.done = Some(done);
+        }
+        let (playback, _) = host.playback(48_000, 4, soon()).unwrap();
+        wakes.wake();
+        assert!(!playback.wait_until_ready(passed()).unwrap());
+        let left = wait([playback.done.as_fd()], PollFlags::IN, passed());
+        assert_eq!(left.unwrap(), Some(0), "the byte was read");
+    }
+
+    #[test]
     fn a_host_that_exits_is_found_even_if_its_channel_stays_open() {
         use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
         let (mut host, _control, _raw) = fake_that("exit 3");
