@@ -1,6 +1,8 @@
 use std::fmt;
 use std::ops::Range;
 
+use crate::plugin::{AssetRef, ContentHash, Parameter, Plugin, PluginFormat, PluginIdentifier};
+
 #[cfg(kani)]
 mod verification;
 
@@ -175,6 +177,34 @@ pub enum Command {
     SetMasterVolume {
         volume: u64,
     },
+    /// Give a track a plugin, in place of the one it has.
+    SetPlugin {
+        track: u64,
+        format: PluginFormat,
+        identifier: PluginIdentifier,
+    },
+    RemovePlugin {
+        track: u64,
+    },
+    /// Set the state of a track's plugin, which replaces every parameter.
+    SetPluginState {
+        track: u64,
+        state: ContentHash,
+    },
+    /// Set a parameter to the 64-bit float whose bits are `value`.
+    SetPluginParameter {
+        track: u64,
+        id: u64,
+        value: u64,
+    },
+    /// Record the audio that a track's plugin plays.
+    FreezeTrack {
+        track: u64,
+        hash: ContentHash,
+        frames: u64,
+        rate: u64,
+        channels: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -195,6 +225,9 @@ pub enum EditError {
     UnknownNote,
     InvalidVolume,
     InvalidPan,
+    NoPlugin,
+    InvalidParameter,
+    InvalidAsset,
     NothingToUndo,
     NothingToRedo,
 }
@@ -218,6 +251,9 @@ impl fmt::Display for EditError {
             EditError::UnknownNote => "no such note",
             EditError::InvalidVolume => "volume out of range",
             EditError::InvalidPan => "pan out of range",
+            EditError::NoPlugin => "the track has no plugin",
+            EditError::InvalidParameter => "parameter id out of range",
+            EditError::InvalidAsset => "frames, sample rate or channels out of range",
             EditError::NothingToUndo => "nothing to undo",
             EditError::NothingToRedo => "nothing to redo",
         })
@@ -248,6 +284,12 @@ pub struct Project {
     /// then start, then pitch. The model keeps notes inside their clip; one
     /// list keeps `Clip` a plain value, which the Kani harnesses rely on.
     notes: Vec<(u64, Note)>,
+    /// The plugins with the index of their track, ordered by it.
+    plugins: Vec<(u64, Plugin)>,
+    /// The parameters of every plugin with the index of its track, ordered by
+    /// it, then id. Like the notes, they are kept in one list so that
+    /// `Plugin` is a plain value.
+    parameters: Vec<(u64, Parameter)>,
 }
 
 impl Default for Project {
@@ -263,6 +305,8 @@ impl Default for Project {
             }],
             clips: Vec::new(),
             notes: Vec::new(),
+            plugins: Vec::new(),
+            parameters: Vec::new(),
         }
     }
 }
@@ -359,6 +403,52 @@ impl Project {
         }
     }
 
+    /// The plugin of `track`, if it has one, with the freeze of the track.
+    pub fn plugin(&self, track: u64) -> Option<&Plugin> {
+        let index = self.plugin_index(track).ok()?;
+        Some(&self.plugins[index].1)
+    }
+
+    /// The values set since the state of `track`'s plugin, ordered by id.
+    pub fn parameters(&self, track: u64) -> impl Iterator<Item = &Parameter> {
+        self.parameters
+            .iter()
+            .filter(move |(owner, _)| *owner == track)
+            .map(|(_, parameter)| parameter)
+    }
+
+    /// The index of the plugin of `track`, or where it would be inserted.
+    fn plugin_index(&self, track: u64) -> Result<usize, usize> {
+        self.plugins
+            .binary_search_by_key(&track, |(owner, _)| *owner)
+    }
+
+    /// The index of the plugin of `track`, which must have one.
+    fn existing_plugin_index(&self, track: u64) -> Result<usize, EditError> {
+        if track >= self.track_count {
+            return Err(EditError::UnknownTrack);
+        }
+        self.plugin_index(track).map_err(|_| EditError::NoPlugin)
+    }
+
+    /// Removes the freeze of `track`. The model compares what each track
+    /// plays before and after a command (`Project.thaw`); here each command
+    /// that changes it removes the freeze.
+    fn thaw(&mut self, track: u64) {
+        for (owner, plugin) in &mut self.plugins {
+            if *owner == track {
+                plugin.freeze = None;
+            }
+        }
+    }
+
+    /// Removes the freeze of every track.
+    fn thaw_all(&mut self) {
+        for (_, plugin) in &mut self.plugins {
+            plugin.freeze = None;
+        }
+    }
+
     fn clip_index(&self, id: u64) -> Option<usize> {
         self.clips.binary_search_by_key(&id, |clip| clip.id).ok()
     }
@@ -426,6 +516,10 @@ impl Project {
                     return Err(EditError::Overlap);
                 }
                 next.clips[index] = moved;
+                if moved != clip && !self.note_range(id).is_empty() {
+                    next.thaw(clip.track);
+                    next.thaw(track);
+                }
             }
             Command::SplitClip { id, tick } => {
                 let index = self.clip_index(id).ok_or(EditError::UnknownClip)?;
@@ -446,8 +540,16 @@ impl Project {
                 let range = self.note_range(id);
                 let split = range.start
                     + self.notes[range.clone()].partition_point(|(_, note)| note.start < offset);
+                let mut cut = false;
                 for (_, note) in &mut next.notes[range.start..split] {
-                    note.length = note.length.min(offset - note.start);
+                    let room = offset - note.start;
+                    if note.length > room {
+                        note.length = room;
+                        cut = true;
+                    }
+                }
+                if cut {
+                    next.thaw(clip.track);
                 }
                 // The new clip has the highest id, so its notes come last.
                 let moved = range.end - split;
@@ -461,8 +563,12 @@ impl Project {
             }
             Command::DeleteClip { id } => {
                 let index = self.clip_index(id).ok_or(EditError::UnknownClip)?;
-                next.clips.remove(index);
-                next.notes.drain(self.note_range(id));
+                let clip = next.clips.remove(index);
+                let notes = self.note_range(id);
+                if !notes.is_empty() {
+                    next.thaw(clip.track);
+                }
+                next.notes.drain(notes);
             }
             Command::SetTempo {
                 tick,
@@ -479,8 +585,15 @@ impl Project {
                     us_per_quarter,
                 };
                 match self.tempo.binary_search_by_key(&tick, |change| change.tick) {
-                    Ok(index) => next.tempo[index] = change,
-                    Err(index) => next.tempo.insert(index, change),
+                    Ok(index) if next.tempo[index] == change => {}
+                    Ok(index) => {
+                        next.tempo[index] = change;
+                        next.thaw_all();
+                    }
+                    Err(index) => {
+                        next.tempo.insert(index, change);
+                        next.thaw_all();
+                    }
                 }
             }
             Command::RemoveTempo { tick } => {
@@ -492,6 +605,7 @@ impl Project {
                     .binary_search_by_key(&tick, |change| change.tick)
                     .map_err(|_| EditError::NoTempoChange)?;
                 next.tempo.remove(index);
+                next.thaw_all();
             }
             Command::AddNote {
                 id,
@@ -529,13 +643,15 @@ impl Project {
                 // No note has the key of the new one, which would overlap it.
                 let (Ok(at) | Err(at)) = self.note_index(id, note.key());
                 next.notes.insert(at, (id, note));
+                next.thaw(self.clips[index].track);
             }
             Command::RemoveNote { id, start, pitch } => {
-                self.clip_index(id).ok_or(EditError::UnknownClip)?;
+                let index = self.clip_index(id).ok_or(EditError::UnknownClip)?;
                 let at = self
                     .note_index(id, (start, pitch))
                     .map_err(|_| EditError::UnknownNote)?;
                 next.notes.remove(at);
+                next.thaw(self.clips[index].track);
             }
             Command::SetTrackVolume { track, volume } => {
                 let settings = self.track(track).ok_or(EditError::UnknownTrack)?;
@@ -566,6 +682,76 @@ impl Project {
                     .ok()
                     .filter(|volume| *volume <= MAX_VOLUME)
                     .ok_or(EditError::InvalidVolume)?;
+            }
+            Command::SetPlugin {
+                track,
+                format,
+                identifier,
+            } => {
+                if track >= self.track_count {
+                    return Err(EditError::UnknownTrack);
+                }
+                // The freeze goes even when the plugin is the one the track
+                // has.
+                let plugin = Plugin {
+                    format,
+                    identifier,
+                    state: None,
+                    freeze: None,
+                };
+                next.parameters.retain(|(owner, _)| *owner != track);
+                match self.plugin_index(track) {
+                    Ok(index) => next.plugins[index].1 = plugin,
+                    Err(index) => next.plugins.insert(index, (track, plugin)),
+                }
+            }
+            Command::RemovePlugin { track } => {
+                let index = self.existing_plugin_index(track)?;
+                next.plugins.remove(index);
+                next.parameters.retain(|(owner, _)| *owner != track);
+            }
+            Command::SetPluginState { track, state } => {
+                let index = self.existing_plugin_index(track)?;
+                next.parameters.retain(|(owner, _)| *owner != track);
+                let plugin = &mut next.plugins[index].1;
+                if plugin.state != Some(state) || next.parameters.len() != self.parameters.len() {
+                    plugin.state = Some(state);
+                    plugin.freeze = None;
+                }
+            }
+            Command::SetPluginParameter { track, id, value } => {
+                let index = self.existing_plugin_index(track)?;
+                let id = u32::try_from(id).map_err(|_| EditError::InvalidParameter)?;
+                let parameter = (track, Parameter { id, value });
+                let key = |(owner, parameter): &(u64, Parameter)| (*owner, parameter.id);
+                let at = self
+                    .parameters
+                    .iter()
+                    .position(|other| key(other) >= (track, id));
+                match at {
+                    Some(at) if self.parameters[at] == parameter => {}
+                    Some(at) if key(&self.parameters[at]) == (track, id) => {
+                        next.parameters[at] = parameter;
+                        next.plugins[index].1.freeze = None;
+                    }
+                    _ => {
+                        let at = at.unwrap_or(self.parameters.len());
+                        next.parameters.insert(at, parameter);
+                        next.plugins[index].1.freeze = None;
+                    }
+                }
+            }
+            Command::FreezeTrack {
+                track,
+                hash,
+                frames,
+                rate,
+                channels,
+            } => {
+                let index = self.existing_plugin_index(track)?;
+                let asset =
+                    AssetRef::new(hash, frames, rate, channels).ok_or(EditError::InvalidAsset)?;
+                next.plugins[index].1.freeze = Some(asset);
             }
         }
         Ok((next, next_clip_id))

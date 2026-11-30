@@ -5,6 +5,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use crate::history::{Edit, History};
+use crate::plugin::{ContentHash, PluginFormat, PluginIdentifier};
 use crate::project::{Command, EditError};
 
 impl fmt::Display for Edit {
@@ -54,6 +55,25 @@ impl fmt::Display for Edit {
                 }
                 Command::SetTrackPan { track, pan } => write!(f, "set-track-pan {track} {pan}"),
                 Command::SetMasterVolume { volume } => write!(f, "set-master-volume {volume}"),
+                Command::SetPlugin {
+                    track,
+                    format,
+                    identifier,
+                } => write!(f, "set-plugin {track} {format} {identifier}"),
+                Command::RemovePlugin { track } => write!(f, "remove-plugin {track}"),
+                Command::SetPluginState { track, state } => {
+                    write!(f, "set-plugin-state {track} {state}")
+                }
+                Command::SetPluginParameter { track, id, value } => {
+                    write!(f, "set-plugin-parameter {track} {id} {value}")
+                }
+                Command::FreezeTrack {
+                    track,
+                    hash,
+                    frames,
+                    rate,
+                    channels,
+                } => write!(f, "freeze-track {track} {hash} {frames} {rate} {channels}"),
             },
         }
     }
@@ -71,24 +91,62 @@ impl fmt::Display for UnrecognizedEdit {
 
 impl std::error::Error for UnrecognizedEdit {}
 
+/// A number as the model reads one: decimal digits only, and below 2^64.
+fn number(word: &str) -> Option<u64> {
+    let digits = word.bytes().all(|byte| byte.is_ascii_digit());
+    digits.then(|| word.parse().ok()).flatten()
+}
+
+/// The command on plugins that `words` name. A word that is not a token is
+/// not recognized; a number out of the range of its rule is, and
+/// `Project::apply` rejects the command.
+fn plugin_command(words: &[&str]) -> Option<Command> {
+    Some(match *words {
+        ["set-plugin", track, format, identifier] => Command::SetPlugin {
+            track: number(track)?,
+            format: PluginFormat::new(format)?,
+            identifier: PluginIdentifier::new(identifier)?,
+        },
+        ["remove-plugin", track] => Command::RemovePlugin {
+            track: number(track)?,
+        },
+        ["set-plugin-state", track, state] => Command::SetPluginState {
+            track: number(track)?,
+            state: ContentHash::new(state)?,
+        },
+        ["set-plugin-parameter", track, id, value] => Command::SetPluginParameter {
+            track: number(track)?,
+            id: number(id)?,
+            value: number(value)?,
+        },
+        ["freeze-track", track, hash, frames, rate, channels] => Command::FreezeTrack {
+            track: number(track)?,
+            hash: ContentHash::new(hash)?,
+            frames: number(frames)?,
+            rate: number(rate)?,
+            channels: number(channels)?,
+        },
+        _ => return None,
+    })
+}
+
 impl FromStr for Edit {
     type Err = UnrecognizedEdit;
 
     /// Parses an edit as the model does: words separated by spaces, numbers
     /// in decimal digits only.
     fn from_str(line: &str) -> Result<Self, Self::Err> {
-        let mut words = line.split(' ').filter(|word| !word.is_empty());
-        let name = words.next().ok_or(UnrecognizedEdit)?;
-        let numbers = words
-            .map(|word| {
-                if word.bytes().all(|byte| byte.is_ascii_digit()) {
-                    word.parse::<u64>().map_err(|_| UnrecognizedEdit)
-                } else {
-                    Err(UnrecognizedEdit)
-                }
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let command = match (name, numbers.as_slice()) {
+        let words: Vec<&str> = line.split(' ').filter(|word| !word.is_empty()).collect();
+        if let Some(command) = plugin_command(&words) {
+            return Ok(Edit::Apply(command));
+        }
+        let (name, arguments) = words.split_first().ok_or(UnrecognizedEdit)?;
+        let numbers: Vec<u64> = arguments
+            .iter()
+            .map(|word| number(word))
+            .collect::<Option<_>>()
+            .ok_or(UnrecognizedEdit)?;
+        let command = match (*name, numbers.as_slice()) {
             ("undo", []) => return Ok(Edit::Undo),
             ("redo", []) => return Ok(Edit::Redo),
             ("add-track", []) => Command::AddTrack,
@@ -229,6 +287,39 @@ mod tests {
         assert_eq!(loaded, document);
         loaded.edit(Edit::Redo).unwrap();
         assert_eq!(loaded.history().present().clips()[0].id, 0);
+    }
+
+    #[test]
+    fn a_saved_document_keeps_plugins_and_their_freeze() {
+        let hash = format!("{}e", "0".repeat(63));
+        let file = format!(
+            "add-track\n\
+             set-plugin 0 vst3 org.example:synth/2\n\
+             set-plugin-state 0 {hash}\n\
+             set-plugin-parameter 0 4294967295 18446744073709551615\n\
+             set-plugin-parameter 0 7 0\n\
+             freeze-track 0 {hash} 4294967295 48000 2\n\
+             remove-plugin 0\n\
+             undo\n"
+        );
+        let document = Document::load(&file).unwrap();
+        assert_eq!(document.save(), file);
+        let project = document.history().present();
+        let plugin = project.plugin(0).unwrap();
+        assert_eq!(plugin.identifier.to_string(), "org.example:synth/2");
+        assert_eq!(plugin.format, PluginFormat::Vst3);
+        assert_eq!(plugin.state, ContentHash::new(&hash));
+        let asset = plugin.freeze.unwrap();
+        assert_eq!(asset.hash.to_string(), hash);
+        assert_eq!(
+            (asset.frames, asset.rate, asset.channels),
+            (u32::MAX, 48_000, 2)
+        );
+        let parameters: Vec<(u32, u64)> = project
+            .parameters(0)
+            .map(|parameter| (parameter.id, parameter.value))
+            .collect();
+        assert_eq!(parameters, [(7, 0), (u32::MAX, u64::MAX)]);
     }
 
     #[test]

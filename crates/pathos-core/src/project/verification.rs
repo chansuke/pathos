@@ -9,6 +9,10 @@
 //! its command reads. Only the commands that read or write notes are given
 //! notes.
 //!
+//! The commands on plugins never read the bytes of an identifier, so their
+//! harnesses take any bytes, which include every identifier. A hash is two
+//! numbers, and every pair of them is one.
+//!
 //! The harnesses use MiniSat. On `split_clip_of_1` in CI, CaDiCaL (Kani's
 //! default) took 877 s and 16 GB, the whole memory of the runner; Kissat took
 //! 194 s and 2.9 GB; MiniSat took 26 s and 2.3 GB.
@@ -85,6 +89,24 @@ fn notes_well_formed(p: &Project) -> bool {
     true
 }
 
+/// `pluginsWellFormed` of the Lean model, together with the order of the two
+/// lists that hold the plugins and the parameters. Assumes `well_formed`.
+fn plugins_well_formed(p: &Project) -> bool {
+    let key = |(track, parameter): &(u64, Parameter)| (*track, parameter.id);
+    p.plugins.iter().all(|(track, plugin)| {
+        *track < p.track_count
+            && plugin.freeze.is_none_or(|asset| {
+                asset.frames > 0 && asset.rate > 0 && (1..=2).contains(&asset.channels)
+            })
+    }) && p.plugins.windows(2).all(|pair| pair[0].0 < pair[1].0)
+        && p.parameters
+            .iter()
+            .all(|(track, _)| p.plugins.iter().any(|(owner, _)| owner == track))
+        && p.parameters
+            .windows(2)
+            .all(|pair| key(&pair[0]) < key(&pair[1]))
+}
+
 /// Any well-formed project with `TEMPO` tempo changes, `CLIPS` clips, `NOTES`
 /// notes and `MIXED` tracks that differ from a new one, with the id the next
 /// created clip receives.
@@ -101,6 +123,8 @@ fn any_project<const TEMPO: usize, const CLIPS: usize, const NOTES: usize, const
         tempo: tempo.to_vec(),
         clips: clips.to_vec(),
         notes: notes.to_vec(),
+        plugins: Vec::new(),
+        parameters: Vec::new(),
     };
     let next_clip_id = kani::any();
     kani::assume(well_formed(&project, next_clip_id) && notes_well_formed(&project));
@@ -459,6 +483,115 @@ apply_harness!(
     }
 );
 
+/// `step_preserves_wellFormed` of the Lean model for a command on plugins, for
+/// the Rust code, on a project with `PLUGINS` plugins and `PARAMETERS`
+/// parameters. These commands leave everything else alone, which is not
+/// varied.
+fn check_plugin_apply<const PLUGINS: usize, const PARAMETERS: usize>(command: Command) {
+    let plugins: [(u64, Plugin); PLUGINS] = kani::any();
+    let parameters: [(u64, Parameter); PARAMETERS] = kani::any();
+    let project = Project {
+        track_count: kani::any(),
+        plugins: plugins.to_vec(),
+        parameters: parameters.to_vec(),
+        ..Project::default()
+    };
+    kani::assume(plugins_well_formed(&project));
+    let result = project.apply(0, command);
+    kani::cover!(result.is_ok(), "the command is accepted");
+    kani::cover!(result.is_err(), "the command is rejected");
+    if let Ok((next, _)) = result {
+        assert!(plugins_well_formed(&next));
+    }
+}
+
+/// Declares a harness that applies `$command` to a project with `$plugins`
+/// plugins and `$parameters` parameters.
+macro_rules! plugin_harness {
+    ($name:ident, plugins = $plugins:literal, parameters = $parameters:literal, $command:expr) => {
+        #[kani::proof]
+        #[kani::unwind(4)]
+        #[kani::solver(minisat)]
+        fn $name() {
+            check_plugin_apply::<$plugins, $parameters>($command);
+        }
+    };
+}
+
+plugin_harness!(
+    set_plugin_with_1_plugin,
+    plugins = 1,
+    parameters = 1,
+    Command::SetPlugin {
+        track: kani::any(),
+        format: kani::any(),
+        identifier: kani::any(),
+    }
+);
+plugin_harness!(
+    set_plugin_with_2_plugins,
+    plugins = 2,
+    parameters = 0,
+    Command::SetPlugin {
+        track: kani::any(),
+        format: kani::any(),
+        identifier: kani::any(),
+    }
+);
+plugin_harness!(
+    remove_plugin_of_1,
+    plugins = 1,
+    parameters = 1,
+    Command::RemovePlugin { track: kani::any() }
+);
+plugin_harness!(
+    remove_plugin_of_2,
+    plugins = 2,
+    parameters = 2,
+    Command::RemovePlugin { track: kani::any() }
+);
+plugin_harness!(
+    set_plugin_state_with_2_parameters,
+    plugins = 2,
+    parameters = 2,
+    Command::SetPluginState {
+        track: kani::any(),
+        state: kani::any(),
+    }
+);
+plugin_harness!(
+    set_plugin_parameter_with_0_parameters,
+    plugins = 1,
+    parameters = 0,
+    Command::SetPluginParameter {
+        track: kani::any(),
+        id: kani::any(),
+        value: kani::any(),
+    }
+);
+plugin_harness!(
+    set_plugin_parameter_with_2_parameters,
+    plugins = 2,
+    parameters = 2,
+    Command::SetPluginParameter {
+        track: kani::any(),
+        id: kani::any(),
+        value: kani::any(),
+    }
+);
+plugin_harness!(
+    freeze_track_with_2_plugins,
+    plugins = 2,
+    parameters = 0,
+    Command::FreezeTrack {
+        track: kani::any(),
+        hash: kani::any(),
+        frames: kani::any(),
+        rate: kani::any(),
+        channels: kani::any(),
+    }
+);
+
 /// The harnesses of each command. A new command does not compile until it is
 /// given one here.
 #[expect(
@@ -487,6 +620,14 @@ fn harnesses(command: Command) -> &'static [fn()] {
         Command::SetTrackSolo { .. } => &[set_track_solo_with_1_mixed, set_track_solo_with_2_mixed],
         Command::SetTrackPan { .. } => &[set_track_pan_with_1_mixed, set_track_pan_with_2_mixed],
         Command::SetMasterVolume { .. } => &[set_master_volume],
+        Command::SetPlugin { .. } => &[set_plugin_with_1_plugin, set_plugin_with_2_plugins],
+        Command::RemovePlugin { .. } => &[remove_plugin_of_1, remove_plugin_of_2],
+        Command::SetPluginState { .. } => &[set_plugin_state_with_2_parameters],
+        Command::SetPluginParameter { .. } => &[
+            set_plugin_parameter_with_0_parameters,
+            set_plugin_parameter_with_2_parameters,
+        ],
+        Command::FreezeTrack { .. } => &[freeze_track_with_2_plugins],
     }
 }
 
@@ -505,6 +646,8 @@ fn tick_to_micros_does_not_overflow() {
         tempo: tempo.to_vec(),
         clips: Vec::new(),
         notes: Vec::new(),
+        plugins: Vec::new(),
+        parameters: Vec::new(),
     };
     kani::assume(well_formed(&project, 0));
     let tick: Tick = kani::any();
@@ -529,6 +672,8 @@ fn sample_of_does_not_overflow() {
         tempo: tempo.to_vec(),
         clips: Vec::new(),
         notes: Vec::new(),
+        plugins: Vec::new(),
+        parameters: Vec::new(),
     };
     kani::assume(well_formed(&project, 0));
     let tick: Tick = kani::any();
