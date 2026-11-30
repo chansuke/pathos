@@ -38,6 +38,8 @@ pub struct Asked {
     pub restart: AtomicBool,
     /// To flush its parameters.
     pub flush: AtomicBool,
+    /// Whether its audio ports changed since the host began to read them.
+    pub ports_changed: AtomicBool,
     pub parameters_changed: AtomicBool,
     pub state_changed: AtomicBool,
 }
@@ -50,6 +52,7 @@ impl Asked {
             callback: AtomicBool::new(false),
             restart: AtomicBool::new(false),
             flush: AtomicBool::new(false),
+            ports_changed: AtomicBool::new(false),
             parameters_changed: AtomicBool::new(false),
             state_changed: AtomicBool::new(false),
         })
@@ -133,16 +136,22 @@ impl HostParamsImplMainThread for MainThread {
     fn clear(&self, _id: ClapId, _flags: ParamClearFlags) {}
 }
 
-/// The host does not follow changes of the ports. It looks at them before
-/// each activation, and the plugin may change them only while it is inactive.
+/// The host reads the ports before each activation, and CLAP lets the plugin
+/// change them only while it is inactive, so an allowed change needs nothing
+/// more. The flag tells the host about any other one. Names are not used.
 impl HostAudioPortsImpl for MainThread {
-    fn is_rescan_flag_supported(&self, _flag: AudioPortRescanFlags) -> bool {
-        false
+    fn is_rescan_flag_supported(&self, flag: AudioPortRescanFlags) -> bool {
+        !flag.is_empty()
     }
 
-    fn rescan(&self, _flags: AudioPortRescanFlags) {}
+    fn rescan(&self, flags: AudioPortRescanFlags) {
+        if flags.requires_deactivate() {
+            self.asked.set(&self.asked.ports_changed);
+        }
+    }
 }
 
+/// The host reads these ports before each activation too.
 impl HostNotePortsImpl for MainThread {
     fn supported_dialects(&self) -> NoteDialects {
         NoteDialects::CLAP | NoteDialects::MIDI

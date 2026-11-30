@@ -17,6 +17,7 @@ use pathos_plugin_ipc::ring::{Before, MAX_EVENTS, Receiver};
 use pathos_plugin_ipc::wait::{Sleeper, Waker};
 
 use crate::callbacks::{Asked, Callbacks, become_audio_thread, take};
+use crate::ports::{Layout, PortBuffers};
 
 const KEYS: u8 = 128;
 /// The most events of a block for the plugin: a note-off for each key and
@@ -36,13 +37,11 @@ pub struct Exchange {
     pub time: u64,
 }
 
-/// How the plugin takes its input.
-#[derive(Clone, Copy)]
-pub struct Input {
+/// What the plugin takes and gives, as it said while it was inactive.
+pub struct Form {
     /// `Clap` or `Midi`.
     pub dialect: NoteDialect,
-    /// The number of channels of the output, 1 or 2.
-    pub channels: usize,
+    pub ports: Layout,
     pub params: Option<PluginParams>,
 }
 
@@ -61,18 +60,21 @@ impl AudioThread {
     pub fn start(
         processor: StoppedPluginAudioProcessor<Callbacks>,
         exchange: Exchange,
-        input: Input,
+        form: Form,
         max_frames: usize,
         asked: Arc<Asked>,
     ) -> std::io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let stops = stop.clone();
-        let mut buffers = Buffers::new(max_frames);
+        let mut buffers = Buffers {
+            events: EventBuffer::with_capacity(MAX_INPUT),
+            ports: PortBuffers::new(&form.ports, max_frames),
+        };
         let thread = thread::Builder::new()
             .name("audio".to_owned())
             .spawn(move || {
                 become_audio_thread();
-                run(processor, exchange, input, &mut buffers, &asked, &stops)
+                run(processor, exchange, &form, &mut buffers, &asked, &stops)
             })?;
         Ok(Self { thread, stop })
     }
@@ -88,27 +90,13 @@ impl AudioThread {
 
 struct Buffers {
     events: EventBuffer,
-    left: Box<[f32]>,
-    right: Box<[f32]>,
-    ports: AudioPorts,
-}
-
-impl Buffers {
-    fn new(max_frames: usize) -> Self {
-        let channel = || vec![0.0; max_frames].into_boxed_slice();
-        Self {
-            events: EventBuffer::with_capacity(MAX_INPUT),
-            left: channel(),
-            right: channel(),
-            ports: AudioPorts::with_capacity(2, 1),
-        }
-    }
+    ports: PortBuffers,
 }
 
 fn run(
     processor: StoppedPluginAudioProcessor<Callbacks>,
     mut exchange: Exchange,
-    input: Input,
+    form: &Form,
     buffers: &mut Buffers,
     asked: &Asked,
     stop: &AtomicBool,
@@ -130,25 +118,17 @@ fn run(
                     buffers.events.clear();
                     push_events(
                         &mut buffers.events,
-                        input.dialect,
+                        form.dialect,
                         before,
                         &mut exchange.keys,
                         block.events(),
                     );
-                    let processed = process(
-                        &mut processor,
-                        buffers,
-                        input.channels,
-                        frames,
-                        exchange.time,
-                    );
+                    // The buffers fit only the ports that were read. After
+                    // a change, the blocks fail until the next activation.
+                    let processed = !asked.ports_changed.load(Ordering::Acquire)
+                        && process(&mut processor, buffers, frames, exchange.time);
                     exchange.time += frames as u64;
-                    let right = if input.channels == 1 {
-                        &buffers.left
-                    } else {
-                        &buffers.right
-                    };
-                    block.finish(processed.then_some([&buffers.left[..], &right[..]]));
+                    block.finish(buffers.ports.main().filter(|_| processed));
                     exchange.done.wake();
                 }
                 Ok(None) => break,
@@ -166,7 +146,7 @@ fn run(
         }
         // Processing a block flushes the parameters too, but none is there.
         if take(&asked.flush)
-            && let Some(params) = input.params
+            && let Some(params) = form.params
         {
             let mut output = OutputEvents::void();
             params.flush_active(
@@ -187,25 +167,17 @@ fn run(
 fn process(
     processor: &mut PluginAudioProcessor<Callbacks>,
     buffers: &mut Buffers,
-    channels: usize,
     frames: usize,
     time: u64,
 ) -> bool {
     let Ok(processor) = processor.as_started_mut() else {
         return false;
     };
-    let (left, right) = (&mut buffers.left[..frames], &mut buffers.right[..frames]);
-    // A plugin that leaves a part of its output unwritten gives silence.
-    left.fill(0.0);
-    right.fill(0.0);
-    let mut output = buffers.ports.with_output_buffers([AudioPortBuffer {
-        latency: 0,
-        channels: AudioPortBufferType::f32_output_only([left, right].into_iter().take(channels)),
-    }]);
+    let (inputs, mut outputs) = buffers.ports.silent(frames);
     processor
         .process(
-            &InputAudioBuffers::empty(),
-            &mut output,
+            &inputs,
+            &mut outputs,
             &buffers.events.as_input(),
             &mut OutputEvents::void(),
             Some(time),

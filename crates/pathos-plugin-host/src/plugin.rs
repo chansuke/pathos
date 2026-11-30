@@ -1,14 +1,15 @@
 //! The plugin, on the host's main thread.
 //!
-//! This host takes instruments only: no audio input, one output with one or
-//! two channels, and an input for notes in CLAP's form or MIDI. A single
-//! channel is played on both sides.
+//! This host takes instruments only: a main output with one or two channels
+//! and an input for notes in CLAP's form or MIDI. A single channel is played
+//! on both sides. Audio inputs are silent, and other outputs are not played.
 
 use std::ffi::CString;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
-use clack_extensions::audio_ports::{AudioPortInfoBuffer, PluginAudioPorts};
+use clack_extensions::audio_ports::PluginAudioPorts;
 use clack_extensions::latency::PluginLatency;
 use clack_extensions::note_ports::{NoteDialect, NotePortInfoBuffer, PluginNotePorts};
 use clack_extensions::params::{ParamInfoBuffer, PluginParams};
@@ -21,12 +22,17 @@ use pathos_plugin_ipc::message::{
 use pathos_plugin_ipc::ring::MAX_FRAMES;
 use pathos_plugin_ipc::wait::Waker;
 
-use crate::audio::{AudioThread, Exchange, Input, Stopped};
+use crate::audio::{AudioThread, Exchange, Form, Stopped};
 use crate::callbacks::{Asked, Callbacks, MainThread, Shared, take};
+use crate::ports::Layout;
 
 /// How often a plugin may ask for a restart while it is activated, before the
 /// host goes on with what it has.
 const RESTARTS_AT_ONCE: usize = 4;
+
+/// How often the host activates a plugin that changes its audio ports during
+/// the activation, before it gives up.
+const ACTIVATIONS_AT_ONCE: usize = 4;
 
 /// A failure, for the user.
 pub type Failure = String;
@@ -68,6 +74,9 @@ pub fn list(file: &Path) -> Result<Vec<PluginInfo>, Failure> {
     });
     Ok(plugins.take(MAX_ITEMS).collect())
 }
+
+/// A plugin that is active, and the form that it had before.
+type Activated = (StoppedPluginAudioProcessor<Callbacks>, Form);
 
 struct Active {
     thread: AudioThread,
@@ -112,7 +121,7 @@ impl Plugin {
             active: None,
             waker,
         };
-        plugin.input()?;
+        plugin.form()?;
         Ok(plugin)
     }
 
@@ -125,29 +134,15 @@ impl Plugin {
         self.instance.plugin_shared_handle().get_extension()
     }
 
-    /// How the plugin takes its input, or why this host cannot use it.
-    fn input(&mut self) -> Result<Input, Failure> {
+    /// What the plugin takes and gives, or why this host cannot use it. CLAP
+    /// lets a host read this only while the plugin is inactive.
+    fn form(&mut self) -> Result<Form, Failure> {
         let params = self.extension();
         let notes: Option<PluginNotePorts> = self.extension();
         let audio: Option<PluginAudioPorts> = self.extension();
         let handle = self.instance.plugin_handle();
         let audio = audio.ok_or("the plugin has no audio output")?;
-        let (inputs, outputs) = (audio.count(&handle, true), audio.count(&handle, false));
-        if inputs != 0 || outputs != 1 {
-            return Err(format!(
-                "only instruments with one audio output and no audio input are supported, \
-                 and this plugin has {outputs} outputs and {inputs} inputs"
-            ));
-        }
-        let channels = audio
-            .get(&handle, 0, false, &mut AudioPortInfoBuffer::new())
-            .map(|port| port.channel_count)
-            .ok_or("the plugin does not describe its output")?;
-        if !(1..=2).contains(&channels) {
-            return Err(format!(
-                "only mono and stereo outputs are supported, and this one has {channels} channels"
-            ));
-        }
+        let ports = Layout::read(&audio, &handle)?;
         let dialects = notes
             .filter(|notes| notes.count(&handle, true) > 0)
             .and_then(|notes| {
@@ -160,9 +155,9 @@ impl Plugin {
             .into_iter()
             .find(|dialect| dialects.supports(*dialect))
             .ok_or("the plugin takes notes neither in CLAP's form nor as MIDI")?;
-        Ok(Input {
+        Ok(Form {
             dialect,
-            channels: channels as usize,
+            ports,
             params,
         })
     }
@@ -186,22 +181,47 @@ impl Plugin {
             // A plugin that refuses renders as it does for playback.
             let _ = render.set(&handle, RenderMode::Offline);
         }
-        let mut processor = self.activate_instance(activation)?;
+        let mut activated = self.activate_instance(activation)?;
         // What the plugin asks for at once is done before the first block,
         // so that the latency that the app gets is the final one.
         for _ in 0..RESTARTS_AT_ONCE {
             self.call_back();
-            if !take(&self.asked.restart) {
+            if !self.needs_restart() {
                 break;
             }
-            self.instance.deactivate(processor);
-            processor = self.activate_instance(activation)?;
+            self.instance.deactivate(activated.0);
+            activated = self.activate_instance(activation)?;
         }
-        self.start_thread(processor, exchange, activation)?;
+        self.start_thread(activated, exchange, activation)?;
         Ok(self.latency())
     }
 
-    fn activate_instance(
+    /// Whether the plugin asked for a restart, or said that its ports have
+    /// changed. Only the next reading of the ports ends the latter.
+    fn needs_restart(&self) -> bool {
+        take(&self.asked.restart) | self.ports_changed()
+    }
+
+    fn ports_changed(&self) -> bool {
+        self.asked.ports_changed.load(Ordering::Acquire)
+    }
+
+    /// Reads the form of the plugin and activates it, again if its ports
+    /// changed meanwhile, so that the form that this returns is the final one.
+    fn activate_instance(&mut self, activation: Activation) -> Result<Activated, Failure> {
+        for _ in 0..ACTIVATIONS_AT_ONCE {
+            take(&self.asked.ports_changed);
+            let form = self.form()?;
+            let processor = self.activate_once(activation)?;
+            if !self.ports_changed() {
+                return Ok((processor, form));
+            }
+            self.instance.deactivate(processor);
+        }
+        Err("the plugin changes its audio ports each time that it is activated".to_owned())
+    }
+
+    fn activate_once(
         &mut self,
         activation: Activation,
     ) -> Result<StoppedPluginAudioProcessor<Callbacks>, Failure> {
@@ -221,13 +241,12 @@ impl Plugin {
 
     fn start_thread(
         &mut self,
-        processor: StoppedPluginAudioProcessor<Callbacks>,
+        (processor, form): Activated,
         exchange: Exchange,
         activation: Activation,
     ) -> Result<(), Failure> {
-        let input = self.input()?;
         let max_frames = activation.max_frames as usize;
-        let thread = AudioThread::start(processor, exchange, input, max_frames, self.asked.clone())
+        let thread = AudioThread::start(processor, exchange, form, max_frames, self.asked.clone())
             .map_err(|error| format!("cannot start the audio thread: {error}"))?;
         self.active = Some(Active { thread, activation });
         Ok(())
@@ -293,15 +312,21 @@ impl Plugin {
 
     /// Does what the plugin has asked for, and returns the news for the app.
     /// A restart waits while the plugin renders offline: it would lose the
-    /// notes that sound, and the latency cannot change without it.
+    /// notes that sound, and the latency cannot change without it. A change
+    /// of the ports then is a failure, since the blocks fail from there on.
     pub fn serve(&mut self) -> Result<Vec<Reply>, Failure> {
         let mut news = Vec::new();
         self.call_back();
         match &self.active {
             Some(active) if active.activation.mode == Mode::Playback => {
-                if take(&self.asked.restart) {
+                if self.needs_restart() {
                     news.push(Reply::Restarted(self.restart()?));
                 }
+            }
+            Some(_) if self.ports_changed() => {
+                return Err(
+                    "the plugin changed its audio ports while it rendered offline".to_owned(),
+                );
             }
             Some(_) => {}
             // An inactive plugin is activated anew anyway.
@@ -334,8 +359,8 @@ impl Plugin {
         let Some((exchange, activation)) = self.deactivate()? else {
             return Ok(0);
         };
-        let processor = self.activate_instance(activation)?;
-        self.start_thread(processor, exchange, activation)?;
+        let activated = self.activate_instance(activation)?;
+        self.start_thread(activated, exchange, activation)?;
         Ok(self.latency())
     }
 
