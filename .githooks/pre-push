@@ -1,12 +1,12 @@
 #!/bin/sh
-# Compares with REAPER before a push that changes the core, the render or the
-# converter, since CI does not (ADR 34). A commit whose code has passed is not
-# compared again. Either way the hook prints the line, with the key of the
-# code from scripts/reaper-key, that the REAPER workflow looks for in the
-# pull request. `git push --no-verify` skips this.
+# Compares with REAPER before a push that changes the core, the devices, the
+# render or the converter, since CI does not (ADR 34). A commit whose code
+# has passed is not compared again. Either way the hook prints the line, with
+# the key of the code from scripts/reaper-key, that the REAPER workflow looks
+# for in the pull request. `git push --no-verify` skips this.
 set -eu
 
-paths="crates/pathos-core crates/pathos-render crates/pathos-reaper"
+paths="crates/pathos-core crates/pathos-dsp crates/pathos-render crates/pathos-reaper"
 zero=0000000000000000000000000000000000000000
 passed="$(git rev-parse --git-path pathos-reaper-passed)"
 status=0
