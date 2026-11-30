@@ -37,3 +37,4 @@
 * [37. Keep the window at least as large as the top bar and one lane above the piano roll](0037-keep-the-window-at-least-as-large-as-the-top-bar-and-one-lane-above-the-piano-roll.md)
 * [38. Process sound through devices that keep state, with the render from the start as the reference](0038-process-sound-through-devices-that-keep-state-with-the-render-from-the-start-as-the-reference.md)
 * [39. Hand the audio thread a plan and keep the state of each device on it](0039-hand-the-audio-thread-a-plan-and-keep-the-state-of-each-device-on-it.md)
+* [40. Refer to audio by the hash of its samples, in files beside the project](0040-refer-to-audio-by-the-hash-of-its-samples-in-files-beside-the-project.md)
