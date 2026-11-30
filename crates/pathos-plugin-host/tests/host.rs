@@ -19,7 +19,7 @@ use pathos_plugin_ipc::block::{Event, EventKind, Frame};
 use pathos_plugin_ipc::message::VERSION;
 use pathos_plugin_ipc::ring::{NotSent, SLOTS, Taken};
 use pathos_plugin_ipc::wait::{Cancel, Deadline};
-use pathos_test_plugin::ports::LAYOUTS;
+use pathos_test_plugin::ports::{LAYOUTS, REAL_TIME_ONLY, REFUSES_OFFLINE};
 use pathos_test_plugin::{
     CALLBACKS, DEFAULT_GAIN, FAULT, FAULT_CRASH, FAULT_FAILED, FAULT_HANG, FAULT_LATE,
     FAULT_NOT_FINITE, GAIN, ID, LATENCY, NAME, OFFLINE, sample,
@@ -189,6 +189,33 @@ fn offline_gives_every_expected_sample_for_all_block_sizes_and_rates() {
             }
             host.shut_down(soon());
         }
+    }
+}
+
+#[test]
+fn a_plugin_that_does_not_render_offline_is_refused_only_for_a_freeze() {
+    for (id, expected) in [
+        (
+            REAL_TIME_ONLY,
+            "the plugin works only in real time, so it cannot be frozen",
+        ),
+        (
+            REFUSES_OFFLINE,
+            "the plugin refuses to render offline, so it cannot be frozen",
+        ),
+    ] {
+        let mut host = start();
+        host.load(&plugin(), id, soon()).unwrap();
+        match host.offline(RATE, BLOCK as u32, soon()) {
+            Err(HostError::Refused(reason)) => assert_eq!(reason, expected),
+            other => panic!("{id}: {:?}", other.map(|_| ())),
+        }
+        let latency = host.latency(soon());
+        assert!(matches!(latency, Err(HostError::Refused(_))), "{latency:?}");
+
+        let mut host = start();
+        host.load(&plugin(), id, soon()).unwrap();
+        host.playback(RATE, BLOCK as u32, soon()).unwrap();
     }
 }
 

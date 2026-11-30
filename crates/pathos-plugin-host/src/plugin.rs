@@ -178,8 +178,13 @@ impl Plugin {
             if render.has_realtime_requirement(&handle) {
                 return Err("the plugin works only in real time, so it cannot be frozen".to_owned());
             }
-            // A plugin that refuses renders as it does for playback.
-            let _ = render.set(&handle, RenderMode::Offline);
+            // It would go on as for playback, and can leave out sound that is
+            // not ready in real time.
+            if render.set(&handle, RenderMode::Offline).is_err() {
+                return Err(
+                    "the plugin refuses to render offline, so it cannot be frozen".to_owned(),
+                );
+            }
         }
         let mut activated = self.activate_instance(activation)?;
         // What the plugin asks for at once is done before the first block,

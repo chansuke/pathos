@@ -34,7 +34,7 @@ use clack_plugin::prelude::*;
 use clack_plugin::stream::{InputStream, OutputStream};
 use clack_plugin::utils::Cookie;
 
-use crate::ports::{LAYOUTS, Layout, layout};
+use crate::ports::{LAYOUTS, Layout, Offline, layout};
 
 pub const ID: &str = "pathos.test-plugin";
 pub const NAME: &str = "pathos test plugin";
@@ -522,10 +522,13 @@ impl PluginLatencyImpl for MainThread<'_> {
 
 impl PluginRenderImpl for MainThread<'_> {
     fn has_hard_realtime_requirement(&self) -> bool {
-        false
+        self.layout().offline == Offline::RealTimeOnly
     }
 
     fn set(&self, mode: RenderMode) -> Result<(), PluginError> {
+        if mode == RenderMode::Offline && self.layout().offline != Offline::Works {
+            return Err(PluginError::Message("asked to refuse"));
+        }
         let offline = u32::from(mode == RenderMode::Offline);
         self.shared.offline.store(offline, Ordering::Relaxed);
         Ok(())

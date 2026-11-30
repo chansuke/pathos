@@ -37,6 +37,16 @@ const MONO: Port = typed(1, c"mono");
 const STEREO: Port = typed(2, c"stereo");
 const WIDE: Port = port(64);
 
+/// What the plugin does when the host wants to render offline.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Offline {
+    Works,
+    /// It says that it works only in real time.
+    RealTimeOnly,
+    /// It refuses only once the host sets the mode.
+    Refuses,
+}
+
 /// What one plugin of the file has.
 pub struct Layout {
     pub id: &'static str,
@@ -54,6 +64,7 @@ pub struct Layout {
     /// Whether making the plugin hangs. It first starts another process and
     /// prints [`HANGS`](crate::HANGS).
     pub hangs: bool,
+    pub offline: Offline,
 }
 
 impl Layout {
@@ -95,6 +106,7 @@ const DEFAULT: Layout = Layout {
     becomes: None,
     becomes_later: None,
     hangs: false,
+    offline: Offline::Works,
 };
 
 pub const OUTPUTS: &str = "pathos.test-plugin.outputs";
@@ -131,6 +143,8 @@ pub const TOO_MANY_CHANNELS: &str = "pathos.test-plugin.too-many-channels";
 pub const EFFECT: &str = "pathos.test-plugin.effect";
 /// Says in every activation that its ports have changed.
 pub const RESTLESS: &str = "pathos.test-plugin.restless";
+pub const REAL_TIME_ONLY: &str = "pathos.test-plugin.real-time-only";
+pub const REFUSES_OFFLINE: &str = "pathos.test-plugin.refuses-offline";
 /// Cannot be loaded, since making it hangs.
 pub const HANGS_ON_LOAD: &str = "pathos.test-plugin.hangs-on-load";
 
@@ -141,7 +155,7 @@ const MANY_CHANNELS: [Port; 17] = {
 };
 
 /// The plugins of the file. A layout is set by its index.
-pub const LAYOUTS: [Layout; 24] = [
+pub const LAYOUTS: [Layout; 26] = [
     DEFAULT,
     Layout {
         id: OUTPUTS,
@@ -275,6 +289,16 @@ pub const LAYOUTS: [Layout; 24] = [
     Layout {
         id: RESTLESS,
         becomes: Some(RESTLESS),
+        ..DEFAULT
+    },
+    Layout {
+        id: REAL_TIME_ONLY,
+        offline: Offline::RealTimeOnly,
+        ..DEFAULT
+    },
+    Layout {
+        id: REFUSES_OFFLINE,
+        offline: Offline::Refuses,
         ..DEFAULT
     },
     Layout {
