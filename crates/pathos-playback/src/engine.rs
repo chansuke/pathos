@@ -201,12 +201,12 @@ impl Engine {
     /// first two, silence in any further one, and the mean of both on a
     /// device with one channel (ADR 21). A note that sounds goes on with a new
     /// snapshot that has it on the same frames, and is released with any
-    /// other (ADR 39). A seek resets every device. When the playhead reaches the end of the score's loop, it continues from the
-    /// loop's start within the same block: the notes that sound are released,
-    /// and their tails ring on (ADR 22, ADR 38). It fills `out` with silence
-    /// without advancing the playhead while stopped, before a snapshot is
-    /// published, or when `channels` is zero. It does not wait, allocate or
-    /// free.
+    /// other (ADR 39). A seek resets every device. When the playhead reaches
+    /// the end of the score's loop, it continues from the loop's start within
+    /// the same block: the notes that sound are released, and their tails ring
+    /// on (ADR 22, ADR 38). It fills `out` with silence without advancing the
+    /// playhead while stopped, before a snapshot is published, or when
+    /// `channels` is zero. It does not wait, allocate or free.
     pub fn fill(&mut self, out: &mut [f32], channels: usize) {
         let (playing, seek) = self.transport.begin_block();
         let snapshot = self.player.current();
