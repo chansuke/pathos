@@ -946,6 +946,10 @@ fn a_folder_that_cannot_be_written_gives_no_result() {
 #[test]
 fn the_audio_for_playback_has_the_rate_of_the_request() {
     let mut studio = Studio::new("playback", ID, &["add-note 0 0 480 60 100"]);
+    // Each conversion is slow without optimization, so the sound is short,
+    // also if a mistake makes it longer.
+    studio.limits.quiet = Duration::from_millis(20);
+    studio.limits.tail = Duration::from_millis(100);
     let mut hashes = Vec::new();
     for rate in [44_100, 48_000, 96_000].map(NonZeroU32::new) {
         let ready = studio.ready(rate);
