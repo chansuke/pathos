@@ -68,10 +68,55 @@ names is in the folder and has the hash and the numbers the command states;
 if one is missing or differs, the load fails and names it, and nothing is
 opened, as for a line that does not parse (ADR 19).
 
+Every line of the file is parsed first. If one is not an edit, the error is
+that of the first line that is not an accepted edit, as without assets. Only
+then is everything that an edit names checked, also what an undone edit names,
+since a redo or a later undo can bring it back. Only after that is the first
+edit applied, so a missing asset is reported before a rejected line of a file
+whose lines all parse. A freeze with a number out of range names nothing, as
+its line is rejected. A file that names nothing needs no folder.
+
+A project that was never saved has no folder, also when the command line
+already named its file. So an edit that names an asset or a plugin state
+(ADR 41) is refused before the first save, and the message says to save first.
+What an agent proposes (ADR 35) is checked when it arrives, after its commands
+are accepted in turn, and again when the user applies it. If something has
+gone missing by then, the document does not change and the proposal stays, so
+that the user can apply it once the file is back. The window passes this check
+to `pathos-agent`, and `pathos-mcp` reads the assets that it measures from
+beside the path that the window sends with the project.
+
+Saving to the same file copies nothing. Saving to another file first checks
+everything that any edit names in the old folder, copies it to the new one and
+checks it there, and only then writes the file. A failure leaves the old file,
+its folder and a file at the new path as they were, and the document stays
+where it is. The new folder may then have more whole files than before, and
+one of its damaged files may be repaired. A file gets its name only when it is
+whole. Nothing is deleted.
+
+A new crate, `pathos-folder`, is the only place where the hashes of the core
+and the ids of `pathos-assets` are converted into each other. It checks and
+copies what edits name, and loads the audio for a render. The window,
+`pathos-mcp` and the comparison with REAPER share it, so neither the core nor
+the render reads a file.
+
 The render takes the assets as an argument beside the project and stays a pure
-function. An asset at another rate than the render is converted when the plan
+function. The argument is a map from the hash to shared audio at its own rate.
+A frozen track whose audio is not in the map makes the render an error, also
+when the track is not heard, so that it is never silence. An asset at another
+rate than the render is converted when the plan
 is built, off the audio thread (ADR 39), by a resampler of `pathos-dsp` that
 follows the rules of ADR 38, so that the result is the same on every platform.
+
+The plans share the converted audio, and the UI thread finds it by its hash
+and rate in a cache that holds only weak references. So an edit does not load
+or convert it again while a plan has it, and it is freed with the last plan
+that has it. A plan keeps the audio of every frozen track, also one that is
+not heard, so a mute and an unmute do not load it again. Undoing a freeze and
+redoing it can. A plan is freed only by the UI thread (ADR 39), and the audio
+thread only reads audio through the plan it plays, so it never frees any. If
+the audio cannot be loaded or converted, there is no plan: playback stops, the
+window shows why, and playback cannot start before a plan can be made.
 
 An asset is never changed. It is not deleted when the last clip that uses it
 is deleted, because an undo may bring the clip back; removing assets that no
@@ -99,6 +144,10 @@ and assets as an argument of the render.
 * Bad, because 32-bit float audio is large, and importing copies it.
 * Bad, because importing a long file hashes all of it before the edit is
   accepted.
+* Bad, because loading audio and converting it to another rate stops the
+  window, for about half a second for each minute converted.
+* Bad, because opening a project reads everything that any edit names, also
+  what only its undo history uses.
 * Bad, because a valid FLAC file without an MD5 has to be converted first.
 * Neutral, because sharing assets between projects, and a library of them, is
   left to a later decision.
