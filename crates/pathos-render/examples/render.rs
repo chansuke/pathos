@@ -6,7 +6,7 @@ use std::io::BufWriter;
 use std::num::NonZeroU32;
 
 use pathos_core::{Command, Edit, History, PPQ};
-use pathos_render::{render, wav};
+use pathos_render::{Assets, render, wav};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = std::env::args().nth(1).ok_or("usage: render <out.wav>")?;
@@ -16,8 +16,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let rate = NonZeroU32::new(48_000).ok_or("a sample rate is not zero")?;
     // Four beats at 120 BPM last two seconds.
-    let samples = render(history.present(), rate, 2 * 48_000);
-    wav::write(&mut BufWriter::new(File::create(&path)?), rate, &samples)?;
+    let render = render(history.present(), rate, 2 * 48_000, &Assets::new())?;
+    let mut file = BufWriter::new(File::create(&path)?);
+    wav::write(&mut file, rate, &render.frames)?;
     println!("wrote {path}");
     Ok(())
 }

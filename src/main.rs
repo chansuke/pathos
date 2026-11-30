@@ -214,10 +214,14 @@ impl Pathos {
         .detach();
     }
 
-    /// Hands the project as it should sound now to the audio thread (ADR 18).
+    /// Hands the project as it should sound now to the audio thread (ADR 18),
+    /// or stops playback when it cannot be played.
     fn publish(&mut self) {
         if let Ok(output) = &self.output {
-            output.publish(self.controller.snapshot(output.sample_rate()));
+            match self.controller.snapshot(output.sample_rate()) {
+                Some(snapshot) => output.publish(snapshot),
+                None => output.transport().stop(),
+            }
         }
     }
 
@@ -236,6 +240,14 @@ impl Pathos {
     }
 
     fn play_or_stop(&mut self, cx: &mut Context<Self>) {
+        // What the snapshot lacked may be there by now.
+        if !self.controller.playable() {
+            self.publish();
+        }
+        if !self.controller.playable() {
+            cx.notify();
+            return;
+        }
         if let Ok(output) = &self.output {
             let transport = output.transport();
             if transport.is_playing() {

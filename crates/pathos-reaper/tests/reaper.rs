@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use pathos_core::{Command, Document, Edit, Event, Project};
 use pathos_reaper::{IMPULSES, INSTRUMENT, Layer, RENDER_DIRECTORY, RENDER_NAME};
-use pathos_render::Frame;
+use pathos_render::{Assets, Frame};
 use proptest::prelude::*;
 
 const RATES: [u32; 2] = [44_100, 48_000];
@@ -149,7 +149,9 @@ fn compare(name: &str, project: &Project) {
         );
 
         let rate_nz = NonZeroU32::new(rate).unwrap();
-        let expected = pathos_render::render(project, rate_nz, frames as usize);
+        let expected = pathos_render::render(project, rate_nz, frames as usize, &Assets::new())
+            .unwrap()
+            .frames;
         let actual = render_with_reaper(project, rate, frames, Layer::Mix);
         assert_eq!(actual.len(), expected.len(), "{name} at {rate} Hz: frames");
         let (frame, difference) = (0..expected.len())

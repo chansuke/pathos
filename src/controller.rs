@@ -9,7 +9,7 @@ use pathos_agent::{Proposals, Request, Response};
 use pathos_core::{Document, Tick};
 use pathos_playback::engine::Snapshot;
 use pathos_playback::state::States;
-use pathos_render::{Score, TrackState};
+use pathos_render::{Assets, AudioCache, AudioError, Score, TrackState, find};
 
 use crate::editor::{self, Editor, Input, Key};
 use crate::file::{self, Saved};
@@ -103,6 +103,11 @@ pub struct Controller {
     /// The states in which playback keeps the sound of the open document's
     /// tracks (ADR 39).
     states: States<TrackState>,
+    /// The audio of the frozen tracks that playback plays.
+    audio: AudioCache,
+    /// Why the last snapshot could not be made. Playback stays stopped until
+    /// one can, so that no other version of the project is heard.
+    unplayable: Option<String>,
 }
 
 impl Controller {
@@ -231,21 +236,39 @@ impl Controller {
 
     /// Builds what playback plays for the current project, loop and metronome
     /// settings, at the one sample rate of playback. It goes on with the
-    /// sound of the tracks that stay.
-    pub fn snapshot(&mut self, sample_rate: NonZeroU32) -> Snapshot {
-        Snapshot::new(self.score(sample_rate), &mut self.states)
+    /// sound of the tracks that stay. When the audio of a frozen track cannot
+    /// be played, there is no snapshot: stop playback, and make one before it
+    /// starts again. [`status`](Self::status) says why.
+    pub fn snapshot(&mut self, sample_rate: NonZeroU32) -> Option<Snapshot> {
+        match self.score(sample_rate) {
+            Ok(score) => {
+                self.unplayable = None;
+                Some(Snapshot::new(score, &mut self.states))
+            }
+            Err(error) => {
+                self.unplayable = Some(format!("cannot play: {error}"));
+                None
+            }
+        }
     }
 
-    fn score(&self, sample_rate: NonZeroU32) -> Score {
+    /// Whether the last snapshot could be made.
+    pub fn playable(&self) -> bool {
+        self.unplayable.is_none()
+    }
+
+    fn score(&mut self, sample_rate: NonZeroU32) -> Result<Score, AudioError> {
         let heard = self.editor.heard();
-        let mut score = Score::new(&heard, sample_rate);
+        let assets = Assets::new();
+        let load = |asset: &_| find(&assets, asset);
+        let mut score = Score::cached(&heard, sample_rate, &mut self.audio, load)?;
         if let Some(ticks) = &self.looping {
             score = score.looped(ticks.clone());
         }
         if self.metronome {
             score = score.with_metronome();
         }
-        score
+        Ok(score)
     }
 
     /// Whether the document has unsaved changes that require confirmation
@@ -265,14 +288,19 @@ impl Controller {
     }
 
     /// The status line for the footer: `(message, is_error)`, or `None` when
-    /// nothing overrides the key legend.
+    /// nothing overrides the key legend. What just failed comes first, and
+    /// then that the project cannot be played.
     pub fn status(&self, audio_error: Option<&str>) -> Option<(String, bool)> {
-        match (self.editor.rejected(), &self.notice, audio_error) {
-            (Some(error), _, _) => Some((error.to_string(), true)),
-            (None, Some(Notice::Saved(path)), _) => {
+        if let Some(error) = self.editor.rejected() {
+            return Some((error.to_string(), true));
+        }
+        match (&self.notice, &self.unplayable, audio_error) {
+            (Some(Notice::Failed(error)), _, _) | (_, Some(error), _) => {
+                Some((error.clone(), true))
+            }
+            (Some(Notice::Saved(path)), None, _) => {
                 Some((format!("Saved {}", path.display()), false))
             }
-            (None, Some(Notice::Failed(error)), _) => Some((error.clone(), true)),
             (None, None, Some(error)) => Some((format!("No audio output: {error}"), true)),
             (None, None, None) => None,
         }
@@ -311,7 +339,7 @@ mod tests {
         /// Publishes what `controller` plays, and returns whether the next
         /// block sounds.
         fn sounds(&mut self, controller: &mut Controller) -> bool {
-            self.publisher.publish(controller.snapshot(RATE));
+            self.publisher.publish(controller.snapshot(RATE).unwrap());
             self.publisher.collect();
             let mut out = [0.0; 256];
             self.engine.fill(&mut out, 2);
@@ -622,7 +650,7 @@ mod tests {
         controller.toggle_metronome();
         assert!(controller.metronome);
 
-        let score = controller.score(RATE);
+        let score = controller.score(RATE).unwrap();
         let mut block = [[0.0_f32; 2]; 64];
         // Metronome is on, so the start of bar 1 produces a non-silent click.
         score.render(&mut score.new_state(), 0, &mut block);

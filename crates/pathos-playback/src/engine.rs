@@ -121,6 +121,11 @@ impl Transport {
 /// What the UI thread hands to the audio thread: a score, and for each of its
 /// tracks a state that it shares with the other snapshots that contain the
 /// track (ADR 39).
+///
+/// The scores share the audio of frozen tracks too (ADR 41). The audio thread
+/// only reads it through the snapshot it plays, and never clones or drops a
+/// reference to it. The UI thread frees every snapshot (ADR 18), and with the
+/// last one that refers to some audio, the audio.
 pub struct Snapshot {
     score: Score,
     tracks: Vec<SharedState>,

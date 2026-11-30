@@ -13,7 +13,7 @@ use pathos_playback::engine::{Engine, Snapshot, Transport};
 use pathos_playback::handoff::handoff;
 use pathos_playback::output::{buffer_len, fill_device};
 use pathos_playback::state::States;
-use pathos_render::Score;
+use pathos_render::{Assets, Score};
 
 thread_local! {
     static COUNTING: Cell<bool> = const { Cell::new(false) };
@@ -113,7 +113,7 @@ fn filling_blocks_neither_allocates_nor_frees() {
     }
 
     // Stopped with a published score.
-    let score = Score::new(history.present(), rate);
+    let score = Score::new(history.present(), rate, &Assets::new()).unwrap();
     publisher.publish(Snapshot::new(score, &mut states));
     publisher.collect();
     transport.stop();
@@ -130,9 +130,10 @@ fn filling_blocks_neither_allocates_nor_frees() {
         // The last score loops a beat, which the blocks below cross, and
         // clicks on the beats.
         let score = if edit < 3 {
-            Score::new(history.present(), rate)
+            Score::new(history.present(), rate, &Assets::new()).unwrap()
         } else {
-            Score::new(history.present(), rate)
+            Score::new(history.present(), rate, &Assets::new())
+                .unwrap()
                 .looped(0..PPQ)
                 .with_metronome()
         };
@@ -174,7 +175,9 @@ fn filling_blocks_neither_allocates_nor_frees() {
             }))
             .unwrap();
     }
-    let score = Score::new(history.present(), rate).looped(4 * PPQ..4 * PPQ + 1);
+    let score = Score::new(history.present(), rate, &Assets::new())
+        .unwrap()
+        .looped(4 * PPQ..4 * PPQ + 1);
     let looped = score.looped_frames().unwrap();
     assert!(looped.end - looped.start < 240, "shorter than a fade");
     publisher.publish(Snapshot::new(score, &mut states));
@@ -229,7 +232,7 @@ fn an_edit_during_playback_neither_allocates_nor_frees() {
     transport.play();
     // Plays a new snapshot and returns whether its last block sounds.
     let mut play = |history: &History, what: &str| {
-        let score = Score::new(history.present(), rate);
+        let score = Score::new(history.present(), rate, &Assets::new()).unwrap();
         publisher.publish(Snapshot::new(score, &mut states));
         let made = allocations(|| {
             for _ in 0..3 {

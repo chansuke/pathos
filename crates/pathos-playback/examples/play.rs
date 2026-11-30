@@ -7,7 +7,7 @@ use pathos_core::{Command, Edit, History, PPQ};
 use pathos_playback::engine::Snapshot;
 use pathos_playback::output::Output;
 use pathos_playback::state::States;
-use pathos_render::Score;
+use pathos_render::{Assets, Score};
 
 #[expect(
     clippy::disallowed_methods,
@@ -32,7 +32,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let output = Output::open()?;
     println!("playing at {} Hz", output.sample_rate());
-    let score = Score::new(history.present(), output.sample_rate());
+    let score = Score::new(history.present(), output.sample_rate(), &Assets::new())?;
     output.publish(Snapshot::new(score, &mut States::default()));
     output.transport().play();
     std::thread::sleep(Duration::from_millis(2200));

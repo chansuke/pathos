@@ -6,6 +6,7 @@ use std::io::{self, BufRead, Write};
 use serde_json::{Value, json};
 
 use pathos_core::Document;
+use pathos_measure::Assets;
 
 use crate::protocol::{Anchor, Request, Response};
 
@@ -284,7 +285,8 @@ fn measurements(response: io::Result<Response>) -> Value {
     let measured = Document::load(&text)
         .map_err(|error| format!("the project file does not load: {error}"))
         .and_then(|document| {
-            pathos_measure::measure(document.history().present()).map_err(|error| error.to_string())
+            pathos_measure::measure(document.history().present(), &Assets::new())
+                .map_err(|error| error.to_string())
         })
         // Compact, since a song has many bars and the agent reads it whole.
         .map(|report| serde_json::to_string(&report).unwrap_or_default());

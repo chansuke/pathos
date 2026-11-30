@@ -15,7 +15,7 @@ use pathos_core::{Command, Edit, Event, History, PPQ, Project, Tick};
 use pathos_playback::engine::{Engine, Snapshot, Transport};
 use pathos_playback::handoff::{Publisher, handoff};
 use pathos_playback::state::States;
-use pathos_render::{FREQUENCIES, Frame, Score, Track, TrackState, render};
+use pathos_render::{Assets, FREQUENCIES, Frame, Score, Track, TrackState};
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;
 use proptest::test_runner::TestRunner;
@@ -91,7 +91,7 @@ impl Window {
     }
 
     fn score(&self) -> Score {
-        let mut score = Score::new(self.project(), RATE);
+        let mut score = Score::new(self.project(), RATE, &Assets::new()).unwrap();
         if let Some(ticks) = &self.looped {
             score = score.looped(ticks.clone());
         }
@@ -160,6 +160,12 @@ fn two_tracks() -> Vec<Command> {
 fn after(commands: &[Command], frames: usize) -> Vec<Frame> {
     let window = Window::new(&[&two_tracks(), commands].concat());
     render(window.project(), RATE, frames)
+}
+
+/// The frames of a project without assets.
+fn render(project: &Project, rate: NonZeroU32, frames: usize) -> Vec<Frame> {
+    let score = Score::new(project, rate, &Assets::new()).unwrap();
+    score.first(frames)
 }
 
 /// The render of `score` that starts at frame `start` from reset devices.
