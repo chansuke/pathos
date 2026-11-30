@@ -11,6 +11,7 @@ use std::cell::Cell;
 use std::ffi::CStr;
 use std::fmt::Write as _;
 use std::io::{Read, Write as _};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
 
@@ -39,6 +40,11 @@ use crate::ports::{LAYOUTS, Layout, Offline, layout};
 
 pub const ID: &str = "pathos.test-plugin";
 pub const NAME: &str = "pathos test plugin";
+
+/// The names of a file that crashes or hangs when a host opens it. The test
+/// makes a copy with the name, so it changes no environment.
+pub const CRASH_FILE: &str = "crash.clap";
+pub const HANG_FILE: &str = "hang.clap";
 
 /// How loud the notes are, from 0 to 1.
 pub const GAIN: u32 = 1;
@@ -265,7 +271,13 @@ impl Plugin for TestPlugin {
 pub struct TestEntry(PluginFactoryWrapper<Factory>);
 
 impl Entry for TestEntry {
-    fn new(_plugin_path: Option<&CStr>) -> Result<Self, EntryLoadError> {
+    fn new(plugin_path: Option<&CStr>) -> Result<Self, EntryLoadError> {
+        let path = plugin_path.and_then(|path| path.to_str().ok());
+        match path.and_then(|path| Path::new(path).file_name()?.to_str()) {
+            Some(CRASH_FILE) => std::process::abort(),
+            Some(HANG_FILE) => hang_main(),
+            _ => {}
+        }
         let descriptors = const { &LAYOUTS }.iter().map(descriptor);
         Ok(Self(PluginFactoryWrapper::new(Factory(
             descriptors.collect(),

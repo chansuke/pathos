@@ -4225,7 +4225,9 @@ version = "0.1.0"
 dependencies = [
  "clack-extensions",
  "clack-host",
+ "pathos-core",
  "pathos-plugin-ipc",
+ "pathos-plugins",
  "pathos-test-plugin",
  "proptest",
 ]
@@ -4237,6 +4239,14 @@ dependencies = [
  "loom",
  "proptest",
  "rustix 1.1.6",
+]
+
+[[package]]
+name = "pathos-plugins"
+version = "0.1.0"
+dependencies = [
+ "pathos-core",
+ "pathos-plugin-ipc",
 ]
 
 [[package]]

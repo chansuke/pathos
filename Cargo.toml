@@ -38,6 +38,7 @@ members = [
     "crates/pathos-playback",
     "crates/pathos-plugin-host",
     "crates/pathos-plugin-ipc",
+    "crates/pathos-plugins",
     "crates/pathos-reaper",
     "crates/pathos-render",
     "crates/pathos-test-plugin",

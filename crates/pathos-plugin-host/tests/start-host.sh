@@ -1,5 +1,5 @@
 #!/bin/sh
-# Starts the host for tests/cancel.rs with its standard error in a file, or
+# Starts the host for tests/watched with its standard error in a pipe, or
 # hangs if there is no host to start.
 exec 2>"$PATHOS_ERRORS"
 if [ -n "$PATHOS_HOST" ]; then

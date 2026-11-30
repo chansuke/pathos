@@ -75,8 +75,8 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Test the devices, the assets and the render
         run: nix develop -c cargo test --locked -p pathos-dsp -p pathos-assets -p pathos-render
-      - name: Test the plugin host
-        run: nix develop -c cargo test --locked -p pathos-plugin-ipc -p pathos-plugin-host
+      - name: Test the plugin host and the plugins
+        run: nix develop -c cargo test --locked -p pathos-plugin-ipc -p pathos-plugin-host -p pathos-plugins
 
   # Checks that the flake's default package builds (Cargo build flags, runtime
   # wrappers, and bundled assets).

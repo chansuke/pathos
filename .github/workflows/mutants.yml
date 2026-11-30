@@ -28,9 +28,9 @@ jobs:
         run: nix develop -c lake -d spec build
       # A pull request mutates only the lines it changes, in the core, the
       # devices, the assets, the folder, the agent interface, the editor, the
-      # measurements, the render and the exchange with the plugin host; the
-      # schedule mutates the core, the agent interface and the editor in full
-      # (ADR 13).
+      # measurements, the render, the exchange with the plugin host and the
+      # plugins; the schedule mutates the core, the agent interface and the
+      # editor in full (ADR 13).
       - name: Select the mutants
         env:
           EVENT: ${{ github.event_name }}
@@ -55,6 +55,7 @@ jobs:
           measure crates/pathos-measure
           render crates/pathos-render
           plugin-ipc crates/pathos-plugin-ipc
+          plugins crates/pathos-plugins
           LIST
           cat "$RUNNER_TEMP/packages.txt"
       - name: Check that the tests catch each mutant
@@ -77,8 +78,8 @@ jobs:
                 ;;
               measure) package=pathos-measure ;;
               render) package=pathos-render ;;
-              plugin-ipc)
-                package=pathos-plugin-ipc
+              plugin-ipc | plugins)
+                package=pathos-$name
                 # The tests with the real process are in the host's crate.
                 args=(--test-package pathos-plugin-host)
                 ;;

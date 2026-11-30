@@ -1,0 +1,16 @@
+[package]
+name = "pathos-plugins"
+description = "Finds the installed plugins for pathos, in host processes of their own (ADR 41)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+pathos-core = { path = "../pathos-core", version = "0.1.0" }
+pathos-plugin-ipc = { path = "../pathos-plugin-ipc", version = "0.1.0" }
+
+[lints]
+workspace = true
