@@ -14,9 +14,10 @@
 #   scripts/verify mutants [--base REV]  cargo mutants on the lines of the
 #                                        core, the devices, the agent
 #                                        interface, the editor, the
-#                                        measurements and the render changed
-#                                        since the merge-base with REV
-#                                        (ADR 13)
+#                                        measurements, the render and the
+#                                        exchange with the plugin host
+#                                        changed since the merge-base with
+#                                        REV (ADR 13)
 #   scripts/verify tla                   TLC on each specification in tla/
 #                                        (ADR 17)
 #   scripts/verify kani [--harness NAME] the Kani harnesses of the core, or
@@ -124,10 +125,11 @@ adr_index() {
 }
 
 # Mutates the lines changed since the merge-base with $base in the core, the
-# devices, the agent interface, the editor, the measurements and the render,
-# as the Mutants workflow does for a pull request.
+# devices, the agent interface, the editor, the measurements, the render and
+# the exchange with the plugin host, as the Mutants workflow does for a pull
+# request.
 mutants() {
-  local merge_base name paths package changes status=0
+  local merge_base name paths package changes status=0 tests
   merge_base=$(git merge-base "$base" HEAD) || return
   while read -r name package paths; do
     changes=$out/mutants-$name.diff
@@ -137,8 +139,13 @@ mutants() {
       echo "No change to $paths since $base."
       continue
     fi
+    tests=(--test-package "$package")
+    # The tests with the real process are in the crate of the host.
+    if [ "$name" = plugin-ipc ]; then
+      tests+=(--test-package pathos-plugin-host)
+    fi
     PATHOS_MODEL=$root/spec/.lake/build/bin/pathos-model \
-      cargo mutants -p "$package" --test-package "$package" \
+      cargo mutants -p "$package" "${tests[@]}" \
       -o "$out/mutants-$name" --in-diff "$changes" || status=1
   done <<'LIST'
 core pathos-core crates/pathos-core
@@ -147,6 +154,7 @@ agent pathos-agent crates/pathos-agent
 editor pathos src/editor.rs
 measure pathos-measure crates/pathos-measure
 render pathos-render crates/pathos-render
+plugin-ipc pathos-plugin-ipc crates/pathos-plugin-ipc
 LIST
   return "$status"
 }
@@ -190,9 +198,9 @@ check() {
     cargo test --locked -p pathos-core
   step regressions "commit the new seeds in the *.proptest-regressions files the log lists" \
     regressions_committed
-  step loom "the hand-off broke an invariant of tla/SnapshotHandoff.tla; fix crates/pathos-playback/src/handoff.rs (ADR 18)" \
+  step loom "the hand-off broke an invariant of tla/SnapshotHandoff.tla, or the ring one of tla/PluginBlocks.tla; fix crates/pathos-playback/src/handoff.rs (ADR 18) or crates/pathos-plugin-ipc/src/ring.rs (ADR 41)" \
     env RUSTFLAGS="${RUSTFLAGS:-} --cfg loom" \
-    cargo test --locked -p pathos-playback --release --target-dir target/loom
+    cargo test --locked -p pathos-playback -p pathos-plugin-ipc --release --target-dir target/loom
   step adr "fix the ADR adrs doctor names, or regenerate the index with adrs generate toc > docs/adr/README.md" \
     adr_index
 }

@@ -4,10 +4,18 @@
 # worktrees under `.wt` hold their own `target` directories and fill the disk.
 gitignore = true
 
+# The tests of the plugin host wait for another process for up to 15 seconds
+# (ADR 41). With this limit, a mutant that makes one wait in vain fails that
+# test instead of timing out.
+minimum_test_timeout = 120
+
 exclude_globs = [
     # Kani harnesses build only under `cfg(kani)`, so no test can catch a
     # mutant of them; the Kani workflow checks them instead.
     "crates/pathos-core/src/project/verification.rs",
+    # It builds only on macOS, and the mutants run on Linux. The macOS job of
+    # the Rust workflow runs the tests that use it.
+    "crates/pathos-plugin-ipc/src/memory/macos.rs",
 ]
 
 exclude_re = [
@@ -18,4 +26,11 @@ exclude_re = [
     # Every caller of `lufs` keeps only loudness above a finite gate, so the
     # minus infinity that `>=` gives for silence never leaves the function.
     "replace > with >= in lufs",
+    # With each of these, a thread of the app waits for something that never
+    # comes, or looks for it again and again without a wait. No deadline of a
+    # test ends that thread, so only the time limit of the mutants does.
+    "replace wait -> io::Result<Option<usize>> with Ok\\(Some",
+    "replace Channel::wait_after -> Result<\\(\\), ChannelError> with Ok",
+    "replace set_nonblocking -> io::Result<\\(\\)> with Ok",
+    "replace Process::pid -> Option<Pid> with None",
 ]

@@ -44,16 +44,19 @@ jobs:
             echo "::endgroup::"
 
             # The loom tests run every interleaving of the snapshot hand-off
-            # within their bound and check the invariants of
-            # tla/SnapshotHandoff.tla (ADR 18).
-            echo "::group::Test playback hand-off under loom"
-            RUSTFLAGS="${RUSTFLAGS:-} --cfg loom" cargo test --locked -p pathos-playback --release --target-dir target/loom
+            # and of the ring of plugin blocks within their bound, and check
+            # the invariants of tla/SnapshotHandoff.tla (ADR 18) and of
+            # tla/PluginBlocks.tla (ADR 41).
+            echo "::group::Test the hand-off and the ring under loom"
+            RUSTFLAGS="${RUSTFLAGS:-} --cfg loom" cargo test --locked -p pathos-playback -p pathos-plugin-ipc --release --target-dir target/loom
             echo "::endgroup::"
           '
 
   # The devices and the render need no model, so their tests run here rather
   # than with the differential tests. Its hash test fails if a render depends on the platform
   # (ADR 15), so it runs on each architecture and OS that the flake supports.
+  # So do the tests of the plugin host, which starts processes and shares
+  # memory in a way that depends on the system (ADR 41).
   render:
     strategy:
       fail-fast: false
@@ -71,6 +74,8 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Test the devices and the render
         run: nix develop -c cargo test --locked -p pathos-dsp -p pathos-render
+      - name: Test the plugin host
+        run: nix develop -c cargo test --locked -p pathos-plugin-ipc -p pathos-plugin-host
 
   # Checks that the flake's default package builds (Cargo build flags, runtime
   # wrappers, and bundled assets).
