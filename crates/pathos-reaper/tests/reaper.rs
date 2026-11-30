@@ -16,15 +16,44 @@ use std::process::Command as Process;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use pathos_core::{Command, Document, Edit, Event, Project};
+use pathos_assets::AssetFolder;
+use pathos_core::{AssetRef, Command, Document, Edit, Event, Project};
+use pathos_folder::load_assets;
 use pathos_reaper::{IMPULSES, INSTRUMENT, Layer, RENDER_DIRECTORY, RENDER_NAME};
-use pathos_render::{Assets, Frame};
+use pathos_render::Frame;
 use proptest::prelude::*;
+
+mod assets;
 
 const RATES: [u32; 2] = [44_100, 48_000];
 
 /// The largest difference of a sample in the mix layer: -80 dBFS.
 const MIX_TOLERANCE: f32 = 1e-4;
+
+/// The name of the pathos project beside the REAPER one, whose folder has the
+/// assets.
+const PROJECT: &str = "project.pathos";
+
+/// Stores every asset of the scenarios beside a project in `directory`.
+fn store_assets(directory: &Path) -> AssetFolder {
+    let folder = AssetFolder::beside(&directory.join(PROJECT)).unwrap();
+    for asset in assets::assets() {
+        folder.store(&asset).unwrap();
+    }
+    folder
+}
+
+/// The assets that the frozen tracks of `project` play.
+fn frozen(project: &Project) -> Vec<AssetRef> {
+    (0..project.track_count())
+        .filter_map(|track| project.plugin(track)?.freeze)
+        .collect()
+}
+
+/// The path of the WAV file of `asset` from the REAPER project.
+fn asset_file(asset: &AssetRef) -> String {
+    format!("{PROJECT}.assets/{}.wav", asset.hash)
+}
 
 /// A directory of its own for each render, removed when the render is read.
 fn scratch_directory() -> PathBuf {
@@ -59,9 +88,13 @@ fn render_with_reaper(project: &Project, rate: u32, frames: u64, layer: Layer) -
         )
         .unwrap();
     }
+    if !frozen(project).is_empty() {
+        store_assets(&directory);
+    }
     let rpp = directory.join("project.rpp");
     let rate = NonZeroU32::new(rate).unwrap();
-    std::fs::write(&rpp, pathos_reaper::convert(project, rate, frames, layer)).unwrap();
+    let converted = pathos_reaper::convert(project, rate, frames, layer, asset_file);
+    std::fs::write(&rpp, converted).unwrap();
 
     let command = std::env::var("PATHOS_REAPER").unwrap_or_else(|_| "reaper".into());
     let mut words = command.split_whitespace();
@@ -105,34 +138,70 @@ fn read_wav(path: &Path) -> Option<Vec<Frame>> {
     Some(samples.as_chunks::<2>().0.to_vec())
 }
 
-/// Whole seconds that hold every event of the project at `rate`, plus one.
+/// The frames of a project, rendered by pathos.
+fn render_with_pathos(project: &Project, rate: u32, frames: u64) -> Vec<Frame> {
+    let directory = scratch_directory();
+    if !frozen(project).is_empty() {
+        store_assets(&directory);
+    }
+    let assets = load_assets(&directory.join(PROJECT), project).unwrap();
+    std::fs::remove_dir_all(&directory).unwrap();
+    let rate = NonZeroU32::new(rate).unwrap();
+    pathos_render::render(project, rate, frames as usize, &assets)
+        .unwrap()
+        .frames
+}
+
+/// Whole seconds that hold every event of the project and every frame of its
+/// frozen audio at `rate`, plus one.
 fn frames(project: &Project, rate: u32) -> u64 {
+    let audio = frozen(project)
+        .iter()
+        .map(|asset| u64::from(asset.frames) * u64::from(rate) / u64::from(asset.rate))
+        .max()
+        .unwrap_or(0);
     let last = project
         .schedule(rate.into())
         .last()
         .map_or(0, |event| match *event {
             Event::On { sample, .. } | Event::Off { sample, .. } => sample,
         });
-    (last as u64 / u64::from(rate) + 1) * u64::from(rate)
+    (audio.max(last as u64) / u64::from(rate) + 1) * u64::from(rate)
 }
 
 /// The note-ons on the left channel and the note-offs on the right of each
-/// frame, from the project's schedule.
+/// frame, from the project's schedule. A track with a plugin plays none.
 fn expected_impulses(project: &Project, rate: u32, frames: u64) -> Vec<Frame> {
     let mut out = vec![[0.0; 2]; frames as usize];
     for event in project.schedule(rate.into()) {
-        let (sample, channel) = match event {
-            Event::On { sample, .. } => (sample, 0),
-            Event::Off { sample, .. } => (sample, 1),
+        let (sample, track, channel) = match event {
+            Event::On { sample, track, .. } => (sample, track, 0),
+            Event::Off { sample, track, .. } => (sample, track, 1),
         };
+        if project.plugin(track).is_some() {
+            continue;
+        }
         out[sample as usize][channel] += 1.0;
     }
     out
 }
 
-/// Both layers agree for `project` at every rate.
+/// The rates at which `project` is compared: each one, unless it has frozen
+/// audio at another rate. REAPER converts that with a resampler of its own,
+/// whose samples differ from those of pathos.
+fn rates(project: &Project) -> Vec<u32> {
+    let frozen = frozen(project);
+    RATES
+        .into_iter()
+        .filter(|&rate| frozen.iter().all(|asset| asset.rate == rate))
+        .collect()
+}
+
+/// Both layers agree for `project` at every one of its [`rates`].
 fn compare(name: &str, project: &Project) {
-    for rate in RATES {
+    let rates = rates(project);
+    assert!(!rates.is_empty(), "{name} is compared at no rate");
+    for rate in rates {
         let frames = frames(project, rate);
 
         let expected = expected_impulses(project, rate, frames);
@@ -148,10 +217,7 @@ fn compare(name: &str, project: &Project) {
             "{name} at {rate} Hz: events (frame, [ons, offs] expected, actual): {misplaced:?}"
         );
 
-        let rate_nz = NonZeroU32::new(rate).unwrap();
-        let expected = pathos_render::render(project, rate_nz, frames as usize, &Assets::new())
-            .unwrap()
-            .frames;
+        let expected = render_with_pathos(project, rate, frames);
         let actual = render_with_reaper(project, rate, frames, Layer::Mix);
         assert_eq!(actual.len(), expected.len(), "{name} at {rate} Hz: frames");
         let (frame, difference) = (0..expected.len())
@@ -174,9 +240,8 @@ fn compare(name: &str, project: &Project) {
     }
 }
 
-#[test]
-#[ignore = "runs REAPER; see the module documentation"]
-fn scenarios_agree_with_reaper() {
+/// The stored scenarios with their names.
+fn scenarios() -> Vec<(String, Document)> {
     let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("scenarios");
     let mut paths: Vec<PathBuf> = std::fs::read_dir(&directory)
         .unwrap()
@@ -188,13 +253,96 @@ fn scenarios_agree_with_reaper() {
         .collect();
     paths.sort();
     assert!(!paths.is_empty(), "scenarios in {}", directory.display());
-    for path in paths {
-        let file = std::fs::read_to_string(&path).unwrap();
-        let document =
-            Document::load(&file).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-        let name = path.file_stem().unwrap().to_string_lossy();
+    paths
+        .iter()
+        .map(|path| {
+            let file = std::fs::read_to_string(path).unwrap();
+            let document =
+                Document::load(&file).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            let name = path.file_stem().unwrap().to_string_lossy();
+            (name.into_owned(), document)
+        })
+        .collect()
+}
+
+#[test]
+#[ignore = "runs REAPER; see the module documentation"]
+fn scenarios_agree_with_reaper() {
+    for (name, document) in scenarios() {
         compare(&name, document.history().present());
     }
+}
+
+/// Without REAPER: the generated assets are those that the scenarios name,
+/// each scenario is compared at some rate, and at each rate a frozen mono and
+/// a frozen stereo track are heard with a volume and a pan of their own, one
+/// is muted, one is heard through its solo, and one is both muted and soloed.
+/// A track whose plugin is not frozen has notes that would be heard.
+#[test]
+fn the_scenarios_cover_frozen_tracks() {
+    let directory = scratch_directory();
+    let folder = store_assets(&directory);
+    for rate in RATES {
+        let mut found = std::collections::BTreeSet::new();
+        for (name, document) in scenarios() {
+            let references: Vec<_> = document
+                .edits()
+                .iter()
+                .filter_map(Edit::reference)
+                .collect();
+            pathos_folder::check(Some(&folder), &references)
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let project = document.history().present();
+            assert!(!rates(project).is_empty(), "{name} is compared at no rate");
+            if !rates(project).contains(&rate) {
+                continue;
+            }
+            let notes = |track| {
+                let mut clips = project.clips().iter().filter(|clip| clip.track == track);
+                clips.any(|clip| project.notes(clip.id).next().is_some())
+            };
+            for track in pathos_render::unfrozen_tracks(project) {
+                if notes(track) {
+                    found.insert("unfrozen");
+                }
+            }
+            for index in 0..project.track_count() {
+                let Some(asset) = project.plugin(index).and_then(|plugin| plugin.freeze) else {
+                    continue;
+                };
+                let track = project.track(index).unwrap();
+                if project.heard(index) {
+                    assert!(track.volume != 1000 && track.volume > 0, "{name}");
+                    assert!(track.pan % 100 != 0, "{name}");
+                    found.insert(if asset.channels == 1 {
+                        "mono"
+                    } else {
+                        "stereo"
+                    });
+                }
+                found.insert(match (track.muted, track.solo) {
+                    (false, false) => "neither",
+                    (true, false) => "muted",
+                    (false, true) => "soloed",
+                    (true, true) => "muted and soloed",
+                });
+            }
+        }
+        assert_eq!(
+            found.into_iter().collect::<Vec<_>>(),
+            [
+                "mono",
+                "muted",
+                "muted and soloed",
+                "neither",
+                "soloed",
+                "stereo",
+                "unfrozen"
+            ],
+            "at {rate} Hz"
+        );
+    }
+    std::fs::remove_dir_all(&directory).unwrap();
 }
 
 /// An action in a generated editing sequence. The targeted removals select an
@@ -383,7 +531,7 @@ fn generated_projects_cover_edits_pitches_and_tempos() {
         let rate = NonZeroU32::new(RATES[0]).expect("non-zero rate");
         let length = frames(project, rate.get());
         for layer in [Layer::Position, Layer::Mix] {
-            let rpp = pathos_reaper::convert(project, rate, length, layer);
+            let rpp = pathos_reaper::convert(project, rate, length, layer, asset_file);
             assert!(rpp.starts_with("<REAPER_PROJECT "));
             assert!(rpp.trim_end().ends_with('>'));
         }

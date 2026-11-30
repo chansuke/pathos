@@ -4173,7 +4173,9 @@ name = "pathos-reaper"
 version = "0.1.0"
 dependencies = [
  "hound",
+ "pathos-assets",
  "pathos-core",
+ "pathos-folder",
  "pathos-render",
  "proptest",
 ]
