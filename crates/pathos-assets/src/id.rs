@@ -52,7 +52,7 @@ fn encode(rate: NonZeroU32, channels: Channels, samples: &[f32], mut out: impl F
 }
 
 /// The bits of `samples` in little-endian order, in pieces.
-fn sample_bytes(samples: &[f32]) -> impl Iterator<Item = Vec<u8>> {
+pub(crate) fn sample_bytes(samples: &[f32]) -> impl Iterator<Item = Vec<u8>> {
     samples.chunks(16 * 1024).map(|samples| {
         samples
             .iter()

@@ -8,7 +8,7 @@ use crate::AssetId;
 /// The bytes of a stored WAV file after its first 8 and before the samples:
 /// the `WAVE` tag, an 18-byte `fmt ` chunk, a 4-byte `fact` chunk and the
 /// header of the `data` chunk.
-const HEADER_BYTES: u32 = 4 + (8 + 18) + (8 + 4) + 8;
+pub(crate) const HEADER_BYTES: u32 = 4 + (8 + 18) + (8 + 4) + 8;
 
 /// The number of channels of an asset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

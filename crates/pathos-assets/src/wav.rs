@@ -1,15 +1,16 @@
-//! Reading of WAV files.
+//! Reading of WAV files, and writing of stored assets.
 //!
-//! This is not left to a library, since an asset must not lose a sample
+//! Reading is not left to a library, since an asset must not lose a sample
 //! without an error, and the libraries do not promise that. hound 3.5.1 stops
 //! at a chunk of an odd length before the samples and ignores a wrong frame
 //! size. The reader of symphonia 0.6.1 drops a partial frame at the end and
 //! overflows on a high channel count.
 
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::num::NonZeroU32;
 
-use crate::asset::check_size;
+use crate::asset::{HEADER_BYTES, check_size};
+use crate::id::sample_bytes;
 use crate::import::sample_from_integer;
 use crate::{Asset, Channels, ImportError};
 
@@ -209,6 +210,38 @@ fn decode(bytes: &[u8], encoding: Encoding, samples: &mut Vec<f32>) {
             samples.extend(bytes.as_chunks().0.iter().copied().map(f32::from_le_bytes));
         }
     }
+}
+
+/// Writes `asset` as a WAV file of 32-bit floats, which hold its samples bit
+/// for bit. Nothing overflows, since an asset is small enough for a WAV file.
+pub(crate) fn write(out: &mut impl Write, asset: &Asset) -> io::Result<()> {
+    let channels = asset.channels().count();
+    let frame = channels * Encoding::Float32.bytes();
+    let frames = asset.frames() as u32;
+    let length = frames * u32::from(frame);
+    let rate = asset.rate().get();
+
+    let mut header = Vec::new();
+    header.extend(b"RIFF");
+    header.extend((HEADER_BYTES + length).to_le_bytes());
+    header.extend(b"WAVEfmt ");
+    header.extend(18u32.to_le_bytes());
+    header.extend(FLOAT.to_le_bytes());
+    header.extend(channels.to_le_bytes());
+    header.extend(rate.to_le_bytes());
+    header.extend((rate * u32::from(frame)).to_le_bytes());
+    header.extend(frame.to_le_bytes());
+    header.extend(32u16.to_le_bytes());
+    // A format other than integers has an extension, here empty, and a `fact`
+    // chunk with the number of frames.
+    header.extend(0u16.to_le_bytes());
+    header.extend(b"fact");
+    header.extend(4u32.to_le_bytes());
+    header.extend(frames.to_le_bytes());
+    header.extend(b"data");
+    header.extend(length.to_le_bytes());
+    out.write_all(&header)?;
+    sample_bytes(asset.samples()).try_for_each(|bytes| out.write_all(&bytes))
 }
 
 fn broken(what: &str) -> ImportError {
