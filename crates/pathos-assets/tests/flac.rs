@@ -380,6 +380,16 @@ fn a_frame_too_short_for_its_samples_is_broken() {
     );
 }
 
+/// A file of which no frame is whole is cut off. The decoder finds no frame
+/// in it and does not report an error.
+#[test]
+fn a_file_without_a_whole_frame_is_cut_off() {
+    let mut file = one_frame(&stored(5, 16));
+    *file.last_mut().unwrap() ^= 1;
+    let error = read(&file).unwrap_err();
+    assert!(matches!(error, ImportError::CutOff), "{error}");
+}
+
 /// A reader that always fails with the same error.
 struct Failing(io::ErrorKind);
 
