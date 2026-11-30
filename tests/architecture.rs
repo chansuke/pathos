@@ -18,6 +18,7 @@ const CRATES: &[(&str, &[&str])] = &[
     ("pathos-render", &["pathos-core", "pathos-dsp"]),
     ("pathos-measure", &["pathos-core", "pathos-render"]),
     ("pathos-playback", &["pathos-core", "pathos-render"]),
+    ("pathos-plugin-ipc", &[]),
     ("pathos-reaper", &["pathos-core", "pathos-render"]),
     ("pathos-agent", &["pathos-core", "pathos-measure"]),
     (

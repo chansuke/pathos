@@ -4088,6 +4088,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pathos-plugin-ipc"
+version = "0.1.0"
+dependencies = [
+ "loom",
+ "proptest",
+ "rustix 1.1.6",
+]
+
+[[package]]
 name = "pathos-reaper"
 version = "0.1.0"
 dependencies = [
