@@ -37,7 +37,7 @@ itself for every value of its inputs?
 
 Chosen option: "Kani, with harnesses on projects of fixed size", because it
 checks the existing code for every value of its inputs with no change to the
-code beyond the harnesses.
+code beyond the harnesses, except the size of a plugin's identifier below.
 
 Harnesses live in `crates/pathos-core/src/project/verification.rs`, compiled
 only under `cfg(kani)`. Each one builds a well-formed project with a fixed
@@ -56,6 +56,18 @@ unsatisfiable or unreachable, so CI does.
 The harnesses assume that the track count and the next clip id are below
 `u64::MAX`, since each increment takes one accepted edit. What happens when
 they are reached is not specified by the model yet.
+
+Under `cfg(kani)` a plugin's identifier (ADR 41) has one byte, which can be any
+byte, instead of 128. Kani copies it with each command and plugin, so its size
+adds to the cost of harnesses that do not use it. Kani therefore does not cover
+longer identifiers, the copies of 128 bytes, or the sizes that a command and a
+plugin have in a normal build. What a harness shows still holds for them,
+because `Project::apply` only moves the identifier from the command into the
+plugin: it never reads, compares or indexes its bytes, so no check or
+arithmetic depends on them. That `apply` does not is checked by reading, and a
+change to it needs the full size again. Parsing and showing an identifier have
+no harness; unit tests and the differential tests, which use identifiers of 1
+and 128 characters, check them in the normal build.
 
 Kani runs in its own CI workflow, outside the Nix dev shell: it is not in
 nixpkgs, and `cargo kani setup` installs the nightly it needs with rustup. The
@@ -97,7 +109,8 @@ or does not satisfy all of its cover properties.
 
 ### Kani, with harnesses on projects of fixed size
 
-* Good, because it works on unmodified Rust and checks overflow by default.
+* Good, because it works on unmodified Rust, apart from the size of an
+  identifier, and checks overflow by default.
 * Bad, because it is bounded, and its cost depends heavily on the shape of the
   harness.
 

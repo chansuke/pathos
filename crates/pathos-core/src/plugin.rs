@@ -7,7 +7,13 @@
 use std::fmt;
 
 /// The most characters of a [`PluginIdentifier`].
+#[cfg(not(kani))]
 const MAX_IDENTIFIER: usize = 128;
+
+/// Kani gets one byte, since it copies every byte of an identifier with each
+/// command and plugin, and no command reads one (ADR 11).
+#[cfg(kani)]
+const MAX_IDENTIFIER: usize = 1;
 
 /// What a plugin is called in its format: one word of 1 to 128 printable ASCII
 /// characters.

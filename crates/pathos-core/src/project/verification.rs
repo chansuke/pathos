@@ -9,9 +9,15 @@
 //! its command reads. Only the commands that read or write notes are given
 //! notes.
 //!
-//! The commands on plugins never read the bytes of an identifier, so their
-//! harnesses take any bytes, which include every identifier. A hash is two
-//! numbers, and every pair of them is one.
+//! Under Kani an identifier has one byte instead of 128, and the harnesses
+//! take any byte. They do not cover longer identifiers, the copies of 128
+//! bytes, or the sizes that a command and a plugin have in a normal build. The
+//! result still holds for those, since `Project::apply` only moves an
+//! identifier from a command into a plugin and never reads, compares or
+//! indexes its bytes: no check or arithmetic depends on them or on their
+//! number (ADR 11). A change to that needs the full size here. Parsing and
+//! showing an identifier have no harness. A hash is two numbers, and every
+//! pair of them is one.
 //!
 //! The harnesses use MiniSat. On `split_clip_of_1` in CI, CaDiCaL (Kani's
 //! default) took 877 s and 16 GB, the whole memory of the runner; Kissat took
