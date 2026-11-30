@@ -20,10 +20,10 @@ use pathos_plugin_ipc::block::{Event, EventKind, Frame};
 use pathos_plugin_ipc::ring::Taken;
 use pathos_plugin_ipc::wait::{Cancel, Deadline};
 use pathos_test_plugin::ports::{
-    BECOMES_INPUTS, BECOMES_INPUTS_LATER, EFFECT, INPUTS, LAYOUTS, MAIN_LATER, MONO_MAIN,
-    MOST_CHANNELS, MOST_PORTS, NO_CHANNELS, NO_FLAG, NO_OUTPUT, NOT_DESCRIBED, ONE_INPUT, OUTPUTS,
-    RESTLESS, SURROUND, SURROUND_TYPE, TOO_MANY_CHANNELS, TOO_MANY_INPUTS, TOO_MANY_OUTPUTS,
-    TOO_WIDE, WIDEST, layout,
+    BECOMES_INPUTS, BECOMES_INPUTS_LATER, EFFECT, HANGS_ON_LOAD, INPUTS, LAYOUTS, MAIN_LATER,
+    MONO_MAIN, MOST_CHANNELS, MOST_PORTS, NO_CHANNELS, NO_FLAG, NO_OUTPUT, NOT_DESCRIBED,
+    ONE_INPUT, OUTPUTS, RESTLESS, SURROUND, SURROUND_TYPE, TOO_MANY_CHANNELS, TOO_MANY_INPUTS,
+    TOO_MANY_OUTPUTS, TOO_WIDE, WIDEST, layout,
 };
 use pathos_test_plugin::{DEFAULT_GAIN, ID, PORTS, PORTS_NOW, sample};
 
@@ -43,6 +43,9 @@ const SUPPORTED: [&str; 11] = [
     BECOMES_INPUTS,
     BECOMES_INPUTS_LATER,
 ];
+
+/// Those that another test loads.
+const ELSEWHERE: [&str; 2] = [RESTLESS, HANGS_ON_LOAD];
 
 /// Long enough for a busy machine. Only a failure waits for all of it.
 fn soon() -> Deadline {
@@ -216,8 +219,9 @@ fn a_plugin_that_is_not_supported_is_refused_with_the_reason() {
         (TOO_MANY_CHANNELS, memory.to_owned()),
         (EFFECT, no_notes.to_owned()),
     ];
-    // Every plugin of the file is supported, refused here, or refused later.
-    assert_eq!(SUPPORTED.len() + cases.len() + 1, LAYOUTS.len());
+    // Every plugin of the file is loaded by a test.
+    let loaded = SUPPORTED.len() + cases.len() + ELSEWHERE.len();
+    assert_eq!(loaded, LAYOUTS.len());
     let mut host = start();
     for (id, expected) in cases {
         match host.load(&plugin(), id, soon()) {

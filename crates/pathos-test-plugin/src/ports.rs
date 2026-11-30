@@ -51,6 +51,9 @@ pub struct Layout {
     /// The same, but the plugin changes in its first `on_main_thread` after
     /// the activation.
     pub becomes_later: Option<&'static str>,
+    /// Whether making the plugin hangs. It first starts another process and
+    /// prints [`HANGS`](crate::HANGS).
+    pub hangs: bool,
 }
 
 impl Layout {
@@ -91,6 +94,7 @@ const DEFAULT: Layout = Layout {
     takes_notes: true,
     becomes: None,
     becomes_later: None,
+    hangs: false,
 };
 
 pub const OUTPUTS: &str = "pathos.test-plugin.outputs";
@@ -127,6 +131,8 @@ pub const TOO_MANY_CHANNELS: &str = "pathos.test-plugin.too-many-channels";
 pub const EFFECT: &str = "pathos.test-plugin.effect";
 /// Says in every activation that its ports have changed.
 pub const RESTLESS: &str = "pathos.test-plugin.restless";
+/// Cannot be loaded, since making it hangs.
+pub const HANGS_ON_LOAD: &str = "pathos.test-plugin.hangs-on-load";
 
 const MANY_CHANNELS: [Port; 17] = {
     let mut ports = [WIDE; 17];
@@ -135,7 +141,7 @@ const MANY_CHANNELS: [Port; 17] = {
 };
 
 /// The plugins of the file. A layout is set by its index.
-pub const LAYOUTS: [Layout; 23] = [
+pub const LAYOUTS: [Layout; 24] = [
     DEFAULT,
     Layout {
         id: OUTPUTS,
@@ -269,6 +275,11 @@ pub const LAYOUTS: [Layout; 23] = [
     Layout {
         id: RESTLESS,
         becomes: Some(RESTLESS),
+        ..DEFAULT
+    },
+    Layout {
+        id: HANGS_ON_LOAD,
+        hangs: true,
         ..DEFAULT
     },
 ];

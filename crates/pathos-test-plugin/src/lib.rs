@@ -73,8 +73,7 @@ pub const FAULT_NOT_FINITE: f64 = 4.0;
 /// Processing the block fails.
 pub const FAULT_FAILED: f64 = 5.0;
 /// The block is done, and the main thread hangs after it. It first starts
-/// another process, which must not outlive the host, and prints [`HANGS`] to
-/// the standard error.
+/// another process and prints [`HANGS`].
 pub const FAULT_HANG_MAIN: f64 = 6.0;
 pub const HANGS: &str = "the main thread hangs";
 
@@ -197,6 +196,16 @@ impl MainThread<'_> {
     }
 }
 
+/// Hangs after it has started another process, which must not outlive the
+/// host, and has printed [`HANGS`] to the standard error.
+fn hang_main() -> ! {
+    let _child = std::process::Command::new("sleep").arg("600").spawn();
+    eprintln!("{HANGS}");
+    loop {
+        std::thread::park();
+    }
+}
+
 impl<'a> PluginMainThread<'a, Shared<'a>> for MainThread<'a> {
     fn on_main_thread(&self) {
         self.shared.callbacks.fetch_add(1, Ordering::Relaxed);
@@ -204,11 +213,7 @@ impl<'a> PluginMainThread<'a, Shared<'a>> for MainThread<'a> {
             self.change_layout();
         }
         if self.shared.hang_main.load(Ordering::Acquire) {
-            let _child = std::process::Command::new("sleep").arg("600").spawn();
-            eprintln!("{HANGS}");
-            loop {
-                std::thread::park();
-            }
+            hang_main();
         }
     }
 }
@@ -267,6 +272,9 @@ impl PluginFactoryImpl for Factory {
         let mut descriptors = self.0.iter().enumerate();
         let (layout, descriptor) =
             descriptors.find(|(_, descriptor)| descriptor.id() == Some(plugin_id))?;
+        if LAYOUTS.get(layout).is_some_and(|layout| layout.hangs) {
+            hang_main();
+        }
         Some(PluginInstance::new::<TestPlugin>(
             host_info,
             descriptor,
