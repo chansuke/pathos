@@ -5,7 +5,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use crate::history::{Edit, History};
-use crate::plugin::{ContentHash, PluginFormat, PluginIdentifier};
+use crate::plugin::{AssetRef, ContentHash, PluginFormat, PluginIdentifier, Reference};
 use crate::project::{Command, EditError};
 
 impl fmt::Display for Edit {
@@ -187,6 +187,25 @@ impl FromStr for Edit {
     }
 }
 
+impl Edit {
+    /// What the edit refers to beside the project file, if anything. A freeze
+    /// with a number out of range refers to nothing, since it is never
+    /// accepted.
+    pub fn reference(&self) -> Option<Reference> {
+        match *self {
+            Edit::Apply(Command::FreezeTrack {
+                hash,
+                frames,
+                rate,
+                channels,
+                ..
+            }) => AssetRef::new(hash, frames, rate, channels).map(Reference::Asset),
+            Edit::Apply(Command::SetPluginState { state, .. }) => Some(Reference::State(state)),
+            Edit::Apply(_) | Edit::Undo | Edit::Redo => None,
+        }
+    }
+}
+
 /// A history with the accepted edits that built it, which is what a project
 /// file stores. Every edit goes through [`Document::edit`], so replaying the
 /// edits always gives the history back.
@@ -239,18 +258,52 @@ impl Document {
     }
 
     /// Replays a project file on an empty history. Fails on the first line
-    /// that is not an accepted edit. A line is trimmed as the model trims it,
-    /// which leaves a form feed, unlike `trim_ascii`.
+    /// that is not an accepted edit. It does not check what the file refers
+    /// to; [`ProjectFile`] does it in two steps, with the check in between.
     pub fn load(file: &str) -> Result<Self, LoadError> {
-        let mut document = Document::default();
+        ProjectFile::parse(file)?.replay()
+    }
+}
+
+/// The edits of a project file, each of which parsed, before any is applied.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectFile {
+    edits: Vec<Edit>,
+}
+
+impl ProjectFile {
+    /// Parses every line. When one is not an edit, the error is that of the
+    /// first line that is not an accepted edit, which can be an earlier one.
+    /// A line is trimmed as the model trims it, which leaves a form feed,
+    /// unlike `trim_ascii`.
+    pub fn parse(file: &str) -> Result<Self, LoadError> {
+        let mut edits = Vec::new();
         for (index, line) in file.lines().enumerate() {
-            let line_number = index + 1;
-            let edit: Edit = line
-                .trim_matches([' ', '\t', '\r', '\n'])
-                .parse()
-                .map_err(|_| LoadError::Unrecognized { line: line_number })?;
+            match line.trim_matches([' ', '\t', '\r', '\n']).parse() {
+                Ok(edit) => edits.push(edit),
+                Err(UnrecognizedEdit) => {
+                    ProjectFile { edits }.replay()?;
+                    return Err(LoadError::Unrecognized { line: index + 1 });
+                }
+            }
+        }
+        Ok(ProjectFile { edits })
+    }
+
+    /// The edits in order. Each counts for what the file
+    /// [refers to](Edit::reference), also one that was undone, since a redo
+    /// or a later undo can bring it back.
+    pub fn edits(&self) -> &[Edit] {
+        &self.edits
+    }
+
+    /// Applies the edits to an empty history. Fails on the first that is
+    /// rejected.
+    pub fn replay(self) -> Result<Document, LoadError> {
+        let mut document = Document::default();
+        for (index, edit) in self.edits.into_iter().enumerate() {
             document.edit(edit).map_err(|error| LoadError::Rejected {
-                line: line_number,
+                line: index + 1,
                 error,
             })?;
         }
@@ -349,6 +402,61 @@ mod tests {
                 line: 2,
                 error: EditError::UnknownClip
             })
+        );
+    }
+
+    /// The first bad line is reported, whichever way it is bad, though every
+    /// line is parsed before one is applied.
+    #[test]
+    fn parsing_reports_a_rejected_line_before_one_that_is_not_an_edit() {
+        let rejected = LoadError::Rejected {
+            line: 2,
+            error: EditError::UnknownClip,
+        };
+        let both = "add-track\ndelete-clip 0\nplay\n";
+        assert_eq!(ProjectFile::parse(both), Err(rejected));
+        assert_eq!(Document::load(both), Err(rejected));
+        assert_eq!(
+            ProjectFile::parse("add-track\nplay\ndelete-clip 0\n"),
+            Err(LoadError::Unrecognized { line: 2 })
+        );
+        // Without a line that is not an edit, only replaying rejects one.
+        let file = ProjectFile::parse("add-track\ndelete-clip 0\n").unwrap();
+        assert_eq!(file.edits().len(), 2);
+        assert_eq!(file.replay(), Err(rejected));
+    }
+
+    #[test]
+    fn every_edit_counts_for_what_a_file_refers_to() {
+        let hash = |digit: &str| ContentHash::new(&digit.repeat(64)).unwrap();
+        let (a, b, c) = (hash("a"), hash("b"), hash("c"));
+        let file = ProjectFile::parse(&format!(
+            "add-track\n\
+             set-plugin 0 clap synth\n\
+             set-plugin-state 0 {a}\n\
+             freeze-track 0 {b} 10 48000 2\n\
+             undo\n\
+             freeze-track 0 {b} 11 44100 1\n\
+             freeze-track 0 {c} 0 48000 2\n\
+             freeze-track 0 {c} 10 48000 3\n"
+        ))
+        .unwrap();
+        let references: Vec<Reference> = file.edits().iter().filter_map(Edit::reference).collect();
+        let asset = |frames, rate, channels| {
+            Reference::Asset(AssetRef {
+                hash: b,
+                frames,
+                rate,
+                channels,
+            })
+        };
+        assert_eq!(
+            references,
+            [
+                Reference::State(a),
+                asset(10, 48_000, 2),
+                asset(11, 44_100, 1)
+            ]
         );
     }
 
