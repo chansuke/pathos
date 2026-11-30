@@ -19,6 +19,7 @@ const CRATES: &[(&str, &[&str])] = &[
     ("pathos-measure", &["pathos-core", "pathos-render"]),
     ("pathos-playback", &["pathos-core", "pathos-render"]),
     ("pathos-plugin-ipc", &[]),
+    ("pathos-plugin-host", &["pathos-plugin-ipc"]),
     // Only the tests of pathos-plugin-host use it, so it is never shipped.
     ("pathos-test-plugin", &[]),
     ("pathos-reaper", &["pathos-core", "pathos-render"]),

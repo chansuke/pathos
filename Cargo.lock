@@ -911,8 +911,21 @@ checksum = "733d43b7ebd76a65931e8de2aa077200add4902514f4bda941c99326c14937dd"
 dependencies = [
  "bitflags 2.13.2",
  "clack-common",
+ "clack-host",
  "clack-plugin",
  "clap-sys",
+]
+
+[[package]]
+name = "clack-host"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "103a00f784a6477d82dc4580ea125e875074729c2703ccb29e5e9fb40bea5308"
+dependencies = [
+ "clack-common",
+ "clap-sys",
+ "libloading",
+ "objc2-foundation",
 ]
 
 [[package]]
@@ -4123,6 +4136,16 @@ dependencies = [
  "pathos-core",
  "pathos-render",
  "proptest",
+]
+
+[[package]]
+name = "pathos-plugin-host"
+version = "0.1.0"
+dependencies = [
+ "clack-extensions",
+ "clack-host",
+ "pathos-plugin-ipc",
+ "pathos-test-plugin",
 ]
 
 [[package]]
