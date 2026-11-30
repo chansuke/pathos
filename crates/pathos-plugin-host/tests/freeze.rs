@@ -320,22 +320,17 @@ fn every_frame_is_that_of_the_notes_and_the_mixer_changes_none() {
     let run = |song: Song| {
         let mut studio = studio.borrow_mut();
         studio.document = start.clone();
-        // Blocks of one frame are slow, so they come only with a short end,
-        // also if a mistake makes it longer. Every song ends within 3 seconds.
-        let usual = FreezeLimits::default();
-        studio.limits = if song.block == 1 {
-            FreezeLimits {
-                block: 1,
-                quiet: Duration::from_millis(20),
-                tail: Duration::from_millis(100),
-                total: Duration::from_secs(4),
-                ..usual
-            }
-        } else {
-            FreezeLimits {
-                block: song.block,
-                ..usual
-            }
+        // Other tests have the usual end. Every song ends within 3 seconds, so
+        // this one is enough to have all of its frames. Blocks of one frame
+        // are slow, so they have a shorter one.
+        let millis =
+            |short, long| Duration::from_millis(if song.block == 1 { short } else { long });
+        studio.limits = FreezeLimits {
+            block: song.block,
+            quiet: millis(20, 200),
+            tail: millis(100, 1000),
+            total: Duration::from_secs(4),
+            ..FreezeLimits::default()
         };
         for line in &song.lines {
             // A note that overlaps another one is refused.
@@ -369,8 +364,10 @@ fn every_frame_is_that_of_the_notes_and_the_mixer_changes_none() {
         check(&sound, &expected);
         Ok(())
     };
+    // Each try to make a failure smaller starts two hosts.
     let config = Config {
         cases: 32,
+        max_shrink_iters: 32,
         ..Config::default()
     };
     TestRunner::new(config).run(&a_song(), run).unwrap();
