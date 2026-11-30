@@ -47,10 +47,20 @@ tempo, as today, and for each track its devices with their parameters. A plan
 is immutable. Each device of the project has an identity that is never reused,
 as a clip id is not (ADR 10).
 
+Until tracks can carry other devices, each has only its instrument, and its
+place in the open document is its identity. A project gains tracks only at its
+end and loses them only there, by undo, so a track keeps its place for as long
+as it exists. The place alone does not tell a track from a later one at the
+same place, so the window drops what it knows of a track as soon as an edit
+removes it, whether or not it makes a plan before the next edit, and starts
+anew when it opens another document.
+
 The state of a device is one allocation, made and reset by the UI thread when
 the device first appears in a plan, with all the memory the device can need at
 its largest parameters, such as the longest delay line. Every later plan that
-contains the device refers to the same allocation. Only the audio thread reads
+contains the device refers to the same allocation. The UI thread remembers the
+state of each device with a weak reference, which does not keep it alive, and
+forgets those of the devices that a new plan lacks. Only the audio thread reads
 and writes a state. The UI thread never touches a state after publishing a
 plan that refers to it, and frees it when the last plan that refers to it is
 freed. A plan is freed only by the UI thread, after the audio thread has
@@ -58,23 +68,33 @@ retired it or without the audio thread ever having seen it (ADR 18), so a
 state is never freed while the audio thread can reach it.
 
 A change of a parameter builds a new plan with the same state, so the device
-sounds on; smoothing a jump of a parameter is the device's own matter. A
-device that an edit removes is no longer processed. One that an undo brings
-back gets a new state, or is reset by the audio thread if it meets the old one
-after a block without it. A seek resets every state on the audio thread
-(ADR 38); a reset does not allocate.
+sounds on; smoothing a jump of a parameter is the device's own matter. The
+instrument reads the gains of its track and the master while it processes, so
+a change of them is heard on the notes that sound. A device that an edit
+removes is no longer processed. One that a redo brings back gets a new state.
+A seek resets every state of the plan that plays on the audio thread (ADR 38);
+a reset does not allocate. A new plan that contains a device has the same
+state, so it does not matter which of the two the seek meets.
 
 A new plan may lack a note that sounds, or end it at another frame, and then
 its note-off would never come. So the state of each track also holds the notes
-that sound, with the frames at which they start and stop. When the plan
-changes, the audio thread releases each of them that the new plan does not
-have at the same frames. A note of the new plan that started before the
-playhead does not sound until its next note-on, as after a seek.
+that sound, with the frames at which they start and stop. When the audio
+thread first plays a track of a new plan, it searches the track for each of
+them, and releases those it does not have with the same pitch and the same
+frames. So an edit that is undone while playback is stopped leaves the notes
+that sound. The velocity is read at the note-on: a changed one is heard from
+the next note-on. A muted track has no notes in the plan, so those that sound
+fade out. A note of the new plan that started before the
+playhead does not sound until its next note-on, as after a seek. A track also
+releases its notes when the next frame does not follow the last one it
+processed, as at the end of a loop, so a run that it misses leaves no note
+that never ends.
 
 The state is in a cell with an atomic flag that a thread must set to reach it.
 The audio thread never waits for the flag: if it were ever set, the device
 would be silent for that run. The flag makes the cell safe to use whatever its
-callers do; the hand-off is why it is never found set.
+callers do; the hand-off is why it is never found set. A plan goes to one
+audio thread, in the order in which plans are made.
 
 The offline render does not share states with playback: it allocates its own
 for each render, so both can run at once.
@@ -101,13 +121,22 @@ one thread can reach a state at any time other than to free it.
 
 ### Confirmation
 
-* CI checks the extended `tla/SnapshotHandoff.tla` with TLC.
-* The loom tests assert the invariants of the specification for the states.
+* CI checks the extended `tla/SnapshotHandoff.tla` with TLC, with more
+  snapshots and no track, and as `tla/SharedStates.tla` with fewer snapshots
+  and two tracks.
+* The loom tests assert the invariants of the specification for the states,
+  and that the cell gives a state to one thread at a time.
 * An engine test edits one track during playback and expects the samples of a
   device on another track to be those of playback without the edit, bit for
   bit.
-* Engine tests delete and shorten a note while it sounds, and change the
-  tempo, and expect silence after its release.
+* Engine tests delete, shorten, move and repitch a note while it sounds, mute
+  its track and change the tempo, and expect silence after its release. Others
+  expect a note that sounds to go on when an edit leaves it, with the new
+  gains.
+* A property test plays random edits, seeks, loops and blocks, and expects the
+  bits that a model of these rules in the test computes frame by frame.
+* Tests of the window expect that neither another document nor another track
+  at the same place goes on with the sound of the one before.
 * `tests/no_allocation.rs` covers edits that add, change and remove devices
   during playback.
 

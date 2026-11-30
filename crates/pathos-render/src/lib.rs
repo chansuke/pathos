@@ -18,7 +18,8 @@ use pathos_core::{
 pub use pathos_dsp::{FREQUENCIES, Frame};
 use pathos_dsp::{Tone, Triangle};
 
-use crate::track::{Note, Track, TrackState};
+use crate::track::Note;
+pub use crate::track::{Track, TrackState};
 
 mod track;
 pub mod wav;
@@ -50,7 +51,8 @@ pub fn render(project: &Project, sample_rate: NonZeroU32, frames: usize) -> Vec<
 /// The notes of a project at one sample rate and the devices that play them.
 /// It does not change; what a render keeps from one frame to the next is a
 /// [`State`]. Playback builds a score off the audio thread for each edit and
-/// renders it block by block (ADR 18).
+/// renders its [tracks](Self::tracks) block by block, each with a state that
+/// the scores share (ADR 39).
 #[derive(Clone, Debug)]
 pub struct Score {
     /// Each track of the project. They are added up in this order, which
@@ -208,6 +210,12 @@ impl Score {
         beat
     }
 
+    /// The tracks, in the order in which they are added up. Playback renders
+    /// each with a state that outlives the score (ADR 39).
+    pub fn tracks(&self) -> &[Track] {
+        &self.tracks
+    }
+
     /// The frames that playback repeats, if any.
     pub fn looped_frames(&self) -> Option<Range<u64>> {
         self.looped.clone()
@@ -230,30 +238,18 @@ impl Score {
         }
     }
 
-    /// Releases the notes that sound, as at the end of a loop. Their tails
-    /// ring on over the next frames, whichever those are.
-    pub fn release(&self, state: &mut State) {
-        for (track, state) in self.tracks.iter().zip(&mut state.tracks) {
-            track.release(state);
-        }
-    }
-
     /// Writes the frames from `start` on to `out`, and leaves `state`, which
     /// [`new_state`](Self::new_state) of this score made, as it is after
     /// them. Blocks rendered one after another join into the render of the
-    /// whole. Before a frame that does not follow the last one rendered,
-    /// [`reset`](Self::reset) or [`release`](Self::release) the state.
+    /// whole. At a frame that does not follow the last one rendered, as at
+    /// the end of a loop, the notes that sound are released and their tails
+    /// ring on, unless the state was [`reset`](Self::reset).
     pub fn render(&self, state: &mut State, start: u64, out: &mut [Frame]) {
-        self.render_song(state, start, out);
-        self.add_clicks(start, out);
-    }
-
-    /// [`Score::render`] without the metronome: the notes alone.
-    pub fn render_song(&self, state: &mut State, start: u64, out: &mut [Frame]) {
         out.fill([0.0; 2]);
         for (track, state) in self.tracks.iter().zip(&mut state.tracks) {
-            track.add(state, start.into(), out);
+            track.add(state, start, out);
         }
+        self.add_clicks(start, out);
     }
 
     /// Adds the metronome's clicks that sound in `out`, which holds the frames
