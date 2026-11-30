@@ -6,13 +6,11 @@ use pathos_agent::{Anchor, Proposal};
 use pathos_core::PPQ;
 
 use crate::Pathos;
-use crate::layout::TIMELINE_TOP;
+use crate::layout::{self, TIMELINE_TOP};
 use crate::theme::{
     ACCENT, BACKGROUND, CONTROL, CONTROL_BORDER, GRID, MONO, PANEL, SOFT_TEXT, SUBTLE_TEXT, key_cap,
 };
 
-/// The widest a proposal is shown.
-const CARD_WIDTH: f32 = 400.0;
 /// The most changes a proposal shows; the rest are counted.
 const SHOWN_CHANGES: usize = 8;
 
@@ -43,7 +41,7 @@ pub fn proposal_card(
     width: f32,
     cx: &mut Context<Pathos>,
 ) -> Div {
-    let card_width = CARD_WIDTH.min(width - 32.0).max(0.0);
+    let (left, card_width) = layout::proposal_span(width);
     let more = proposal.changes.len().saturating_sub(SHOWN_CHANGES);
     let header = div()
         .flex()
@@ -134,7 +132,7 @@ pub fn proposal_card(
     div()
         .absolute()
         .top(px(TIMELINE_TOP + 12.0))
-        .left(px(width - card_width - 16.0))
+        .left(px(left))
         .w(px(card_width))
         .flex()
         .flex_col()

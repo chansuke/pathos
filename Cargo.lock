@@ -4138,12 +4138,14 @@ dependencies = [
 name = "pathos"
 version = "0.1.0"
 dependencies = [
+ "futures",
  "gpui",
  "pathos-agent",
  "pathos-assets",
  "pathos-core",
  "pathos-folder",
  "pathos-playback",
+ "pathos-plugins",
  "pathos-render",
  "proc-macro2",
  "proptest",

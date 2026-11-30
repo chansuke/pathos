@@ -123,6 +123,13 @@ pub struct Jobs {
     last: u64,
 }
 
+/// Jobs that cannot start, since nothing says where to search.
+impl Default for Jobs {
+    fn default() -> Self {
+        Self::new(Err("there is no place to search for plugins".to_owned()))
+    }
+}
+
 impl Jobs {
     /// Jobs that search as `search` says, or cannot start for its reason.
     /// This starts none.

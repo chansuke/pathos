@@ -4,6 +4,7 @@ mod editor;
 mod file;
 mod layout;
 mod meter;
+mod plugin_panel;
 mod readout;
 mod theme;
 
@@ -12,6 +13,8 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use futures::StreamExt;
+use futures::channel::mpsc;
 use gpui::{
     App, Application, Bounds, Context, Div, FocusHandle, FontWeight, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, PromptLevel, Rgba,
@@ -21,9 +24,12 @@ use gpui::{
 use pathos_agent::Listener;
 use pathos_core::{CENTER_PAN, Clip, PPQ, Project, Tick, UNITY_VOLUME};
 use pathos_playback::output::Output;
+use pathos_plugins::HostProgram;
+use pathos_plugins::find::{PluginSearch, System, clap_folders};
+use pathos_plugins::jobs::Job;
 
 use controller::{Action, Controller, Notice};
-use editor::{Editor, Input};
+use editor::Input;
 use layout::{
     BEAT_WIDTH, FOOTER_HEIGHT, Fader, HEADER_WIDTH, HIGHEST_PITCH, KEYBOARD_WIDTH, LANE_HEIGHT,
     LOWEST_PITCH, ROLL_BEAT_WIDTH, ROLL_RULER_HEIGHT, ROW_HEIGHT, RULER_HEIGHT, Rect, TIMELINE_TOP,
@@ -223,6 +229,62 @@ impl Pathos {
                 None => output.transport().stop(),
             }
         }
+    }
+
+    /// Draws the window again, and publishes the project if it changed.
+    fn changed(&mut self, changed: bool, cx: &mut Context<Self>) {
+        if changed {
+            self.publish();
+        }
+        cx.notify();
+    }
+
+    /// Lists the installed plugins, after a click of the user (ADR 41).
+    fn scan_plugins(&mut self, cx: &mut Context<Self>) {
+        let job = self.controller.scan_plugins();
+        self.start(job, cx);
+    }
+
+    /// Freezes the track of the plugin panel, after a click of the user.
+    fn freeze(&mut self, cx: &mut Context<Self>) {
+        let output = self.output.as_ref().ok();
+        let job = self.controller.freeze(output.map(Output::sample_rate));
+        self.start(job, cx);
+    }
+
+    /// Starts a job on a thread of its own, and takes what it says here.
+    fn start(&mut self, job: Option<Job>, cx: &mut Context<Self>) {
+        cx.notify();
+        let Some(job) = job else {
+            return;
+        };
+        let number = job.number();
+        let (sender, mut news) = mpsc::unbounded();
+        let started = job.start(move |it| {
+            // It fails once the window is gone, which has cancelled the job.
+            let _ = sender.unbounded_send(it);
+        });
+        if let Err(error) = started {
+            self.controller.job_ended(number, Some(error));
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            while let Some(it) = news.next().await {
+                let heard = this.update(cx, |this, cx| {
+                    let changed = this.controller.hear(it);
+                    this.changed(changed, cx);
+                });
+                if heard.is_err() {
+                    return;
+                }
+            }
+            // The thread has ended, also if it panicked.
+            let _ = this.update(cx, |this, cx| {
+                this.controller.job_ended(number, None);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Loops the selected clip, or every clip, and stops looping when a loop
@@ -753,6 +815,10 @@ impl Render for Pathos {
         let proposal = shown.map(|proposal| agent::proposal_card(&proposal, pending, width, cx));
         let project = self.controller.editor.history().present();
         let view = self.controller.editor.view();
+        let panel = self.controller.panel().map(|panel| {
+            let rect = layout::plugin_panel_rect(&view);
+            plugin_panel::plugin_panel(panel, &self.controller, rect, cx)
+        });
         let shown = layout::lanes_rect(&view, selected.is_some());
 
         div()
@@ -768,6 +834,7 @@ impl Render for Pathos {
                     event.keystroke.key.as_str(),
                     modifiers.secondary(),
                     modifiers.shift,
+                    event.keystroke.key_char.as_deref(),
                 ) else {
                     return;
                 };
@@ -786,6 +853,18 @@ impl Render for Pathos {
                     Action::Rewind => this.rewind(cx),
                     Action::ToggleLoop => this.toggle_loop(cx),
                     Action::ToggleMetronome => this.toggle_metronome(cx),
+                    Action::ClosePanel => {
+                        this.controller.close_panel();
+                        cx.notify();
+                    }
+                    Action::Filter(typed) => {
+                        this.controller.filter(Some(typed));
+                        cx.notify();
+                    }
+                    Action::ShortenFilter => {
+                        this.controller.filter(None);
+                        cx.notify();
+                    }
                     Action::Editor(key) => this.handle(Input::Key(key), cx),
                 }
             }))
@@ -837,7 +916,7 @@ impl Render for Pathos {
             .child(scrolled(
                 shown,
                 view.scroll,
-                lanes(&self.controller.editor, width)
+                lanes(&self.controller, width)
                     .into_iter()
                     .chain(
                         project
@@ -872,6 +951,7 @@ impl Render for Pathos {
                     })),
             ))
             .children(selected.map(|id| piano_roll(project, id, width, height)))
+            .children(panel)
             .children(proposal)
             .child(footer(status, width, height))
     }
@@ -884,9 +964,11 @@ fn track_color(track: u64, alpha: u8) -> Rgba {
 }
 
 /// The track headers, the lanes and a line on every beat, stronger on a bar.
-/// A track that would be heard but is silent, since its plugin is not frozen,
-/// says so beside its name (ADR 41).
-fn lanes(editor: &Editor, width: f32) -> Vec<Div> {
+/// A control beside the name of each track says whether its plugin is frozen.
+/// It stands out when the track would be heard but is silent, since its
+/// plugin is not (ADR 41).
+fn lanes(controller: &Controller, width: f32) -> Vec<Div> {
+    let editor = &controller.editor;
     let project = editor.history().present();
     let unfrozen = pathos_render::unfrozen_tracks(project);
     let mut elements = Vec::new();
@@ -917,16 +999,25 @@ fn lanes(editor: &Editor, width: f32) -> Vec<Div> {
             at(layout::name_rect(track))
                 .flex()
                 .items_center()
-                .justify_between()
                 .text_sm()
-                .child(format!("Track {}", track + 1))
-                .children(unfrozen.contains(&track).then(|| {
-                    div()
-                        .flex_none()
-                        .text_size(px(10.0))
-                        .text_color(rgb(MUTED))
-                        .child("NOT FROZEN")
-                })),
+                .child(div().truncate().child(format!("Track {}", track + 1))),
+        );
+        elements.push(
+            at(layout::plugin_rect(track))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(4.0))
+                .border_1()
+                .border_color(rgb(CONTROL_BORDER))
+                .bg(rgb(CONTROL))
+                .text_size(px(10.0))
+                .text_color(rgb(if unfrozen.contains(&track) {
+                    MUTED
+                } else {
+                    SUBTLE_TEXT
+                }))
+                .child(controller.plugin_label(track)),
         );
         let button = |rect, label: &'static str, on: bool, color: u32| {
             let button = at(rect)
@@ -1310,6 +1401,25 @@ fn socket_path() -> PathBuf {
     pathos_agent::socket_path(|name| std::env::var_os(name))
 }
 
+/// Where the window looks for plugins once the user asks for it, and the
+/// program beside this one that loads them (ADR 41).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the window reads the environment and passes it in"
+)]
+fn plugin_search() -> Result<PluginSearch, String> {
+    let program = std::env::current_exe().and_then(|app| HostProgram::beside(&app));
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let clap_path = std::env::var_os("CLAP_PATH");
+    let system = System::CURRENT;
+    Ok(PluginSearch {
+        program: program
+            .map_err(|error| format!("cannot find the program that loads plugins: {error}"))?,
+        system,
+        folders: clap_folders(system, home.as_deref(), clap_path.as_deref()),
+    })
+}
+
 fn main() {
     Application::new().run(|cx: &mut App| {
         cx.text_system()
@@ -1352,6 +1462,7 @@ fn main() {
                         meter: Meter::default(),
                         metered: None,
                     };
+                    pathos.controller.search_plugins_with(plugin_search());
                     let socket = socket_path();
                     match Listener::bind(&socket) {
                         Ok(listener) => Pathos::listen(listener, cx),

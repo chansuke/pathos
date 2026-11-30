@@ -56,6 +56,7 @@ const CRATES: &[(&str, &[&str])] = &[
             "pathos-core",
             "pathos-folder",
             "pathos-playback",
+            "pathos-plugins",
             "pathos-render",
         ],
     ),
@@ -82,16 +83,16 @@ const LAYERS: &[&[&str]] = &[
     &["editor", "theme"],
     &["controller"],
     // The views that gpui draws.
-    &["agent"],
+    &["agent", "plugin_panel"],
 ];
 
 /// The modules that draw with gpui. The others are plain Rust, so their
 /// tests need no window.
-const VIEWS: &[&str] = &["agent", "theme"];
+const VIEWS: &[&str] = &["agent", "plugin_panel", "theme"];
 
 /// Uses of `main.rs` from a module that are allowed: the window's view,
 /// whose `Context` a view of a part of the window draws in.
-const ROOT_ITEMS: &[(&str, &str)] = &[("agent", "Pathos")];
+const ROOT_ITEMS: &[(&str, &str)] = &[("agent", "Pathos"), ("plugin_panel", "Pathos")];
 
 #[test]
 fn crates_depend_only_on_the_crates_below_them() {

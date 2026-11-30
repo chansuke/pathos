@@ -251,6 +251,8 @@ fn only_one_job_runs_and_each_reason_is_given() {
         assert_eq!(error.to_string(), "no program");
     }
     assert_eq!(jobs.running(), None);
+    let nowhere = Jobs::default().scan().unwrap_err().to_string();
+    assert_eq!(nowhere, "there is no place to search for plugins");
 }
 
 const LIMIT: Duration = Duration::from_secs(15);

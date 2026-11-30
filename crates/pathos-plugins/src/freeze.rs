@@ -252,6 +252,20 @@ impl From<AudioError> for FreezeError {
     }
 }
 
+/// Whether `track` can be frozen, as far as the project and its folder show.
+/// This is fast, so the window can ask it for each frame that it draws.
+pub fn check(
+    project: &Project,
+    track: u64,
+    folder: Option<&AssetFolder>,
+) -> Result<(), FreezeError> {
+    let plugin = project.plugin(track).ok_or(FreezeError::NoPlugin)?;
+    if plugin.format != PluginFormat::Clap {
+        return Err(FreezeError::Format(plugin.format));
+    }
+    folder.map(drop).ok_or(FreezeError::Unsaved)
+}
+
 /// What to freeze, all of it from one moment, so that the sound, its folder
 /// and the document that it was made for cannot be mixed up.
 #[derive(Debug)]
@@ -276,10 +290,8 @@ impl FreezeRequest {
         playback_rate: Option<NonZeroU32>,
     ) -> Result<Self, FreezeError> {
         let project = document.history().present();
+        check(project, track, folder.as_ref())?;
         let played = Played::of(project, track).ok_or(FreezeError::NoPlugin)?;
-        if played.format() != PluginFormat::Clap {
-            return Err(FreezeError::Format(played.format()));
-        }
         Ok(Self {
             track,
             project: project.clone(),
