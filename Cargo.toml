@@ -30,6 +30,7 @@ members = [
     "crates/pathos-assets",
     "crates/pathos-core",
     "crates/pathos-dsp",
+    "crates/pathos-folder",
     "crates/pathos-measure",
     "crates/pathos-playback",
     "crates/pathos-reaper",

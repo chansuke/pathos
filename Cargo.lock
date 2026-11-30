@@ -4134,6 +4134,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pathos-folder"
+version = "0.1.0"
+dependencies = [
+ "pathos-assets",
+ "pathos-core",
+ "pathos-render",
+]
+
+[[package]]
 name = "pathos-measure"
 version = "0.1.0"
 dependencies = [
