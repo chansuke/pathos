@@ -320,12 +320,22 @@ fn every_frame_is_that_of_the_notes_and_the_mixer_changes_none() {
     let run = |song: Song| {
         let mut studio = studio.borrow_mut();
         studio.document = start.clone();
-        studio.limits.block = song.block;
-        // Blocks of one frame are slow, so they come only with a short end.
-        studio.limits.quiet = if song.block == 1 {
-            Duration::from_millis(20)
+        // Blocks of one frame are slow, so they come only with a short end,
+        // also if a mistake makes it longer. Every song ends within 3 seconds.
+        let usual = FreezeLimits::default();
+        studio.limits = if song.block == 1 {
+            FreezeLimits {
+                block: 1,
+                quiet: Duration::from_millis(20),
+                tail: Duration::from_millis(100),
+                total: Duration::from_secs(4),
+                ..usual
+            }
         } else {
-            Duration::from_secs(5)
+            FreezeLimits {
+                block: song.block,
+                ..usual
+            }
         };
         for line in &song.lines {
             // A note that overlaps another one is refused.

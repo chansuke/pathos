@@ -148,6 +148,8 @@ fn a_result_fits_exactly_if_the_track_still_plays_the_same() {
         (&["set-tempo 0 400000", "set-tempo 0 500000"], keeps),
         (&["set-tempo 5 400000", "remove-tempo 5"], keeps),
         (&[&state], changed),
+        // A state empties the parameters. Here only the state differs.
+        (&[&state, "set-plugin-parameter 0 7 0"], changed),
         (&["set-plugin-parameter 0 7 0"], keeps),
         (&["set-plugin-parameter 0 7 1"], changed),
         (
