@@ -81,10 +81,10 @@ pub fn unfrozen_tracks(project: &Project) -> Vec<u64> {
 }
 
 /// The notes of a project at one sample rate, the devices that play them, and
-/// the audio of its frozen tracks. It does not change; what a render keeps from one frame to the next is a
-/// [`State`]. Playback builds a score off the audio thread for each edit and
-/// renders its [tracks](Self::tracks) block by block, each with a state that
-/// the scores share (ADR 39).
+/// the audio of its frozen tracks. It does not change; what a render keeps
+/// from one frame to the next is a [`State`]. Playback builds a score off the
+/// audio thread for each edit and renders its [tracks](Self::tracks) block by
+/// block, each with a state that the scores share (ADR 39).
 #[derive(Clone, Debug)]
 pub struct Score {
     /// Each track of the project. They are added up in this order, which
