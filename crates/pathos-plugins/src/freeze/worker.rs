@@ -356,16 +356,16 @@ fn start(program: &HostProgram, cancel: &Cancel, deadline: Deadline) -> Result<H
 /// Why there is no block from `frame` on. A host that has closed its pipe may
 /// not have exited yet, so it is asked something that it cannot answer.
 fn stopped(voice: &Voice, host: &mut Host, frame: u64, error: OfflineError) -> FreezeError {
-    let failure = match error {
+    let step = Step::Render { frame };
+    let ended = match error {
         OfflineError::Cancelled => return FreezeError::Cancelled,
-        OfflineError::Ended => match host.latency(Deadline::after(END)) {
-            Err(HostError::Ended(Status::Cancelled)) => return FreezeError::Cancelled,
-            Err(error @ HostError::Ended(_)) => PluginFailure::Host(error),
-            _ => PluginFailure::Block(error),
-        },
-        error => PluginFailure::Block(error),
+        OfflineError::Ended => host.latency(Deadline::after(END)).err(),
+        _ => None,
     };
-    voice.failed(Step::Render { frame }, failure)
+    match ended {
+        Some(ended) => voice.refused(step)(ended),
+        None => voice.failed(step, PluginFailure::Block(error)),
+    }
 }
 
 /// The values of the parameters, whose bits are those of any float.
@@ -382,7 +382,8 @@ fn parameters(stored: &[Parameter]) -> Result<Vec<(u32, f64)>, FreezeError> {
 }
 
 fn frames(time: Duration) -> u64 {
-    let frames = time.as_nanos() * u128::from(FREEZE_RATE.get()) / 1_000_000_000;
+    let rate = u128::from(FREEZE_RATE.get());
+    let frames = time.as_nanos().saturating_mul(rate) / 1_000_000_000;
     u64::try_from(frames).unwrap_or(u64::MAX)
 }
 
