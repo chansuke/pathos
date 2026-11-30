@@ -12,10 +12,11 @@
 #                                        and the lines added since REV (or
 #                                        staged with --staged)
 #   scripts/verify mutants [--base REV]  cargo mutants on the lines of the
-#                                        core, the agent interface, the
-#                                        editor, the measurements and the
-#                                        render changed since the merge-base
-#                                        with REV (ADR 13)
+#                                        core, the devices, the agent
+#                                        interface, the editor, the
+#                                        measurements and the render changed
+#                                        since the merge-base with REV
+#                                        (ADR 13)
 #   scripts/verify tla                   TLC on each specification in tla/
 #                                        (ADR 17)
 #   scripts/verify kani [--harness NAME] the Kani harnesses of the core, or
@@ -123,8 +124,8 @@ adr_index() {
 }
 
 # Mutates the lines changed since the merge-base with $base in the core, the
-# agent interface, the editor, the measurements and the render, as the Mutants
-# workflow does for a pull request.
+# devices, the agent interface, the editor, the measurements and the render,
+# as the Mutants workflow does for a pull request.
 mutants() {
   local merge_base name paths package changes status=0
   merge_base=$(git merge-base "$base" HEAD) || return
@@ -141,6 +142,7 @@ mutants() {
       -o "$out/mutants-$name" --in-diff "$changes" || status=1
   done <<'LIST'
 core pathos-core crates/pathos-core
+dsp pathos-dsp crates/pathos-dsp
 agent pathos-agent crates/pathos-agent
 editor pathos src/editor.rs
 measure pathos-measure crates/pathos-measure

@@ -51,8 +51,8 @@ jobs:
             echo "::endgroup::"
           '
 
-  # The render needs no model, so its tests run here rather than with the
-  # differential tests. Its hash test fails if a render depends on the platform
+  # The devices and the render need no model, so their tests run here rather
+  # than with the differential tests. Its hash test fails if a render depends on the platform
   # (ADR 15), so it runs on each architecture and OS that the flake supports.
   render:
     strategy:
@@ -69,8 +69,8 @@ jobs:
         with:
           cmd-format: nix develop -c {0}
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Test the render
-        run: nix develop -c cargo test --locked -p pathos-render
+      - name: Test the devices and the render
+        run: nix develop -c cargo test --locked -p pathos-dsp -p pathos-render
 
   # Checks that the flake's default package builds (Cargo build flags, runtime
   # wrappers, and bundled assets).
