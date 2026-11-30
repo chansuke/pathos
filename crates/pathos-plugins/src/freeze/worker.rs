@@ -276,18 +276,24 @@ impl<P: FnMut(FreezeProgress)> Work<'_, P> {
         let mut samples = Samples::new(end.most())?;
         let mut sound = vec![[0.0; 2]; limits.block];
         let mut percent = None;
+        let at_most = latency.saturating_add(end.most());
         let mut done = 0;
-        while done < latency + end.frames() {
+        loop {
+            // This grows with the sound, up to `at_most`.
+            let all = latency.saturating_add(end.frames());
+            if done >= all {
+                break;
+            }
             // A block that is ready at once is taken without a wait.
             self.go_on()?;
-            let now = u8::try_from(done * 100 / (latency + end.most())).unwrap_or(u8::MAX);
+            let now = u8::try_from(done * 100 / at_most).unwrap_or(u8::MAX);
             if percent != Some(now) {
                 percent = Some(now);
                 (self.progress)(FreezeProgress::Rendering(now));
             }
             // The events and the song are at their own frames. The sound
             // comes later by the latency, and what is before it is dropped.
-            let block = plan.block(done, latency + end.frames(), limits.block);
+            let block = plan.block(done, all, limits.block);
             let sound = &mut sound[..(block.frames.end - done) as usize];
             let deadline = Deadline::after(limits.render_block);
             let rendered =
