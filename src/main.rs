@@ -884,8 +884,11 @@ fn track_color(track: u64, alpha: u8) -> Rgba {
 }
 
 /// The track headers, the lanes and a line on every beat, stronger on a bar.
+/// A track that would be heard but is silent, since its plugin is not frozen,
+/// says so beside its name (ADR 41).
 fn lanes(editor: &Editor, width: f32) -> Vec<Div> {
     let project = editor.history().present();
+    let unfrozen = pathos_render::unfrozen_tracks(project);
     let mut elements = Vec::new();
     for track in 0..project.track_count() {
         let top = layout::lane_top(track);
@@ -914,8 +917,16 @@ fn lanes(editor: &Editor, width: f32) -> Vec<Div> {
             at(layout::name_rect(track))
                 .flex()
                 .items_center()
+                .justify_between()
                 .text_sm()
-                .child(format!("Track {}", track + 1)),
+                .child(format!("Track {}", track + 1))
+                .children(unfrozen.contains(&track).then(|| {
+                    div()
+                        .flex_none()
+                        .text_size(px(10.0))
+                        .text_color(rgb(MUTED))
+                        .child("NOT FROZEN")
+                })),
         );
         let button = |rect, label: &'static str, on: bool, color: u32| {
             let button = at(rect)
