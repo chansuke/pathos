@@ -26,7 +26,8 @@
 #   scripts/verify reaper                the comparison with REAPER
 #                                        (ADR 33, ADR 34); Linux only
 #   scripts/verify full [--base REV]     the default, then tla, mutants and
-#                                        the Nix build
+#                                        the Nix build, with a check of the
+#                                        package
 #
 # REV defaults to origin/main. Every mode but kani runs inside `nix develop`.
 set -euo pipefail
@@ -162,6 +163,14 @@ LIST
   return "$status"
 }
 
+# Builds the package, and checks that the window can find the program in it
+# that loads plugins (ADR 41).
+package() {
+  local built
+  built=$(nix build "$root#default" --no-link --print-out-paths) &&
+    scripts/check-package.sh "$built"
+}
+
 tla() {
   local spec status=0
   for spec in tla/*.tla; do
@@ -242,7 +251,7 @@ full)
   check
   step tla "the specification found a violation; read the trace in the log (ADR 17)" tla
   step mutants "close each missed mutant in target/verify/mutants-*/mutants.out/missed.txt with a test or a better generator (ADR 13)" mutants
-  step nix-build "the package build failed; read the log" nix build "$root#default" --no-link
+  step nix-build "the package cannot be built, or the window in it cannot load plugins; read the log" package
   ;;
 esac
 

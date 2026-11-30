@@ -12,6 +12,20 @@
 - On Windows, if a release build cannot find `fxc.exe`, set `GPUI_FXC_PATH` to
   its path in the Windows SDK.
 
+## Freezing with plugins
+
+`cargo run` builds the window, but not `pathos-plugin-host`, the program that
+loads plugins. The window looks for it only beside itself, and works without
+it except that it cannot search for plugins or freeze a track. Build it first,
+each time that it or `pathos-plugin-ipc` has changed:
+
+```sh
+cargo build -p pathos-plugin-host && cargo run
+```
+
+Use the same profile for both, such as `--release`. The Nix package has both
+programs, which `scripts/check-package.sh` checks.
+
 ## Audio without the window
 
 Play a short phrase on the default output device:
