@@ -35,9 +35,52 @@ bottom, and the keys or the latest message at the bottom. Use `Cmd` instead of `
 
 - A track with a plugin does not play its notes on the built-in instrument.
   While it is frozen, it plays its frozen audio, with its volume, pan, mute and
-  solo as for other tracks. Otherwise it is silent, and its header shows
-  `NOT FROZEN` unless it would not be heard anyway. The window cannot set or
-  freeze a plugin; a project file or a proposal of an agent can name one.
+  solo as for other tracks. Otherwise it is silent.
+
+## Plugins
+
+Freezing with plugins is an early preview. It is not ready for real
+productions: opening a project still checks every freeze that it ever had, and
+converts its frozen audio before the window reacts. Three minutes take 69 MB,
+also for each freeze that was replaced. There are no windows of plugins and no
+parameters yet, so a plugin plays its state or parameters if the project has
+some, such as from a proposal of an agent, and otherwise its default sound.
+
+- The control beside the name of a track shows `PLUGIN` without a plugin, and
+  otherwise `NOT FROZEN`, `FREEZING` with the percentage, `SAVING` or
+  `FROZEN`. `NOT FROZEN` stands out when the track would be heard but is
+  silent. A click opens the panel of its plugin, and `Esc` closes it. The
+  percentage is that of the longest possible sound, so it can end early.
+- Plugin code runs only when you click `Search`, `Rescan` or `Freeze`.
+  `Search` lists the installed CLAP instruments. Type to filter them, and
+  click one to set it, which is one step of undo and starts it without a
+  state, parameters or a freeze. `Remove plugin` brings the built-in
+  instrument back.
+- pathos searches the folders of `CLAP_PATH`, which are separated by `:`, then
+  `~/.clap` and `/usr/lib/clap` on Linux, or
+  `~/Library/Audio/Plug-Ins/CLAP` and `/Library/Audio/Plug-Ins/CLAP` on macOS.
+  This order is that of pathos, and other hosts can have another. The first
+  file with a plugin is used, and the list shows it if there are more copies.
+  Add other places, such as a Nix profile, to `CLAP_PATH`. A file that crashes
+  or does not answer in 30 seconds is listed as a problem.
+- `Freeze` renders the notes of the track with its plugin. Save the project
+  first, since the audio is stored beside it. You can go on editing. If you
+  change the notes, the tempo or the plugin meanwhile, save it elsewhere, or
+  undo something that you can still redo, the result is not used, and the
+  bottom says why. A freeze is one step of undo. `Freeze again` can give other
+  audio, since a plugin can play differently each time.
+- The audio ends after five quiet seconds. A plugin that does not become quiet
+  is cut 30 seconds after the last note, or after ten minutes, and the bottom
+  says where. A sound that comes back after five quiet seconds is missing. A
+  track whose last note ends after ten minutes cannot be frozen.
+- `Cancel` ends a search or a freeze. Closing the window or opening another
+  project also ends it. Only one runs at a time.
+- Only CLAP plugins can be frozen. VST3 and Audio Units can be named in a
+  project, but not loaded. A plugin that cannot save its state cannot be
+  frozen with parameters that the project has set, since CLAP does not let a
+  host restore them.
+- If the program `pathos-plugin-host` is missing beside `pathos`, everything
+  but searching and freezing still works, and the bottom shows its path.
 
 ## Playback
 
