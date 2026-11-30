@@ -6,7 +6,7 @@
     reason = "helpers outside #[test] functions fail the test by panicking"
 )]
 
-use std::io::Cursor;
+use std::io::{self, Cursor, Read};
 
 use flacenc::component::BitRepr;
 use flacenc::error::Verify;
@@ -311,17 +311,9 @@ fn checksum(bytes: &[u8], polynomial: u32, bits: u32) -> u32 {
     })
 }
 
-/// A stereo file of 16 bits with one frame. Each channel is the same `sample`
-/// 16 times, stored in `bits` bits, which can be more than 16. The channels
-/// are a middle and a difference. The checksums are right, and the hash is
-/// the one of other samples.
-fn out_of_range(sample: u32, bits: u32) -> Vec<u8> {
-    let mut header = Bits::default();
-    header.push(0xfff8_60a0, 32);
-    header.push(0, 8);
-    header.push(15, 8);
-    let mut frame = header.bytes();
-    frame.push(checksum(&frame, 0x107, 8) as u8);
+/// Two channels of a frame, which are each the same `sample` 16 times, stored
+/// in `bits` bits.
+fn stored(sample: u32, bits: u32) -> Vec<u8> {
     let mut channels = Bits::default();
     for _ in 0..2 {
         // Nothing is predicted, and nothing is compressed.
@@ -332,7 +324,20 @@ fn out_of_range(sample: u32, bits: u32) -> Vec<u8> {
             channels.push(sample, bits);
         }
     }
-    frame.extend(channels.bytes());
+    channels.bytes()
+}
+
+/// A stereo file of 16 bits with one frame of 16 samples, whose `channels`
+/// are a middle and a difference. The checksums are right, and the hash is
+/// the one of other samples.
+fn one_frame(channels: &[u8]) -> Vec<u8> {
+    let mut header = Bits::default();
+    header.push(0xfff8_60a0, 32);
+    header.push(0, 8);
+    header.push(15, 8);
+    let mut frame = header.bytes();
+    frame.push(checksum(&frame, 0x107, 8) as u8);
+    frame.extend(channels);
     let sum = checksum(&frame, 0x1_8005, 16) as u16;
     frame.extend(sum.to_be_bytes());
 
@@ -353,12 +358,51 @@ fn out_of_range(sample: u32, bits: u32) -> Vec<u8> {
 #[test]
 fn samples_out_of_range_are_refused() {
     for (sample, bits) in [(40_000, 17), (0x3fff_ffff, 31)] {
-        let file = out_of_range(sample, bits);
+        let file = one_frame(&stored(sample, bits));
         assert_eq!(
             message(&file),
             "the file is broken: its samples do not have the hash that it states",
             "{bits} bits"
         );
         assert_eq!(message(&without_hash(file)), NO_HASH, "{bits} bits");
+    }
+}
+
+/// A frame that is too short for its samples, with checksums that are right,
+/// is broken content. The decoder reports it as an io error, but nothing
+/// failed to be read.
+#[test]
+fn a_frame_too_short_for_its_samples_is_broken() {
+    let channels = stored(5, 16);
+    assert_eq!(
+        message(&one_frame(&channels[..channels.len() - 10])),
+        "the file is broken: one of its frames is too short for its samples"
+    );
+}
+
+/// A reader that always fails with the same error.
+struct Failing(io::ErrorKind);
+
+impl Read for Failing {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        // The text of the decoder for a frame that is too short.
+        Err(io::Error::new(self.0, "unexpected end of bitstream"))
+    }
+}
+
+/// An error of the reader stays one, at any byte of the file, also one that
+/// looks like the error of the decoder for a frame that is too short. This
+/// does not cover a reader that fails once and then goes on.
+#[test]
+fn a_failed_read_is_not_broken_content() {
+    let file = flac(&waves(1, 16), 1, 16, 48_000);
+    for kind in [io::ErrorKind::Other, io::ErrorKind::PermissionDenied] {
+        for at in 0..=file.len() {
+            let error = decode(file[..at].chain(Failing(kind))).unwrap_err();
+            assert!(
+                matches!(&error, ImportError::Read(error) if error.kind() == kind),
+                "byte {at}: {error}"
+            );
+        }
     }
 }

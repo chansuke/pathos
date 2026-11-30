@@ -75,7 +75,13 @@ pub(crate) fn read(file: impl Read + Send + Sync) -> Result<Asset, ImportError> 
     let mut samples = Vec::new();
     let mut frames = 0;
     while let Some(packet) = reader.next_packet()? {
-        let GenericAudioBufferRef::S32(buffer) = decoder.decode(&packet)? else {
+        // The packet is in memory, so an io error says that it is too short,
+        // and not that the file cannot be read.
+        let decoded = decoder.decode(&packet).map_err(|error| match error {
+            Error::IoError(_) => broken("one of its frames is too short for its samples"),
+            error => error.into(),
+        })?;
+        let GenericAudioBufferRef::S32(buffer) = decoded else {
             return Err(broken("its samples are not integers"));
         };
         if u64::try_from(packet.pts.get()) != Ok(frames) {
