@@ -239,13 +239,14 @@ impl Document {
     }
 
     /// Replays a project file on an empty history. Fails on the first line
-    /// that is not an accepted edit.
+    /// that is not an accepted edit. A line is trimmed as the model trims it,
+    /// which leaves a form feed, unlike `trim_ascii`.
     pub fn load(file: &str) -> Result<Self, LoadError> {
         let mut document = Document::default();
         for (index, line) in file.lines().enumerate() {
             let line_number = index + 1;
             let edit: Edit = line
-                .trim_ascii()
+                .trim_matches([' ', '\t', '\r', '\n'])
                 .parse()
                 .map_err(|_| LoadError::Unrecognized { line: line_number })?;
             document.edit(edit).map_err(|error| LoadError::Rejected {

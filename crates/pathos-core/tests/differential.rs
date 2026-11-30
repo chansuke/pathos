@@ -1784,6 +1784,7 @@ fn parser_agrees_with_model_on_edge_inputs() {
         "set-plugin 0 clap a\tb",
         "set-plugin 0 clap a\u{b}",
         "set-plugin 0 clap \u{c}a",
+        "set-plugin 0 clap a\u{c}",
         "set-plugin 0 clap a\u{7f}",
         "set-plugin 0 clap \0",
         "set-plugin 0 clap é",
@@ -1829,7 +1830,13 @@ fn parser_agrees_with_model_on_edge_inputs() {
         plugin_lines.push(format!("freeze-track 0 {hash} {numbers}"));
     }
     let plugin_lines = plugin_lines.iter().map(String::as_str);
-    for line in invalid_lines.into_iter().chain(plugin_lines) {
+    // Neither trims a form feed or a vertical tab.
+    let untrimmed = ["add-track\u{c}", "\u{c}add-track", "add-track\u{b}"];
+    for line in invalid_lines
+        .into_iter()
+        .chain(plugin_lines)
+        .chain(untrimmed)
+    {
         assert_eq!(line.parse::<Edit>(), Err(UnrecognizedEdit), "{line:?}");
         let file = format!("{line}\n");
         assert_eq!(
