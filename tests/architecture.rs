@@ -15,7 +15,7 @@ use syn::visit::Visit;
 const CRATES: &[(&str, &[&str])] = &[
     ("pathos-core", &[]),
     ("pathos-dsp", &[]),
-    ("pathos-render", &["pathos-core"]),
+    ("pathos-render", &["pathos-core", "pathos-dsp"]),
     ("pathos-measure", &["pathos-core", "pathos-render"]),
     ("pathos-playback", &["pathos-core", "pathos-render"]),
     ("pathos-reaper", &["pathos-core", "pathos-render"]),

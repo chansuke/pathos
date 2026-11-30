@@ -10,6 +10,7 @@ publish = false
 
 [dependencies]
 pathos-core = { path = "../pathos-core", version = "0.1.0" }
+pathos-dsp = { path = "../pathos-dsp", version = "0.1.0" }
 
 [dev-dependencies]
 proptest = "1"

@@ -1,5 +1,5 @@
 //! What the audio thread does each block, apart from the device: take the
-//! newest score, follow the transport and render the frames (ADR 18).
+//! newest score, follow the transport and render the frames (ADR 18, ADR 38).
 
 #[cfg(loom)]
 use loom::sync::{
@@ -12,7 +12,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 
-use pathos_render::{Frame, Score};
+use pathos_render::{Frame, Score, State};
 
 use crate::handoff::Player;
 
@@ -116,16 +116,33 @@ impl Transport {
     }
 }
 
+/// What the UI thread hands to the audio thread: a score, with a reset state
+/// of its own that only the audio thread changes (ADR 38). A new snapshot
+/// therefore plays from where the last one was as after a seek.
+pub struct Snapshot {
+    score: Score,
+    state: State,
+}
+
+impl From<Score> for Snapshot {
+    fn from(score: Score) -> Self {
+        Self {
+            state: score.new_state(),
+            score,
+        }
+    }
+}
+
 /// The audio thread's state.
 pub struct Engine {
-    player: Player<Score>,
+    player: Player<Snapshot>,
     transport: Arc<Transport>,
     position: u64,
     frames: Box<[Frame]>,
 }
 
 impl Engine {
-    pub fn new(player: Player<Score>, transport: Arc<Transport>) -> Self {
+    pub fn new(player: Player<Snapshot>, transport: Arc<Transport>) -> Self {
         Self {
             player,
             transport,
@@ -137,18 +154,24 @@ impl Engine {
     /// Fills `out`, whose frames each have `channels` samples, with the next
     /// frames of the newest score: the left and the right channel in the
     /// first two, silence in any further one, and the mean of both on a
-    /// device with one channel (ADR 21). When the playhead reaches the end of
-    /// the score's loop, it continues from the loop's start within the same
-    /// block (ADR 22). It fills `out` with silence without advancing the
-    /// playhead while stopped, before a score is published, or when `channels`
-    /// is zero. It does not wait, allocate or free.
+    /// device with one channel (ADR 21). A seek resets every device. When the
+    /// playhead reaches the end of the score's loop, it continues from the
+    /// loop's start within the same block: the notes that sound are released,
+    /// and their tails ring on (ADR 22, ADR 38). It fills `out` with silence
+    /// without advancing the playhead while stopped, before a score is
+    /// published, or when `channels` is zero. It does not wait, allocate or
+    /// free.
     pub fn fill(&mut self, out: &mut [f32], channels: usize) {
         let (playing, seek) = self.transport.begin_block();
+        let mut snapshot = self.player.current();
         if let Some(frame) = seek {
             self.position = frame;
+            if let Some(Snapshot { score, state }) = &mut snapshot {
+                score.reset(state);
+            }
         }
-        match self.player.current() {
-            Some(score) if playing && channels > 0 => {
+        match snapshot {
+            Some(Snapshot { score, state }) if playing && channels > 0 => {
                 let looped = score.looped_frames();
                 let mut out = out;
                 while out.len() >= channels {
@@ -163,7 +186,7 @@ impl Engine {
                     out = rest;
                     let frames = &mut self.frames[..count];
                     // The meter shows the song, not the metronome (ADR 25).
-                    score.render_song(self.position, frames);
+                    score.render_song(state, self.position, frames);
                     self.transport.meter(frames);
                     score.add_clicks(self.position, frames);
                     for (out, &[left, right]) in block.chunks_mut(channels).zip(frames.iter()) {
@@ -181,6 +204,7 @@ impl Engine {
                     if let Some(looped) = &looped
                         && self.position == looped.end
                     {
+                        score.release(state);
                         self.position = looped.start;
                     }
                 }

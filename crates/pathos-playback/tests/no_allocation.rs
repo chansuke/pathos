@@ -111,7 +111,7 @@ fn filling_blocks_neither_allocates_nor_frees() {
     }
 
     // Stopped with a published score.
-    publisher.publish(Score::new(history.present(), rate));
+    publisher.publish(Score::new(history.present(), rate).into());
     publisher.collect();
     transport.stop();
     let made = allocations(|| {
@@ -133,7 +133,7 @@ fn filling_blocks_neither_allocates_nor_frees() {
                 .looped(0..PPQ)
                 .with_metronome()
         };
-        publisher.publish(score);
+        publisher.publish(score.into());
         publisher.collect();
         transport.seek(edit * 1000);
         // Taking a new score, rendering in parts and retiring the old score,
@@ -149,6 +149,42 @@ fn filling_blocks_neither_allocates_nor_frees() {
         });
         assert_eq!(made, 0, "edit {edit}");
     }
+
+    // A loop shorter than a fade that a note of every pitch crosses: each
+    // pass releases and starts 128 voices, so the store of the device is
+    // full and drops released ones.
+    history
+        .edit(Edit::Apply(Command::AddClip {
+            track: 0,
+            start: 4 * PPQ,
+            length: PPQ,
+        }))
+        .unwrap();
+    for pitch in 0..128 {
+        history
+            .edit(Edit::Apply(Command::AddNote {
+                id: 1,
+                start: 0,
+                length: PPQ,
+                pitch,
+                velocity: 90,
+            }))
+            .unwrap();
+    }
+    let score = Score::new(history.present(), rate).looped(4 * PPQ..4 * PPQ + 1);
+    let looped = score.looped_frames().unwrap();
+    assert!(looped.end - looped.start < 240, "shorter than a fade");
+    publisher.publish(score.into());
+    publisher.collect();
+    transport.seek(looped.start);
+    let made = allocations(|| {
+        engine.fill(&mut out_stereo, 2);
+        engine.fill(&mut out_stereo[..256], 2);
+        // A seek resets the full store.
+        transport.seek(looped.start);
+        engine.fill(&mut out_stereo[..256], 2);
+    });
+    assert_eq!(made, 0, "a full store of voices");
 
     // Device format conversion callback path (output::fill_device).
     for channels in [0, 1, 2, 4] {
