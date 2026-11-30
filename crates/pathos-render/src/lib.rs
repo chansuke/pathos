@@ -18,7 +18,8 @@ use pathos_core::{
 pub use pathos_dsp::{FREQUENCIES, Frame};
 use pathos_dsp::{Tone, Triangle};
 
-use crate::track::{Note, Track, TrackState};
+use crate::track::Note;
+pub use crate::track::{Track, TrackState};
 
 mod track;
 pub mod wav;
@@ -208,6 +209,12 @@ impl Score {
         beat
     }
 
+    /// The tracks, in the order in which they are added up. Playback renders
+    /// each with a state that outlives the score (ADR 39).
+    pub fn tracks(&self) -> &[Track] {
+        &self.tracks
+    }
+
     /// The frames that playback repeats, if any.
     pub fn looped_frames(&self) -> Option<Range<u64>> {
         self.looped.clone()
@@ -245,7 +252,7 @@ impl Score {
     pub fn render_song(&self, state: &mut State, start: u64, out: &mut [Frame]) {
         out.fill([0.0; 2]);
         for (track, state) in self.tracks.iter().zip(&mut state.tracks) {
-            track.add(state, start.into(), out);
+            track.add(state, start, out);
         }
     }
 
