@@ -1,8 +1,8 @@
 name: REAPER
 
 # CI does not run the comparison with REAPER (ADR 34), so a pull request that
-# changes the core, the devices, the render or the converter states that it
-# ran it, with the key of the code it compared (scripts/reaper-key).
+# changes the core, the devices, the assets, the render, the folder or the
+# converter states that it ran it, with the key of the code it compared (scripts/reaper-key).
 on:
   pull_request:
     types: [opened, edited, reopened, synchronize]

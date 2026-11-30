@@ -1,14 +1,14 @@
 #!/bin/sh
-# Checks that a pull request that changes the core, the devices, the render
-# or the converter states a passing comparison with REAPER for its own head
-# (ADR 34). The description is read from $BODY.
+# Checks that a pull request that changes the core, the devices, the assets,
+# the render, the folder or the converter states a passing comparison with
+# REAPER for its own head (ADR 34). The description is read from $BODY.
 #
 # usage: check-reaper-line.sh BASE HEAD
 set -eu
 
 base=${1:?usage: check-reaper-line.sh BASE HEAD}
 head=${2:?usage: check-reaper-line.sh BASE HEAD}
-paths="crates/pathos-core crates/pathos-dsp crates/pathos-render crates/pathos-reaper"
+paths="crates/pathos-core crates/pathos-dsp crates/pathos-assets crates/pathos-render crates/pathos-folder crates/pathos-reaper"
 # $paths is split into one argument per path on purpose.
 # shellcheck disable=SC2086 # one argument per path
 if git diff --quiet "$base...$head" -- $paths; then
