@@ -22,7 +22,7 @@ use crate::find::{ScanError, ScanProblem};
 mod plan;
 mod played;
 #[cfg(test)]
-mod traces;
+pub(crate) mod traces;
 mod worker;
 
 pub use plan::FreezeEnd;
@@ -295,7 +295,7 @@ impl FreezeRequest {
     }
 
     /// The result, once its asset is in the folder and was checked there.
-    fn finished(
+    pub(crate) fn finished(
         self,
         hash: ContentHash,
         command: Command,

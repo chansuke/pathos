@@ -14,6 +14,7 @@ use std::fs;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::mpsc;
 use std::time::Duration;
 
 use pathos_assets::{AssetFolder, MAX_STATE_BYTES, PluginState};
@@ -23,8 +24,10 @@ use pathos_plugin_ipc::block::Frame;
 use pathos_plugins::Cancel;
 use pathos_plugins::find::{Catalog, PluginSearch, System};
 use pathos_plugins::freeze::{
-    FreezeDone, FreezeEnd, FreezeError, FreezeLimits, FreezeProgress, FreezeRequest, Ready, freeze,
+    FreezeDone, FreezeEnd, FreezeError, FreezeLimits, FreezeProgress, FreezeRequest, Ready,
+    StaleFreeze, freeze,
 };
+use pathos_plugins::jobs::{JobNews, Jobs, NotFrozen, Outcome};
 use pathos_render::{Samples, at_rate};
 use pathos_test_plugin::ports::{HANGS_ON_LOAD, MONO_MAIN, NO_STATE, REAL_TIME_ONLY};
 use pathos_test_plugin::song::{WORDS, heard};
@@ -62,7 +65,14 @@ impl Studio {
     fn new(name: &str, id: &str, lines: &[&str]) -> Self {
         let cancel = Cancel::new().unwrap();
         let on_hang = cancel.clone();
-        let watched = Watched::new(&format!("freeze-{name}"), move || on_hang.cancel());
+        let studio = Self::with(name, id, lines, move || on_hang.cancel());
+        Self { cancel, ..studio }
+    }
+
+    /// The same, but a hang of the plugin runs `on_hang`.
+    fn with(name: &str, id: &str, lines: &[&str], on_hang: impl Fn() + Send + 'static) -> Self {
+        let cancel = Cancel::new().unwrap();
+        let watched = Watched::new(&format!("freeze-{name}"), on_hang);
         let path = Path::new(env!("CARGO_TARGET_TMPDIR"))
             .join(format!("freeze-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
@@ -760,6 +770,111 @@ fn the_progress_is_one_step_after_another_and_each_percent_once() {
     assert!(steps.len() < 25, "{steps:?}");
     assert_eq!(steps[steps.len() - 2..], [Saving, Checking]);
     studio.close();
+}
+
+impl Studio {
+    fn jobs(&self) -> Jobs {
+        Jobs::new(Ok(PluginSearch {
+            program: self
+                .watched
+                .program(env!("CARGO_BIN_EXE_pathos-plugin-host")),
+            system: System::CURRENT,
+            folders: vec![self.plugins()],
+        }))
+    }
+
+    /// Starts a freeze as the window does.
+    fn start(&self, jobs: &mut Jobs) -> mpsc::Receiver<JobNews> {
+        let job = jobs.freeze(&self.document, 0, Some(self.folder()), None);
+        let (sender, news) = mpsc::channel();
+        let say = move |it| {
+            let _ = sender.send(it);
+        };
+        job.unwrap().start(say).unwrap();
+        news
+    }
+
+    /// Takes everything that the job says, and gives what comes of its end.
+    fn hear(&self, jobs: &mut Jobs, news: &mpsc::Receiver<JobNews>) -> Vec<Outcome> {
+        let folder = self.folder();
+        let outcomes = news
+            .iter()
+            .map(|it| jobs.hear(it, &self.document, Some(&folder)));
+        outcomes
+            .filter(|outcome| !matches!(outcome, Outcome::Nothing))
+            .collect()
+    }
+}
+
+/// The edits of a user while the plugin renders do not stop it. The result is
+/// stored, and whether it fits is found at the end.
+#[test]
+fn a_job_gives_an_edit_only_if_the_track_still_plays_the_same() {
+    let mut studio = Studio::new("jobs", ID, &["add-note 0 0 480 60 100"]);
+    let mut jobs = studio.jobs();
+    let news = studio.start(&mut jobs);
+    studio.edit(&["remove-note 0 0 60", "add-note 0 0 480 60 99"]);
+    let outcomes = studio.hear(&mut jobs, &news);
+    let [
+        Outcome::Frozen {
+            track: 0,
+            result: Err(NotFrozen::Stale(stale)),
+        },
+    ] = &outcomes[..]
+    else {
+        panic!("{outcomes:?}");
+    };
+    assert_eq!(*stale, StaleFreeze::TrackChanged);
+    assert_eq!(
+        studio.stored().len(),
+        1,
+        "it is stored, but nothing names it"
+    );
+
+    let news = studio.start(&mut jobs);
+    studio.edit(&[
+        "remove-note 0 0 60",
+        "add-note 0 0 480 60 99",
+        "mute-track 0",
+    ]);
+    let outcomes = studio.hear(&mut jobs, &news);
+    let [
+        Outcome::Frozen {
+            track: 0,
+            result: Ok(ready),
+        },
+    ] = &outcomes[..]
+    else {
+        panic!("{outcomes:?}");
+    };
+    studio.document.edit(ready.edit.unwrap()).unwrap();
+    let freeze = studio.project().plugin(0).unwrap().freeze.unwrap();
+    let audio = load_audio(Some(&studio.folder()), &freeze).unwrap();
+    let Samples::Stereo(sound) = &audio.samples else {
+        panic!("mono");
+    };
+    check(sound, &expected_default(&studio));
+    assert_eq!(jobs.running(), None);
+    studio.close();
+}
+
+/// The window drops its jobs when it closes. A hang of the plugin does not
+/// keep its processes, and nothing but the drop cancels here.
+#[test]
+fn no_process_outlives_the_jobs_of_the_window() {
+    let (hung, hangs) = mpsc::channel();
+    let mut studio = Studio::with("jobs-drop", ID, &[], move || {
+        let _ = hung.send(());
+    });
+    studio.set(&[(HANG, HANG_IN_ACTIVATION)]);
+    let mut jobs = studio.jobs();
+    let news = studio.start(&mut jobs);
+    hangs.recv_timeout(Duration::from_secs(15)).unwrap();
+    drop(jobs);
+    studio.watched.check_that_all_ended();
+    let said = news.iter().count();
+    assert!(said > 0, "the thread has ended with a result");
+    fs::remove_dir_all(&studio.path).unwrap();
 }
 
 /// A plugin that crashes is not replaced by another copy of it. A file that
