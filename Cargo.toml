@@ -28,6 +28,7 @@ workspace = true
 members = [
     "crates/pathos-agent",
     "crates/pathos-core",
+    "crates/pathos-dsp",
     "crates/pathos-measure",
     "crates/pathos-playback",
     "crates/pathos-reaper",

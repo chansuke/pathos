@@ -4061,6 +4061,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "pathos-dsp"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+]
+
+[[package]]
 name = "pathos-measure"
 version = "0.1.0"
 dependencies = [
