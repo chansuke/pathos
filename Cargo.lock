@@ -4225,9 +4225,12 @@ version = "0.1.0"
 dependencies = [
  "clack-extensions",
  "clack-host",
+ "pathos-assets",
  "pathos-core",
+ "pathos-folder",
  "pathos-plugin-ipc",
  "pathos-plugins",
+ "pathos-render",
  "pathos-test-plugin",
  "proptest",
 ]
@@ -4247,8 +4250,10 @@ version = "0.1.0"
 dependencies = [
  "pathos-assets",
  "pathos-core",
+ "pathos-folder",
  "pathos-measure",
  "pathos-plugin-ipc",
+ "pathos-render",
  "proptest",
 ]
 

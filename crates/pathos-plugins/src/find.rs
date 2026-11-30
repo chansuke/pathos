@@ -22,6 +22,9 @@ const MAX_ENTRIES: usize = 20_000;
 /// The most plugin files that a search takes.
 const MAX_FILES: usize = 4096;
 
+/// How long a host may take from its start to its answer.
+pub const SCAN_LIMIT: Duration = Duration::from_secs(30);
+
 /// How long a host may take to end after it has listed a file.
 const SHUT_DOWN: Duration = Duration::from_secs(5);
 

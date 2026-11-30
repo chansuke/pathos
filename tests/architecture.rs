@@ -31,7 +31,13 @@ const CRATES: &[(&str, &[&str])] = &[
     // (ADR 41). The tests with the real host are in pathos-plugin-host.
     (
         "pathos-plugins",
-        &["pathos-assets", "pathos-core", "pathos-plugin-ipc"],
+        &[
+            "pathos-assets",
+            "pathos-core",
+            "pathos-folder",
+            "pathos-plugin-ipc",
+            "pathos-render",
+        ],
     ),
     // Only the tests of pathos-plugin-host use it, so it is never shipped.
     ("pathos-test-plugin", &[]),
