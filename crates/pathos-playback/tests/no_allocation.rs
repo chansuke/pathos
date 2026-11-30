@@ -9,9 +9,10 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use pathos_core::{Command, Edit, History, PPQ};
-use pathos_playback::engine::{Engine, Transport};
+use pathos_playback::engine::{Engine, Snapshot, Transport};
 use pathos_playback::handoff::handoff;
 use pathos_playback::output::{buffer_len, fill_device};
+use pathos_playback::state::States;
 use pathos_render::Score;
 
 thread_local! {
@@ -90,6 +91,7 @@ fn filling_blocks_neither_allocates_nor_frees() {
     let (publisher, player) = handoff();
     let transport = Arc::new(Transport::default());
     let mut engine = Engine::new(player, transport.clone());
+    let mut states = States::default();
     let mut out_mono = vec![0.0; 10_000];
     let mut out_stereo = vec![0.0; 10_000 * 2];
     let mut out_quad = vec![0.0; 10_000 * 4];
@@ -111,7 +113,8 @@ fn filling_blocks_neither_allocates_nor_frees() {
     }
 
     // Stopped with a published score.
-    publisher.publish(Score::new(history.present(), rate).into());
+    let score = Score::new(history.present(), rate);
+    publisher.publish(Snapshot::new(score, &mut states));
     publisher.collect();
     transport.stop();
     let made = allocations(|| {
@@ -133,7 +136,7 @@ fn filling_blocks_neither_allocates_nor_frees() {
                 .looped(0..PPQ)
                 .with_metronome()
         };
-        publisher.publish(score.into());
+        publisher.publish(Snapshot::new(score, &mut states));
         publisher.collect();
         transport.seek(edit * 1000);
         // Taking a new score, rendering in parts and retiring the old score,
@@ -174,7 +177,7 @@ fn filling_blocks_neither_allocates_nor_frees() {
     let score = Score::new(history.present(), rate).looped(4 * PPQ..4 * PPQ + 1);
     let looped = score.looped_frames().unwrap();
     assert!(looped.end - looped.start < 240, "shorter than a fade");
-    publisher.publish(score.into());
+    publisher.publish(Snapshot::new(score, &mut states));
     publisher.collect();
     transport.seek(looped.start);
     let made = allocations(|| {

@@ -10,7 +10,6 @@ use loom::sync::Arc;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample, StreamConfig};
-use pathos_render::Score;
 
 use crate::engine::{Engine, Snapshot, Transport};
 use crate::handoff::{Publisher, handoff};
@@ -74,7 +73,8 @@ impl Output {
         })
     }
 
-    /// The device's rate, at which every published score must be built.
+    /// The device's rate, at which the score of every published snapshot must
+    /// be built.
     pub fn sample_rate(&self) -> NonZeroU32 {
         self.sample_rate
     }
@@ -83,15 +83,15 @@ impl Output {
         &self.transport
     }
 
-    /// Plays `score` from the next block on. The notes that sound stop, and
-    /// one that started before the block is not heard, as after a seek.
-    pub fn publish(&self, score: Score) {
-        self.publisher.publish(score.into());
+    /// Plays `snapshot` from the next block on. A note that sounds goes on if
+    /// the snapshot has it, and fades out otherwise (ADR 39).
+    pub fn publish(&self, snapshot: Snapshot) {
+        self.publisher.publish(snapshot);
         self.collect();
     }
 
-    /// Frees the score the audio thread is done with. Call it now and then,
-    /// such as once a frame, so that a newer score is not held back.
+    /// Frees the snapshot the audio thread is done with. Call it now and then,
+    /// such as once a frame, so that a newer one is not held back.
     pub fn collect(&self) {
         self.publisher.collect();
     }
