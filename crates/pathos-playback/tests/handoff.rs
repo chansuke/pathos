@@ -13,12 +13,19 @@ use loom::{sync::Arc, thread};
 #[cfg(not(loom))]
 use std::thread;
 
+#[cfg(loom)]
+use loom::cell::Cell as TrackedCell;
+#[cfg(not(loom))]
+use std::cell::Cell as TrackedCell;
+
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::sync::{Arc as StdArc, Mutex as StdMutex};
 
 #[cfg(loom)]
 use pathos_playback::engine::Transport;
 use pathos_playback::handoff::handoff;
+use pathos_playback::state::{StateCell, States};
 
 #[cfg(loom)]
 loom::thread_local! {
@@ -129,6 +136,129 @@ fn publish_burst_then_collect(snapshots: usize, blocks: usize) {
         }
         publisher.collect();
     });
+}
+
+/// The state of a track. It records when it is freed, and fails if that
+/// happens on the audio thread. loom fails if a block or the end of the state
+/// does not happen after every block before it.
+struct Sound {
+    id: usize,
+    /// How many blocks the state was played in.
+    blocks: TrackedCell<usize>,
+    freed: StdArc<StdMutex<Vec<(usize, usize)>>>,
+}
+
+impl Drop for Sound {
+    fn drop(&mut self) {
+        assert!(
+            !ON_AUDIO_THREAD.with(Cell::get),
+            "state {} is freed on the audio thread",
+            self.id
+        );
+        let freed = (self.id, self.blocks.get());
+        self.freed.lock().unwrap().push(freed);
+    }
+}
+
+/// The UI thread publishes snapshots with `tracks` tracks each, whose states
+/// they share, collecting after each if `collect` is set, while the audio
+/// thread plays `blocks` blocks. It checks that the audio thread never finds
+/// a state taken or freed, that each state keeps what the blocks before wrote,
+/// that a track that left gets a new state, and that each state is freed
+/// exactly once, by the UI thread, with the last snapshot that has it.
+fn share_states_while_playing(tracks: &[usize], blocks: usize, collect: bool) {
+    let freed = StdArc::new(StdMutex::new(Vec::new()));
+    let audio_freed = freed.clone();
+    let (publisher, mut player) = handoff::<Vec<StdArc<StateCell<Sound>>>>();
+    let audio = thread::spawn(move || {
+        ON_AUDIO_THREAD.with(|on| on.set(true));
+        let mut played = HashMap::new();
+        for _ in 0..blocks {
+            for state in player.current().into_iter().flatten() {
+                let sound = state.take().expect("no other thread takes a state");
+                let before = played.entry(sound.id).or_insert(0);
+                assert_eq!(sound.blocks.get(), *before, "state {}", sound.id);
+                *before += 1;
+                sound.blocks.set(*before);
+                let freed = audio_freed.lock().unwrap();
+                assert!(
+                    freed.iter().all(|&(id, _)| id != sound.id),
+                    "state {} was used after being freed",
+                    sound.id
+                );
+            }
+        }
+        ON_AUDIO_THREAD.with(|on| on.set(false));
+        (player, played)
+    });
+
+    let made = Cell::new(0);
+    let mut states = States::default();
+    // The ids of the states of the snapshot published last.
+    let mut last: Vec<usize> = Vec::new();
+    for &count in tracks {
+        let (before, new) = (made.get(), count.saturating_sub(last.len()));
+        last.truncate(count);
+        last.extend((before + 1..).take(new));
+        publisher.publish(states.of(&last, |&id| {
+            made.set(made.get() + 1);
+            assert_eq!(id, made.get(), "a state was made again");
+            Sound {
+                id,
+                blocks: TrackedCell::new(0),
+                freed: freed.clone(),
+            }
+        }));
+        assert_eq!(made.get(), before + new, "each new track gets a new state");
+        if collect {
+            publisher.collect();
+        }
+    }
+    let (mut player, played) = audio.join().unwrap();
+
+    publisher.collect();
+    player.current();
+    publisher.collect();
+    let playing: Vec<usize> = player
+        .current()
+        .into_iter()
+        .flatten()
+        .map(|state| state.take().unwrap().id)
+        .collect();
+    assert_eq!(playing, last);
+    let left: Vec<_> = freed.lock().unwrap().iter().map(|&(id, _)| id).collect();
+    assert!(left.iter().all(|id| !last.contains(id)));
+    assert_eq!(left.len() + last.len(), made.get(), "{left:?} and {last:?}");
+
+    drop(player);
+    drop(publisher);
+    let mut all = freed.lock().unwrap().clone();
+    all.sort_unstable();
+    let expected: Vec<_> = (1..=made.get())
+        .map(|id| (id, played.get(&id).copied().unwrap_or(0)))
+        .collect();
+    assert_eq!(all, expected);
+}
+
+#[cfg(loom)]
+#[test]
+fn every_interleaving_shares_the_states() {
+    loom::model(|| share_states_while_playing(&[2, 1, 2], 3, true));
+}
+
+#[cfg(loom)]
+#[test]
+fn every_interleaving_of_a_burst_shares_the_states() {
+    loom::model(|| share_states_while_playing(&[1, 2, 0, 1], 3, false));
+}
+
+#[cfg(not(loom))]
+#[test]
+fn concurrent_runs_share_the_states() {
+    for _ in 0..200 {
+        share_states_while_playing(&[2, 1, 2, 3, 0, 1, 4, 4, 2, 3], 20, true);
+        share_states_while_playing(&[1, 2, 0, 1, 3, 3, 2, 4], 20, false);
+    }
 }
 
 #[cfg(loom)]
