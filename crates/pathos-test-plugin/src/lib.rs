@@ -1,7 +1,12 @@
 //! A CLAP instrument whose samples a test can compute, and which crashes,
 //! hangs, runs late or fails when a parameter asks for it. It also prints to
-//! the standard output, as some plugins do. It is never shipped.
+//! the standard output, as some plugins do. Its file has a plugin for each
+//! layout of audio ports in [`ports`], and they are the same but for those.
+//! It is never shipped.
 
+pub mod ports;
+
+use std::cell::Cell;
 use std::ffi::CStr;
 use std::fmt::Write as _;
 use std::io::{Read, Write as _};
@@ -9,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
 
 use clack_extensions::audio_ports::{
-    AudioPortFlags, AudioPortInfo, AudioPortInfoWriter, AudioPortType, PluginAudioPorts,
+    AudioPortInfoWriter, AudioPortRescanFlags, HostAudioPorts, PluginAudioPorts,
     PluginAudioPortsImpl,
 };
 use clack_extensions::latency::{HostLatency, PluginLatency, PluginLatencyImpl};
@@ -23,10 +28,13 @@ use clack_extensions::params::{
 };
 use clack_extensions::render::{PluginRender, PluginRenderImpl, RenderMode};
 use clack_extensions::state::{PluginState, PluginStateImpl};
+use clack_plugin::entry::prelude::*;
 use clack_plugin::events::spaces::CoreEventSpace;
 use clack_plugin::prelude::*;
 use clack_plugin::stream::{InputStream, OutputStream};
 use clack_plugin::utils::Cookie;
+
+use crate::ports::{LAYOUTS, Layout, layout};
 
 pub const ID: &str = "pathos.test-plugin";
 pub const NAME: &str = "pathos test plugin";
@@ -44,6 +52,13 @@ pub const FAULT: u32 = 3;
 pub const CALLBACKS: u32 = 4;
 /// 1 when the host said that it renders offline. It cannot be set.
 pub const OFFLINE: u32 = 5;
+/// The layout of the audio ports, as an index of [`LAYOUTS`]. A change takes
+/// effect when the plugin is deactivated, for which it asks.
+pub const PORTS: u32 = 6;
+/// The same, but the change takes effect while the plugin is active, which
+/// CLAP forbids. The plugin asks for its main thread, and tells the host
+/// there.
+pub const PORTS_NOW: u32 = 7;
 
 pub const DEFAULT_GAIN: f64 = 0.5;
 pub const MAX_LATENCY: u32 = 4096;
@@ -74,12 +89,14 @@ pub fn sample(age: u64, rate: u32, key: u8, velocity: f64, gain: f64) -> f32 {
 
 /// Each parameter: its identifier, name, largest value and whether the host
 /// cannot set it. The smallest value is always 0.
-const PARAMETERS: [(u32, &str, f64, bool); 5] = [
+const PARAMETERS: [(u32, &str, f64, bool); 7] = [
     (GAIN, "Gain", 1.0, false),
     (LATENCY, "Latency", MAX_LATENCY as f64, false),
     (FAULT, "Fault", FAULT_HANG_MAIN, false),
     (CALLBACKS, "Callbacks", u32::MAX as f64, true),
     (OFFLINE, "Offline", 1.0, true),
+    (PORTS, "Ports", (LAYOUTS.len() - 1) as f64, false),
+    (PORTS_NOW, "Ports now", (LAYOUTS.len() - 1) as f64, false),
 ];
 
 pub struct TestPlugin;
@@ -90,6 +107,10 @@ pub struct Shared<'a> {
     latency: AtomicU32,
     callbacks: AtomicU32,
     offline: AtomicU32,
+    /// The layout that the main thread changes to.
+    next_layout: AtomicU32,
+    /// Whether the next `on_main_thread` changes the layout.
+    change_now: AtomicBool,
     /// Whether the next `on_main_thread` hangs.
     hang_main: AtomicBool,
     /// The saves that have not let a late block go on.
@@ -112,6 +133,17 @@ impl Shared<'_> {
                 if self.latency.swap(latency, Ordering::Relaxed) != latency {
                     self.host.request_restart();
                 }
+            }
+            PORTS => {
+                let layout = value as u32;
+                if self.next_layout.swap(layout, Ordering::Relaxed) != layout {
+                    self.host.request_restart();
+                }
+            }
+            PORTS_NOW => {
+                self.next_layout.store(value as u32, Ordering::Relaxed);
+                self.change_now.store(true, Ordering::Release);
+                self.host.request_callback();
             }
             FAULT => return Some(value),
             _ => {}
@@ -136,11 +168,41 @@ pub struct MainThread<'a> {
     shared: &'a Shared<'a>,
     /// The latency since the last activation.
     active_latency: AtomicU32,
+    layout: Cell<usize>,
+    is_active: Cell<bool>,
+}
+
+impl MainThread<'_> {
+    fn layout(&self) -> &'static Layout {
+        const { &LAYOUTS }
+            .get(self.layout.get())
+            .unwrap_or(const { &LAYOUTS[0] })
+    }
+
+    /// Changes to the next layout and tells the host, if it is another one.
+    fn change_layout(&self) {
+        let next = self.shared.next_layout.load(Ordering::Relaxed) as usize;
+        if self.layout.replace(next) != next {
+            self.tell_the_host_about_the_ports();
+        }
+    }
+
+    fn tell_the_host_about_the_ports(&self) {
+        let flags = AudioPortRescanFlags::LIST;
+        if let Some(extension) = self.host.shared().get_extension::<HostAudioPorts>()
+            && extension.is_rescan_flag_supported(&self.host, flags)
+        {
+            extension.rescan(&self.host, flags);
+        }
+    }
 }
 
 impl<'a> PluginMainThread<'a, Shared<'a>> for MainThread<'a> {
     fn on_main_thread(&self) {
         self.shared.callbacks.fetch_add(1, Ordering::Relaxed);
+        if self.shared.change_now.swap(false, Ordering::AcqRel) {
+            self.change_layout();
+        }
         if self.shared.hang_main.load(Ordering::Acquire) {
             let _child = std::process::Command::new("sleep").arg("600").spawn();
             eprintln!("{HANGS}");
@@ -167,35 +229,75 @@ impl Plugin for TestPlugin {
     }
 }
 
-impl DefaultPluginFactory for TestPlugin {
-    fn get_descriptor() -> PluginDescriptor {
-        PluginDescriptor::new(ID, NAME)
+/// The file, with a plugin for each layout.
+pub struct TestEntry(PluginFactoryWrapper<Factory>);
+
+impl Entry for TestEntry {
+    fn new(_plugin_path: Option<&CStr>) -> Result<Self, EntryLoadError> {
+        let descriptors = LAYOUTS
+            .iter()
+            .map(|layout| PluginDescriptor::new(layout.id, NAME));
+        Ok(Self(PluginFactoryWrapper::new(Factory(
+            descriptors.collect(),
+        ))))
     }
 
-    fn new_shared(host: HostSharedHandle<'_>) -> Result<Shared<'_>, PluginError> {
-        println!("a plugin prints \u{0} to the standard output");
-        host.request_callback();
-        Ok(Shared {
-            host,
-            gain: AtomicU64::new(DEFAULT_GAIN.to_bits()),
-            latency: AtomicU32::new(0),
-            callbacks: AtomicU32::new(0),
-            offline: AtomicU32::new(0),
-            hang_main: AtomicBool::new(false),
-            saves: Mutex::new(0),
-            saved: Condvar::new(),
-        })
+    fn declare_factories<'a>(&'a self, builder: &mut EntryFactories<'a>) {
+        builder.register_factory(&self.0);
+    }
+}
+
+/// The descriptors, in the order of [`LAYOUTS`].
+struct Factory(Vec<PluginDescriptor>);
+
+impl PluginFactoryImpl for Factory {
+    fn plugin_count(&self) -> u32 {
+        self.0.len() as u32
     }
 
-    fn new_main_thread<'a>(
-        host: HostMainThreadHandle<'a>,
-        shared: &'a Shared<'a>,
-    ) -> Result<MainThread<'a>, PluginError> {
-        Ok(MainThread {
-            host,
-            shared,
-            active_latency: AtomicU32::new(0),
-        })
+    fn plugin_descriptor(&self, index: u32) -> Option<&PluginDescriptor> {
+        self.0.get(index as usize)
+    }
+
+    fn create_plugin<'a>(
+        &'a self,
+        host_info: HostInfo<'a>,
+        plugin_id: &CStr,
+    ) -> Option<PluginInstance<'a>> {
+        let mut descriptors = self.0.iter().enumerate();
+        let (layout, descriptor) =
+            descriptors.find(|(_, descriptor)| descriptor.id() == Some(plugin_id))?;
+        Some(PluginInstance::new::<TestPlugin>(
+            host_info,
+            descriptor,
+            move |host| Ok(new_shared(host, layout)),
+            move |host, shared| {
+                Ok(MainThread {
+                    host,
+                    shared,
+                    active_latency: AtomicU32::new(0),
+                    layout: Cell::new(layout),
+                    is_active: Cell::new(false),
+                })
+            },
+        ))
+    }
+}
+
+fn new_shared(host: HostSharedHandle<'_>, layout: usize) -> Shared<'_> {
+    println!("a plugin prints \u{0} to the standard output");
+    host.request_callback();
+    Shared {
+        host,
+        gain: AtomicU64::new(DEFAULT_GAIN.to_bits()),
+        latency: AtomicU32::new(0),
+        callbacks: AtomicU32::new(0),
+        offline: AtomicU32::new(0),
+        next_layout: AtomicU32::new(layout as u32),
+        change_now: AtomicBool::new(false),
+        hang_main: AtomicBool::new(false),
+        saves: Mutex::new(0),
+        saved: Condvar::new(),
     }
 }
 
@@ -210,6 +312,8 @@ struct Voice {
 pub struct Processor<'a> {
     shared: &'a Shared<'a>,
     rate: u32,
+    /// The layout after the activation.
+    layout: &'static Layout,
     voices: Vec<Voice>,
     /// The frames that are delayed by the latency, as a ring.
     delayed: Vec<[f32; 2]>,
@@ -276,13 +380,27 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, MainThread<'a>> for Processor<'a> 
         {
             extension.changed(&main_thread.host);
         }
+        if let Some(id) = main_thread.layout().becomes {
+            let next = layout(id);
+            shared.next_layout.store(next as u32, Ordering::Relaxed);
+            main_thread.layout.set(next);
+            main_thread.tell_the_host_about_the_ports();
+        }
+        main_thread.is_active.set(true);
         Ok(Self {
             shared,
+            layout: main_thread.layout(),
             rate: config.sample_rate as u32,
             voices: Vec::with_capacity(256),
             delayed: vec![[0.0; 2]; latency as usize],
             position: 0,
         })
+    }
+
+    /// An allowed change of the ports happens here.
+    fn deactivate(self, main_thread: &MainThread<'a>) {
+        main_thread.is_active.set(false);
+        main_thread.change_layout();
     }
 
     fn process(
@@ -293,8 +411,10 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, MainThread<'a>> for Processor<'a> 
     ) -> Result<ProcessStatus, PluginError> {
         println!("a plugin prints while it processes");
         let frames = audio.frames_count() as usize;
+        let main = self.layout.main();
+        let add = ports::check(&mut audio, self.layout);
         let mut port = audio
-            .output_port(0)
+            .output_port(main)
             .ok_or(PluginError::Message("no output"))?;
         let mut channels = port
             .channels()?
@@ -309,7 +429,7 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, MainThread<'a>> for Processor<'a> 
             for index in batch.first_sample()..end.min(frames) {
                 let frame = self.next_frame();
                 for (channel, sample) in channels.iter_mut().zip(frame) {
-                    channel[index] = sample;
+                    channel[index] = sample + add;
                 }
             }
         }
@@ -331,6 +451,8 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, MainThread<'a>> for Processor<'a> 
             Some(FAULT_FAILED) => return Err(PluginError::Message("asked to fail")),
             _ => {}
         }
+        ports::fill_the_others(&mut audio, main)
+            .ok_or(PluginError::Message("a port is not 32-bit"))?;
         Ok(ProcessStatus::Continue)
     }
 
@@ -341,28 +463,24 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, MainThread<'a>> for Processor<'a> 
     }
 }
 
+/// CLAP lets a host read the ports only while the plugin is inactive. While it
+/// is active, it says that it has none.
 impl PluginAudioPortsImpl for MainThread<'_> {
     fn count(&self, is_input: bool) -> u32 {
-        u32::from(!is_input)
+        if self.is_active.get() {
+            return 0;
+        }
+        self.layout().ports(is_input).len() as u32
     }
 
     fn get(&self, index: u32, is_input: bool, writer: &mut AudioPortInfoWriter) {
-        if index == 0 && !is_input {
-            writer.set(&AudioPortInfo {
-                id: ClapId::new(0),
-                name: b"Main",
-                channel_count: 2,
-                flags: AudioPortFlags::IS_MAIN,
-                port_type: Some(AudioPortType::STEREO),
-                in_place_pair: None,
-            });
-        }
+        self.layout().describe(index, is_input, writer);
     }
 }
 
 impl PluginNotePortsImpl for MainThread<'_> {
     fn count(&self, is_input: bool) -> u32 {
-        u32::from(is_input)
+        u32::from(is_input && self.layout().takes_notes)
     }
 
     fn get(&self, index: u32, is_input: bool, writer: &mut NotePortInfoWriter) {
@@ -400,6 +518,8 @@ impl PluginStateImpl for MainThread<'_> {
         output.write_all(&self.shared.gain().to_le_bytes())?;
         let latency = self.shared.latency.load(Ordering::Relaxed);
         output.write_all(&latency.to_le_bytes())?;
+        let layout = self.shared.next_layout.load(Ordering::Relaxed);
+        output.write_all(&layout.to_le_bytes())?;
         let mut saves = self
             .shared
             .saves
@@ -413,11 +533,18 @@ impl PluginStateImpl for MainThread<'_> {
     fn load(&self, input: &mut InputStream) -> Result<(), PluginError> {
         let mut gain = [0; 8];
         let mut latency = [0; 4];
+        let mut layout = [0; 4];
         input.read_exact(&mut gain)?;
         input.read_exact(&mut latency)?;
+        input.read_exact(&mut layout)?;
         self.shared.set(GAIN, f64::from_le_bytes(gain));
         let latency = u32::from_le_bytes(latency).min(MAX_LATENCY);
         self.shared.set(LATENCY, f64::from(latency));
+        self.shared
+            .set(PORTS, f64::from(u32::from_le_bytes(layout)));
+        if !self.is_active.get() {
+            self.change_layout();
+        }
         Ok(())
     }
 }
@@ -455,6 +582,7 @@ impl PluginMainThreadParams for MainThread<'_> {
             FAULT => Some(0.0),
             CALLBACKS => Some(count(&shared.callbacks)),
             OFFLINE => Some(count(&shared.offline)),
+            PORTS | PORTS_NOW => Some(self.layout.get() as f64),
             _ => None,
         }
     }
@@ -491,4 +619,4 @@ impl PluginAudioProcessorParams for Processor<'_> {
     }
 }
 
-clack_export_entry!(SinglePluginEntry<TestPlugin>);
+clack_export_entry!(TestEntry);
