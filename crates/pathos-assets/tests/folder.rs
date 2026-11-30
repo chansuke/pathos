@@ -16,7 +16,7 @@ use std::sync::{Barrier, mpsc};
 use std::thread;
 use std::time::Duration;
 
-use pathos_assets::{Asset, AssetFolder, AssetId, AssetProblem, AssetRef, Channels, ImportError};
+use pathos_assets::{Asset, AssetFolder, AssetProblem, AssetRef, Channels, ImportError};
 use proptest::prelude::*;
 
 /// The assets of a project in a directory of its own, removed when it is
@@ -382,25 +382,18 @@ fn assets_are_stored_and_loaded_at_once() {
     );
 }
 
-/// Every reference of a project is checked, and each asset is in the result
-/// once.
+/// Right references pass, also two to one asset, and change nothing.
 #[test]
-fn check_returns_each_asset_once() {
+fn check_accepts_right_references() {
     let project = Project::new("check");
-    assert_eq!(project.check([]).unwrap(), BTreeMap::new());
+    project.check([]).unwrap();
     assert!(!project.path().exists());
     for asset in [sound(), other_sound()] {
         project.store(&asset).unwrap();
     }
     let references = [sound(), other_sound(), sound()].map(|asset| asset.reference());
     let files = project.files();
-    assert_eq!(
-        project.check(&references).unwrap(),
-        [sound(), other_sound()]
-            .into_iter()
-            .map(|asset| (asset.id(), asset))
-            .collect::<BTreeMap<AssetId, Asset>>()
-    );
+    project.check(&references).unwrap();
     assert_eq!(project.files(), files);
 }
 

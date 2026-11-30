@@ -103,27 +103,29 @@ impl AssetFolder {
             problem,
         };
         let asset = self.read(reference.id).map_err(error)?;
-        compare(reference, &asset).map_err(error)?;
+        compare(reference, &asset.reference()).map_err(error)?;
         Ok(asset)
     }
 
-    /// Every asset that `references` refer to, by its id, or the first
+    /// Checks every asset that `references` refer to, and gives the first
     /// problem with one. An asset that is used more than once is read once,
-    /// and each of its references is checked. Nothing on the disk changes.
+    /// and each of its references is compared with it. It holds one asset at
+    /// a time, since a project can refer to more than fits in memory. Nothing
+    /// on the disk changes.
     pub fn check<'a>(
         &self,
         references: impl IntoIterator<Item = &'a AssetRef>,
-    ) -> Result<BTreeMap<AssetId, Asset>, AssetError> {
-        let mut assets = BTreeMap::new();
+    ) -> Result<(), AssetError> {
+        let mut checked: BTreeMap<AssetId, AssetRef> = BTreeMap::new();
         for reference in references {
             let id = reference.id;
-            if let Some(asset) = assets.get(&id) {
-                compare(reference, asset).map_err(|problem| AssetError { id, problem })?;
+            if let Some(stored) = checked.get(&id) {
+                compare(reference, stored).map_err(|problem| AssetError { id, problem })?;
             } else {
-                assets.insert(id, self.load(reference)?);
+                checked.insert(id, self.load(reference)?.reference());
             }
         }
-        Ok(assets)
+        Ok(())
     }
 
     fn read(&self, id: AssetId) -> Result<Asset, AssetProblem> {
@@ -147,9 +149,8 @@ fn sync_folder(path: &Path) -> io::Result<()> {
     File::open(path)?.sync_all()
 }
 
-/// Checks the numbers of `reference` against an asset that has its id.
-fn compare(reference: &AssetRef, asset: &Asset) -> Result<(), AssetProblem> {
-    let stored = asset.reference();
+/// Checks the numbers of `reference` against those of the asset with its id.
+fn compare(reference: &AssetRef, stored: &AssetRef) -> Result<(), AssetProblem> {
     if reference.frames != stored.frames {
         return Err(AssetProblem::Frames {
             stated: reference.frames,
