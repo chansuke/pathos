@@ -230,19 +230,12 @@ impl Score {
         }
     }
 
-    /// Releases the notes that sound, as at the end of a loop. Their tails
-    /// ring on over the next frames, whichever those are.
-    pub fn release(&self, state: &mut State) {
-        for (track, state) in self.tracks.iter().zip(&mut state.tracks) {
-            track.release(state);
-        }
-    }
-
     /// Writes the frames from `start` on to `out`, and leaves `state`, which
     /// [`new_state`](Self::new_state) of this score made, as it is after
     /// them. Blocks rendered one after another join into the render of the
-    /// whole. Before a frame that does not follow the last one rendered,
-    /// [`reset`](Self::reset) or [`release`](Self::release) the state.
+    /// whole. At a frame that does not follow the last one rendered, as at
+    /// the end of a loop, the notes that sound are released and their tails
+    /// ring on, unless the state was [`reset`](Self::reset).
     pub fn render(&self, state: &mut State, start: u64, out: &mut [Frame]) {
         self.render_song(state, start, out);
         self.add_clicks(start, out);

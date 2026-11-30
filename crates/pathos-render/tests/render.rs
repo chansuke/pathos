@@ -1507,7 +1507,6 @@ proptest! {
         let mut state = score.new_state();
         let mut played = render_blocks(&score, &mut state, 0, end, &mut sizes);
         for _ in 0..PASSES {
-            score.release(&mut state);
             played.extend(render_blocks(&score, &mut state, start, end - start, &mut sizes));
         }
 
@@ -1539,8 +1538,8 @@ proptest! {
 }
 
 /// A note of every pitch starts where another of its pitch stops: the
-/// note-offs come first, and every voice sounds, bit for bit. A release in
-/// the middle then fades out all of them.
+/// note-offs come first, and every voice sounds, bit for bit. A jump from the
+/// middle of one to another frame then fades out all of them.
 #[test]
 fn notes_of_every_pitch_follow_each_other() {
     let notes: Vec<_> = (0..4 * 128)
@@ -1564,7 +1563,6 @@ fn notes_of_every_pitch_follow_each_other() {
     let mut state = score.new_state();
     let mut played = vec![[0.0; 2]; 2500];
     score.render(&mut state, 0, &mut played);
-    score.release(&mut state);
     let mut tail = vec![[0.0; 2]; 100];
     score.render(&mut state, 1100, &mut tail);
     voices[0].truncate(3 * 128);

@@ -204,7 +204,6 @@ impl Engine {
                     if let Some(looped) = &looped
                         && self.position == looped.end
                     {
-                        score.release(state);
                         self.position = looped.start;
                     }
                 }

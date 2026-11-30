@@ -29,6 +29,8 @@ pub(crate) struct TrackState<S = Voices> {
     /// not. Notes of one pitch on one track never overlap, so there is at
     /// most one of each pitch.
     sounding: Vec<Note>,
+    /// The frame after the last one rendered.
+    next: u128,
 }
 
 impl<D: Device> Track<D> {
@@ -36,6 +38,7 @@ impl<D: Device> Track<D> {
         TrackState {
             instrument: self.instrument.new_state(),
             sounding: Vec::with_capacity(usize::from(MAX_PITCH) + 1),
+            next: 0,
         }
     }
 
@@ -45,7 +48,7 @@ impl<D: Device> Track<D> {
     }
 
     /// Sends the note-off of each note that sounds.
-    pub(crate) fn release(&self, state: &mut TrackState<D::State>) {
+    fn release(&self, state: &mut TrackState<D::State>) {
         self.stop_notes(state, u128::MAX);
     }
 
@@ -61,12 +64,18 @@ impl<D: Device> Track<D> {
 
     /// Adds the frames from `frame` on to `out`. It cuts them where notes
     /// start and stop, so that each event falls on the first frame of a run.
+    /// When `frame` does not follow the last one rendered, as at the end of a
+    /// loop, it first releases the notes that sound: their note-offs lie on
+    /// frames that may never come, and their pitches may start again.
     pub(crate) fn add(
         &self,
         state: &mut TrackState<D::State>,
         mut frame: u128,
         mut out: &mut [Frame],
     ) {
+        if frame != state.next {
+            self.release(state);
+        }
         let mut notes = &self.notes[self.notes.partition_point(|note| note.on < frame)..];
         while !out.is_empty() {
             // The note-offs come first, so that a note may start where
@@ -87,6 +96,7 @@ impl<D: Device> Track<D> {
             out = rest;
             frame += count as u128;
         }
+        state.next = frame;
     }
 }
 
@@ -191,16 +201,15 @@ mod tests {
         }
     }
 
-    /// A release sends the note-off of each note that sounds, once, and
-    /// playback can then go on from another frame.
+    /// A frame that does not follow the last one rendered sends the note-off
+    /// of each note that sounds, once, before the notes that start there.
     #[test]
-    fn a_release_stops_the_notes_that_sound() {
+    fn a_jump_releases_the_notes_that_sound() {
         let track = track();
         let mut state = track.new_state();
         track.add(&mut state, 0, &mut [[0.0; 2]; 200]);
         state.instrument.events.clear();
-        track.release(&mut state);
-        track.release(&mut state);
+        track.add(&mut state, 700, &mut []);
         track.add(&mut state, 50, &mut [[0.0; 2]; 60]);
         assert_eq!(
             state.instrument.events,
