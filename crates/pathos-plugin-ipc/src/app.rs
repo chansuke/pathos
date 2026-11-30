@@ -3,8 +3,9 @@
 //!
 //! For playback, [`Host::playback`] gives a [`Playback`] for the audio thread,
 //! and a thread that may wait calls [`Host::check`] regularly. For freezing,
-//! start a host of its own, load the plugin and the state, and take an
-//! [`Offline`] from [`Host::offline`].
+//! start a host of its own, load the plugin and the state, set the parameters
+//! that changed since the state, and take an [`Offline`] from
+//! [`Host::offline`].
 
 use std::ffi::OsString;
 use std::fmt;
@@ -398,6 +399,19 @@ impl Host {
             }
             other => Err(self.unexpected(&other)),
         }
+    }
+
+    /// Sets the parameters with these identifiers all at once. The plugin must
+    /// be loaded and must not have been activated, so that a latency that
+    /// changes with them applies from the first frame. Load a state before.
+    /// If one of them cannot be set, the plugin gets none. A restart does not
+    /// set them again.
+    pub fn set_parameters(
+        &mut self,
+        parameters: &[(u32, f64)],
+        deadline: Deadline,
+    ) -> Result<(), HostError> {
+        self.request_done(&Request::SetParameters(parameters.to_vec()), deadline)
     }
 
     pub fn parameters(&mut self, deadline: Deadline) -> Result<Vec<Parameter>, HostError> {
@@ -1114,10 +1128,11 @@ mod tests {
     #[test]
     fn an_answer_to_another_request_ends_the_host() {
         type Ask = fn(&mut Host) -> Option<HostError>;
-        let asks: [Ask; 6] = [
+        let asks: [Ask; 7] = [
             |host| host.list(Path::new("a"), soon()).err(),
             |host| host.load(Path::new("a"), "a", soon()).err(),
             |host| host.save_state(soon()).err(),
+            |host| host.set_parameters(&[(1, 0.5)], soon()).err(),
             |host| host.parameters(soon()).err(),
             |host| host.latency(soon()).err(),
             |host| host.playback(48_000, 64, soon()).err(),

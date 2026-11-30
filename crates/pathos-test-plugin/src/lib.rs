@@ -59,6 +59,16 @@ pub const PORTS: u32 = 6;
 /// CLAP forbids. The plugin asks for its main thread, and tells the host
 /// there.
 pub const PORTS_NOW: u32 = 7;
+/// How often the host flushed the parameters while the plugin was inactive.
+/// It cannot be set.
+pub const FLUSHES: u32 = 8;
+/// How many parameters the plugin says that it has. It describes only those
+/// that are here.
+pub const PARAMETER_COUNT: u32 = 9;
+/// Their ranges are not valid: the largest value is not a number, or is less
+/// than the smallest one.
+pub const NO_RANGE: u32 = 10;
+pub const REVERSED_RANGE: u32 = 11;
 
 pub const DEFAULT_GAIN: f64 = 0.5;
 pub const MAX_LATENCY: u32 = 4096;
@@ -88,7 +98,7 @@ pub fn sample(age: u64, rate: u32, key: u8, velocity: f64, gain: f64) -> f32 {
 
 /// Each parameter: its identifier, name, largest value and whether the host
 /// cannot set it. The smallest value is always 0.
-const PARAMETERS: [(u32, &str, f64, bool); 7] = [
+const PARAMETERS: [(u32, &str, f64, bool); 11] = [
     (GAIN, "Gain", 1.0, false),
     (LATENCY, "Latency", MAX_LATENCY as f64, false),
     (FAULT, "Fault", FAULT_HANG_MAIN, false),
@@ -96,6 +106,10 @@ const PARAMETERS: [(u32, &str, f64, bool); 7] = [
     (OFFLINE, "Offline", 1.0, true),
     (PORTS, "Ports", (LAYOUTS.len() - 1) as f64, false),
     (PORTS_NOW, "Ports now", (LAYOUTS.len() - 1) as f64, false),
+    (FLUSHES, "Flushes", u32::MAX as f64, true),
+    (PARAMETER_COUNT, "Parameter count", u32::MAX as f64, false),
+    (NO_RANGE, "No range", f64::NAN, false),
+    (REVERSED_RANGE, "Reversed range", -1.0, false),
 ];
 
 pub struct TestPlugin;
@@ -106,6 +120,8 @@ pub struct Shared<'a> {
     latency: AtomicU32,
     callbacks: AtomicU32,
     offline: AtomicU32,
+    flushes: AtomicU32,
+    parameter_count: AtomicU32,
     /// The layout that the main thread changes to.
     next_layout: AtomicU32,
     /// Whether the next `on_main_thread` changes the layout.
@@ -144,6 +160,7 @@ impl Shared<'_> {
                 self.change_now.store(true, Ordering::Release);
                 self.host.request_callback();
             }
+            PARAMETER_COUNT => self.parameter_count.store(value as u32, Ordering::Relaxed),
             FAULT => return Some(value),
             _ => {}
         }
@@ -301,6 +318,8 @@ fn new_shared(host: HostSharedHandle<'_>, layout: usize) -> Shared<'_> {
         latency: AtomicU32::new(0),
         callbacks: AtomicU32::new(0),
         offline: AtomicU32::new(0),
+        flushes: AtomicU32::new(0),
+        parameter_count: AtomicU32::new(PARAMETERS.len() as u32),
         next_layout: AtomicU32::new(layout as u32),
         change_now: AtomicBool::new(false),
         hang_main: AtomicBool::new(false),
@@ -573,7 +592,7 @@ impl PluginStateImpl for MainThread<'_> {
 
 impl PluginMainThreadParams for MainThread<'_> {
     fn count(&self) -> u32 {
-        PARAMETERS.len() as u32
+        self.shared.parameter_count.load(Ordering::Relaxed)
     }
 
     fn get_info(&self, index: u32, info: &mut ParamInfoWriter) {
@@ -604,6 +623,9 @@ impl PluginMainThreadParams for MainThread<'_> {
             FAULT => Some(0.0),
             CALLBACKS => Some(count(&shared.callbacks)),
             OFFLINE => Some(count(&shared.offline)),
+            FLUSHES => Some(count(&shared.flushes)),
+            PARAMETER_COUNT => Some(count(&shared.parameter_count)),
+            NO_RANGE | REVERSED_RANGE => Some(0.0),
             PORTS | PORTS_NOW => Some(self.layout.get() as f64),
             _ => None,
         }
@@ -623,6 +645,7 @@ impl PluginMainThreadParams for MainThread<'_> {
     }
 
     fn flush(&self, input: &InputEvents, _output: &mut OutputEvents) {
+        self.shared.flushes.fetch_add(1, Ordering::Relaxed);
         for event in input {
             if let Some(CoreEventSpace::ParamValue(change)) = event.as_core_event()
                 && let Some(id) = change.param_id()

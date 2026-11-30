@@ -24,6 +24,7 @@ use pathos_plugin_ipc::wait::Waker;
 
 use crate::audio::{AudioThread, Exchange, Form, Stopped};
 use crate::callbacks::{Asked, Callbacks, MainThread, Shared, take};
+use crate::parameters;
 use crate::ports::Layout;
 
 /// How often a plugin may ask for a restart while it is activated, before the
@@ -285,6 +286,19 @@ impl Plugin {
         state
             .load(&self.instance.plugin_handle(), &mut &*saved)
             .map_err(|_| "the plugin could not load the state".to_owned())
+    }
+
+    /// Sets all of the parameters in one flush, or none. CLAP lets the main
+    /// thread flush them only while the plugin is inactive.
+    pub fn set_parameters(&mut self, values: &[(u32, f64)]) -> Result<(), Failure> {
+        let params: PluginParams = self.extension().ok_or("the plugin has no parameters")?;
+        let mut plugin = self
+            .instance
+            .inactive_plugin_handle()
+            .ok_or("the plugin is active, so only a block can set them")?;
+        let events = parameters::events(&params, &plugin, values)?;
+        params.flush(&mut plugin, &events.as_input(), &mut OutputEvents::void());
+        Ok(())
     }
 
     pub fn parameters(&mut self) -> Vec<Parameter> {
