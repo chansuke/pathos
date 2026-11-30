@@ -6,6 +6,7 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
@@ -112,6 +113,23 @@ fn run_mcp(socket: &std::path::Path, messages: &[Value]) -> Vec<Value> {
         .lines()
         .map(|line| serde_json::from_str(line).expect("mcp output line is JSON"))
         .collect()
+}
+
+/// The reply of the `pathos-mcp` program to one message.
+fn run_pathos_mcp(socket: &std::path::Path, message: &Value) -> Value {
+    let mut program = Command::new(env!("CARGO_BIN_EXE_pathos-mcp"))
+        .env("PATHOS_SOCKET", socket)
+        .current_dir("/")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("pathos-mcp starts");
+    let mut input = program.stdin.take().expect("its input is a pipe");
+    writeln!(input, "{message}").expect("it reads the message");
+    drop(input);
+    let output = program.wait_with_output().expect("pathos-mcp ends");
+    assert!(output.status.success());
+    serde_json::from_slice(&output.stdout).expect("it replies with JSON")
 }
 
 #[test]
@@ -309,12 +327,14 @@ fn proposals_and_measurements_use_the_folder_of_the_project() {
                 }
             }
         }
-        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                          "params": {"name": "get_measurements"}});
-        let replies = run_mcp(&socket, &[call]);
+        let measure = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                             "params": {"name": "get_measurements"}});
+        let replies = run_mcp(&socket, std::slice::from_ref(&measure));
         let result = &replies[0]["result"];
         let text = result["content"][0]["text"].as_str().unwrap();
         assert_eq!(result["isError"], !saved, "{text}");
+        let measured = run_pathos_mcp(&socket, &measure);
+        assert_eq!(measured["result"], *result);
         if saved {
             let report: pathos_measure::Report = serde_json::from_str(text).unwrap();
             assert_eq!(report.seconds, 0.1);
