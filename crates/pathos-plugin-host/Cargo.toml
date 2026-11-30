@@ -1,0 +1,20 @@
+[package]
+name = "pathos-plugin-host"
+description = "The process that loads a plugin for pathos (ADR 41)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+clack-extensions = { version = "0.2.0", features = ["audio-ports", "clack-host", "latency", "note-ports", "params", "render", "state", "thread-check"] }
+clack-host = "0.2.0"
+pathos-plugin-ipc = { path = "../pathos-plugin-ipc", version = "0.1.0" }
+
+[dev-dependencies]
+pathos-test-plugin = { path = "../pathos-test-plugin", version = "0.1.0" }
+
+[lints]
+workspace = true

@@ -27,8 +27,8 @@ jobs:
       - name: Build the Lean model
         run: nix develop -c lake -d spec build
       # A pull request mutates only the lines it changes, in the core, the
-      # devices, the agent interface, the editor, the measurements and the
-      # render; the schedule mutates the core, the agent interface and the
+      # devices, the agent interface, the editor, the measurements, the
+      # render and the exchange with the plugin host; the schedule mutates the core, the agent interface and the
       # editor in full (ADR 13).
       - name: Select the mutants
         env:
@@ -51,6 +51,7 @@ jobs:
           editor src/editor.rs
           measure crates/pathos-measure
           render crates/pathos-render
+          plugin-ipc crates/pathos-plugin-ipc
           LIST
           cat "$RUNNER_TEMP/packages.txt"
       - name: Check that the tests catch each mutant
@@ -71,6 +72,11 @@ jobs:
                 ;;
               measure) package=pathos-measure ;;
               render) package=pathos-render ;;
+              plugin-ipc)
+                package=pathos-plugin-ipc
+                # The tests with the real process are in the host's crate.
+                args=(--test-package pathos-plugin-host)
+                ;;
             esac
             [ "$EVENT" = pull_request ] && args+=(--in-diff "$RUNNER_TEMP/$name.diff")
             nix develop -c cargo mutants -p "$package" --test-package "$package" \

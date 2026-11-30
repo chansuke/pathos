@@ -1,0 +1,21 @@
+[package]
+name = "pathos-plugin-ipc"
+description = "The exchange between pathos and the process that hosts a plugin (ADR 41)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+rustix = { version = "1.1", features = ["event", "fs", "mm", "process", "shm"] }
+
+[dev-dependencies]
+proptest = "1"
+
+[target.'cfg(loom)'.dependencies]
+loom = "0.7"
+
+[lints]
+workspace = true
