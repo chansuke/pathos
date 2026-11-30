@@ -88,6 +88,40 @@ pub struct TrackState {
     pub muted: bool,
     pub solo: bool,
     pub pan: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<PluginState>,
+    /// The audio that stands for the plugin, while the track is frozen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freeze: Option<AssetState>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginState {
+    /// `clap`, `vst3` or `au`.
+    pub format: String,
+    pub identifier: String,
+    /// The hash of the state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// The values set since the state.
+    pub parameters: Vec<ParameterState>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParameterState {
+    pub id: u32,
+    /// The bits of a 64-bit float in decimal, as a command writes them. It is
+    /// text, since many readers of JSON round a number this large.
+    pub value: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetState {
+    pub hash: String,
+    pub frames: u32,
+    /// In samples per second.
+    pub rate: u32,
+    pub channels: u8,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,12 +158,33 @@ impl ProjectState {
             tracks: (0..project.track_count())
                 .filter_map(|index| {
                     let track = project.track(index)?;
+                    let plugin = project.plugin(index);
                     Some(TrackState {
                         index,
                         volume: track.volume,
                         muted: track.muted,
                         solo: track.solo,
                         pan: track.pan,
+                        plugin: plugin.map(|plugin| PluginState {
+                            format: plugin.format.to_string(),
+                            identifier: plugin.identifier.to_string(),
+                            state: plugin.state.map(|state| state.to_string()),
+                            parameters: project
+                                .parameters(index)
+                                .map(|parameter| ParameterState {
+                                    id: parameter.id,
+                                    value: parameter.value.to_string(),
+                                })
+                                .collect(),
+                        }),
+                        freeze: plugin
+                            .and_then(|plugin| plugin.freeze)
+                            .map(|asset| AssetState {
+                                hash: asset.hash.to_string(),
+                                frames: asset.frames,
+                                rate: asset.rate,
+                                channels: asset.channels,
+                            }),
                     })
                 })
                 .collect(),
@@ -237,7 +292,9 @@ mod tests {
                 volume: 1000,
                 muted: true,
                 solo: false,
-                pan: 100
+                pan: 100,
+                plugin: None,
+                freeze: None,
             }]
         );
         assert_eq!(
@@ -257,5 +314,44 @@ mod tests {
         );
         assert_eq!(state.tempo.len(), 1);
         assert_eq!((state.next_clip_id, state.edits, state.ppq), (1, 4, 960));
+    }
+    #[test]
+    fn the_state_shows_a_plugin_with_its_parameters_and_freeze() {
+        let hash = "a".repeat(64);
+        let mut document = Document::default();
+        for line in [
+            "add-track",
+            "set-plugin 0 clap org.example.synth",
+            &format!("set-plugin-state 0 {hash}"),
+            "set-plugin-parameter 0 7 18446744073709551615",
+            &format!("freeze-track 0 {hash} 96000 48000 2"),
+        ] {
+            document.edit(line.parse().unwrap()).unwrap();
+        }
+        let state = ProjectState::of(&document);
+        assert_eq!(
+            state.tracks[0].plugin,
+            Some(PluginState {
+                format: "clap".into(),
+                identifier: "org.example.synth".into(),
+                state: Some(hash.clone()),
+                parameters: vec![ParameterState {
+                    id: 7,
+                    value: u64::MAX.to_string(),
+                }],
+            })
+        );
+        assert_eq!(
+            state.tracks[0].freeze,
+            Some(AssetState {
+                hash,
+                frames: 96_000,
+                rate: 48_000,
+                channels: 2,
+            })
+        );
+        let json = serde_json::to_string(&state).unwrap();
+        assert!(json.contains(r#""value":"18446744073709551615""#), "{json}");
+        assert_eq!(serde_json::from_str::<ProjectState>(&json).unwrap(), state);
     }
 }
