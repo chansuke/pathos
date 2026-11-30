@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Read;
 use std::num::NonZeroU32;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
@@ -217,8 +218,14 @@ fn storing_repairs_a_damaged_file() {
     ] {
         fs::write(&file, damaged).unwrap();
         project.load(&sound().reference()).unwrap_err();
+        let mut old = fs::File::open(&file).unwrap();
         project.store(&sound()).unwrap();
         assert_eq!(project.files(), files);
+        // A file that was open before still has the old bytes, so the new
+        // ones were not written over them.
+        let mut bytes = Vec::new();
+        old.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, damaged);
     }
 }
 
