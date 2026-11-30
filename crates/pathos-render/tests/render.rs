@@ -1537,6 +1537,31 @@ proptest! {
     }
 }
 
+/// The tracks of a score, each rendered with a state of its own, add up to
+/// its render, bit for bit, as playback adds them up (ADR 39).
+#[test]
+fn the_tracks_add_up_to_the_render() {
+    let note = |track, start, pitch| NoteSpec {
+        track,
+        start,
+        length: 480,
+        pitch,
+        velocity: 100,
+    };
+    let project = project(&[note(0, 0, 60), note(0, 100, 64), note(1, 50, 67)]);
+    let rate = NonZeroU32::new(8000).unwrap();
+    let score = Score::new(&project, rate);
+    assert_eq!(score.tracks().len() as u64, project.track_count());
+    let mut out = vec![[0.0; 2]; 3000];
+    for track in score.tracks() {
+        let mut state = track.new_state();
+        track.add(&mut state, 0, &mut out[..1000]);
+        track.add(&mut state, 1000, &mut out[1000..]);
+    }
+    assert!(out.iter().any(|frame| *frame != [0.0; 2]));
+    assert_eq!(bits(&out), bits(&render(&project, rate, 3000)));
+}
+
 /// A note of every pitch starts where another of its pitch stops: the
 /// note-offs come first, and every voice sounds, bit for bit. A jump from the
 /// middle of one to another frame then fades out all of them.
