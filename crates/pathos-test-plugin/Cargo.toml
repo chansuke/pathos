@@ -1,0 +1,20 @@
+[package]
+name = "pathos-test-plugin"
+description = "A CLAP instrument for the tests of pathos-plugin-host, which is never shipped (ADR 41)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+# The host loads the cdylib. The tests use the rlib for the samples to expect.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+clack-extensions = { version = "0.2.0", features = ["audio-ports", "clack-plugin", "latency", "note-ports", "params", "render", "state"] }
+clack-plugin = "0.2.0"
+
+[lints]
+workspace = true
