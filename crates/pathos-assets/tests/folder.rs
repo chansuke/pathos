@@ -10,13 +10,16 @@ use std::fs;
 use std::io::{self, Read};
 use std::num::NonZeroU32;
 use std::ops::Deref;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Barrier, mpsc};
 use std::thread;
 use std::time::Duration;
 
-use pathos_assets::{Asset, AssetFolder, AssetProblem, AssetRef, Channels, ImportError};
+use pathos_assets::{
+    Asset, AssetFolder, AssetProblem, AssetRef, Channels, ImportError, MAX_STATE_BYTES,
+    PluginState, StateProblem,
+};
 use proptest::prelude::*;
 
 /// The assets of a project in a directory of its own, removed when it is
@@ -501,4 +504,115 @@ fn check_compares_every_reference() {
         }
     ));
     assert_eq!(error.id, sound().id());
+}
+
+fn state(bytes: &[u8]) -> PluginState {
+    PluginState::new(bytes.to_vec()).unwrap()
+}
+
+/// A state is in a file of its own with its bytes, beside the assets, and
+/// comes back as it was. Storing it again keeps the file.
+#[test]
+fn a_stored_state_loads_as_it_was() {
+    let project = Project::new("states");
+    let mut largest = vec![3; MAX_STATE_BYTES];
+    largest[MAX_STATE_BYTES - 1] = 4;
+    for bytes in [&b""[..], b"state", &largest] {
+        let state = state(bytes);
+        project.store_state(&state).unwrap();
+        assert_eq!(project.load_state(state.id()).unwrap(), state);
+        let file = project.state_file(state.id());
+        assert_eq!(file, project.path().join(format!("{}.state", state.id())));
+        assert!(fs::read(&file).unwrap() == bytes);
+        let written = fs::metadata(&file).unwrap().ino();
+        project.store_state(&state).unwrap();
+        assert_eq!(fs::metadata(&file).unwrap().ino(), written);
+    }
+    assert_eq!(project.files().len(), 3);
+}
+
+/// Each problem with a state names it and says what is wrong. Storing the
+/// state repairs its file, except one that cannot be read.
+#[test]
+fn a_problem_with_a_state_names_it() {
+    let project = Project::new("state-problems");
+    let state = state(b"state");
+    let problem = || {
+        let error = project.load_state(state.id()).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("plugin state {}: {}", state.id(), error.problem)
+        );
+        error.problem
+    };
+    let missing = problem();
+    assert!(matches!(missing, StateProblem::Missing));
+    assert_eq!(missing.to_string(), "its file is missing");
+
+    project.store_state(&state).unwrap();
+    let file = project.state_file(state.id());
+    for changed in [&b"statf"[..], b"stat", b"state\0", b""] {
+        fs::write(&file, changed).unwrap();
+        let changed = problem();
+        assert!(matches!(changed, StateProblem::Changed));
+        assert_eq!(changed.to_string(), "its file holds another state");
+        project.store_state(&state).unwrap();
+        assert_eq!(project.load_state(state.id()).unwrap(), state);
+    }
+
+    // A file without blocks on the disk, so nothing that large is written.
+    for bytes in [MAX_STATE_BYTES as u64 + 1, 1 << 40] {
+        fs::File::create(&file).unwrap().set_len(bytes).unwrap();
+        let large = problem();
+        assert!(matches!(large, StateProblem::TooLarge));
+        assert_eq!(large.to_string(), "its file has more than 64 MiB");
+    }
+    project.store_state(&state).unwrap();
+    assert_eq!(project.files().len(), 1);
+    assert_eq!(project.load_state(state.id()).unwrap(), state);
+
+    fs::remove_file(&file).unwrap();
+    fs::create_dir_all(file.join("kept")).unwrap();
+    let stored = project.store_state(&state).unwrap_err();
+    let unreadable = problem();
+    assert!(matches!(unreadable, StateProblem::Unreadable(_)));
+    assert_eq!(
+        unreadable.to_string(),
+        format!("its file cannot be read: {stored}")
+    );
+    assert!(file.join("kept").is_dir());
+}
+
+/// A state whose file cannot be opened is not taken for a missing one.
+#[test]
+fn a_state_without_read_access_is_unreadable() {
+    let project = Project::new("state-access");
+    let state = state(b"state");
+    project.store_state(&state).unwrap();
+    let file = project.state_file(state.id());
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+    let error = project.load_state(state.id()).unwrap_err();
+    assert!(matches!(error.problem, StateProblem::Unreadable(_)));
+    assert_eq!(
+        project.store_state(&state).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+}
+
+/// An asset and a state with the same bytes do not share a name or a file.
+#[test]
+fn an_asset_and_a_state_have_files_of_their_own() {
+    let project = Project::new("both");
+    project.store(&sound()).unwrap();
+    let wav = fs::read(project.file(sound().id())).unwrap();
+    let state = state(&wav);
+    assert_ne!(state.id().to_bytes(), sound().id().to_bytes());
+    project.store_state(&state).unwrap();
+    assert_eq!(
+        project.files(),
+        BTreeMap::from([
+            (format!("{}.wav", sound().id()), wav.clone()),
+            (format!("{}.state", state.id()), wav),
+        ])
+    );
 }
