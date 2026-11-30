@@ -33,6 +33,12 @@ bottom, and the keys or the latest message at the bottom. Use `Cmd` instead of `
   playback, from -60 dB to +6 dB: green up to -6 dB, yellow up to full scale
   and red past it. A mark on each bar holds its latest peak for two seconds.
 
+- A track with a plugin does not play its notes on the built-in instrument.
+  While it is frozen, it plays its frozen audio, with its volume, pan, mute and
+  solo as for other tracks. Otherwise it is silent, and its header shows
+  `NOT FROZEN` unless it would not be heard anyway. The window cannot set or
+  freeze a plugin; a project file or a proposal of an agent can name one.
+
 ## Playback
 
 - `Space` or the play button plays and stops, and `Home` or the button before
@@ -46,6 +52,13 @@ bottom, and the keys or the latest message at the bottom. Use `Cmd` instead of `
   from the next start of the note, and so is a new note that starts before the
   playhead. Turning the loop or the metronome on or off leaves the notes that
   sound.
+- A note that sounds fades out when its track gets a plugin. Frozen audio
+  starts and stops at once, without a fade, so it can click after a jump, at
+  the end of a loop, and when its track is muted, soloed, frozen or unfrozen.
+- If frozen audio is missing, damaged or at a sample rate too far from that of
+  the audio device, playback stops, the bottom shows the problem, and `Space`
+  tries again. The first playback of audio at another rate than the device's
+  waits for its conversion, about half a second for each minute of it.
 - The top bar shows where the playhead is, as bar, beat and sixteenth, the
   time from the start, and the tempo there.
 - `L` or the `Loop` button loops the selected clip, or every clip when none is
@@ -62,6 +75,13 @@ bottom, and the keys or the latest message at the bottom. Use `Cmd` instead of `
   save.
 - A project file lists the edits that built the project, one per line, so undo
   still works after reopening it.
+- The frozen audio and the plugin states of `song.pathos` are in the folder
+  `song.pathos.assets` beside it, so move and rename both together. Saving
+  under a new name copies what the project needs, also for undo, into the
+  folder of the new file. Nothing is deleted from a folder.
+- A project does not open when something that it needs is missing from the
+  folder or is wrong there, and the message names it. The project that was
+  open stays.
 - Closing the window with unsaved changes asks whether to save them first.
 
 ## Agents
@@ -80,8 +100,10 @@ claude mcp add pathos -- "$PWD/result/bin/pathos-mcp"
   window that is open; only one window at a time answers.
 - To review a mix, ask the agent to. `get_measurements` renders the project
   and measures each track alone and the master: loudness in LUFS, true peak,
-  octave bands and phase correlation, for the whole song and bar by bar. No
-  audio leaves the machine; the agent gets the numbers only.
+  octave bands and phase correlation, for the whole song and bar by bar. They
+  use the audio of frozen tracks and list the tracks that are silent because
+  their plugin is not frozen. No audio leaves the machine; the agent gets the
+  numbers only.
 - A finding of a review points at a track, or the master, and a range of
   bars, which the lanes mark. It may come with commands that address it; one
   without commands can only be dismissed.
@@ -89,6 +111,10 @@ claude mcp add pathos -- "$PWD/result/bin/pathos-mcp"
   and what it changes. `Enter` or `Apply` applies it, and `Escape` or
   `Dismiss` dismisses it. Undo takes its commands back one at a time.
 - A proposal with a rejected command is refused, and the agent is told which.
+- A proposal can name frozen audio or a plugin state only once the project was
+  saved, and only when its folder has it. This is checked again when the
+  proposal is applied. If something is missing then, the message names it, and
+  the proposal stays.
   A proposal goes stale when the project changes before it is applied.
 - The window listens on `$XDG_RUNTIME_DIR/pathos/agent.sock`, or on
   `$PATHOS_SOCKET` when it is set, for the window and `pathos-mcp` alike.
