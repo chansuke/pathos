@@ -380,7 +380,8 @@ fn the_assets_of_a_render_are_those_of_its_frozen_tracks() {
     let folder = scratch.folder("song");
     let mut document = Document::default();
     let project = document.history().present();
-    assert_eq!(load_assets(None, project).unwrap(), Assets::new());
+    let path = scratch.0.join("song");
+    assert_eq!(load_assets(&path, project).unwrap(), Assets::new());
     let lines = ["add-track"; 3].map(String::from).into_iter();
     let plugins = (0..3).map(|track| format!("set-plugin {track} clap synth"));
     let mut edits: Vec<Edit> = lines
@@ -399,13 +400,13 @@ fn the_assets_of_a_render_are_those_of_its_frozen_tracks() {
     }
     let project = document.history().present();
     folder.store(&stereo()).unwrap();
-    let assets = load_assets(Some(&folder), project).unwrap();
+    let assets = load_assets(&path, project).unwrap();
     let stereo = asset_ref(&stereo());
     let audio = load_audio(Some(&folder), &stereo).unwrap();
     assert_eq!(assets, Assets::from([(stereo.hash, audio)]));
     assert!(matches!(
-        load_assets(None, project),
-        Err(FolderError::Unsaved)
+        load_assets(&scratch.0.join("other"), project),
+        Err(FolderError::Asset(_))
     ));
 }
 

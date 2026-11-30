@@ -4105,8 +4105,11 @@ name = "pathos-agent"
 version = "0.1.0"
 dependencies = [
  "futures",
+ "pathos-assets",
  "pathos-core",
+ "pathos-folder",
  "pathos-measure",
+ "pathos-render",
  "serde",
  "serde_json",
 ]

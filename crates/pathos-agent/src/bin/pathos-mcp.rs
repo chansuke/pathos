@@ -11,9 +11,14 @@ use std::process::ExitCode;
 )]
 fn main() -> ExitCode {
     let path = pathos_agent::socket_path(|name| std::env::var_os(name));
-    let served = pathos_agent::mcp::serve(io::stdin().lock(), io::stdout().lock(), |request| {
-        pathos_agent::request(&path, request)
-    });
+    let served = pathos_agent::mcp::serve(
+        io::stdin().lock(),
+        io::stdout().lock(),
+        |request| pathos_agent::request(&path, request),
+        |file, project| {
+            pathos_folder::load_assets(file, project).map_err(|error| error.to_string())
+        },
+    );
     match served {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

@@ -7,6 +7,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use pathos_agent::Folder;
 use pathos_assets::AssetFolder;
 use pathos_core::{Document, Edit, LoadError, ProjectFile, Reference};
 use pathos_folder::FolderError;
@@ -164,6 +165,18 @@ impl Saved {
             .map(Path::to_path_buf)
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_default()
+    }
+}
+
+impl Folder for Saved {
+    /// The path is absolute, since `pathos-mcp` runs in another directory.
+    fn project(&self) -> Option<PathBuf> {
+        let path = self.path().filter(|_| self.exists)?;
+        std::path::absolute(path).ok()
+    }
+
+    fn check(&self, references: &[Reference]) -> Result<(), String> {
+        pathos_folder::check(self.folder().as_ref(), references).map_err(|error| error.to_string())
     }
 }
 
@@ -625,5 +638,19 @@ mod tests {
         assert_eq!(saved.folder(), AssetFolder::beside(&path));
         assert_eq!(Saved::new(path.clone(), &document).folder(), saved.folder());
         assert!(!saved.folder().unwrap().path().exists());
+    }
+
+    /// `pathos-mcp` gets an absolute path, also for a file that was opened
+    /// with a relative one.
+    #[test]
+    fn an_agent_gets_the_absolute_path_of_a_project_on_the_disk() {
+        let document = Document::default();
+        let relative = PathBuf::from("song.pathos");
+        assert_eq!(Saved::default().project(), None);
+        assert_eq!(Saved::planned(relative.clone(), &document).project(), None);
+        assert_eq!(
+            Saved::new(relative, &document).project(),
+            Some(std::env::current_dir().unwrap().join("song.pathos"))
+        );
     }
 }

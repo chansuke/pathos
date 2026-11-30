@@ -26,7 +26,12 @@ const CRATES: &[(&str, &[&str])] = &[
     ("pathos-measure", &["pathos-core", "pathos-render"]),
     ("pathos-playback", &["pathos-core", "pathos-render"]),
     ("pathos-reaper", &["pathos-core", "pathos-render"]),
-    ("pathos-agent", &["pathos-core", "pathos-measure"]),
+    // Only `pathos-mcp` uses the folder, and passes what it reads in. The
+    // window passes its check in.
+    (
+        "pathos-agent",
+        &["pathos-core", "pathos-folder", "pathos-measure"],
+    ),
     (
         "pathos",
         &[

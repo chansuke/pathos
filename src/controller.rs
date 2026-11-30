@@ -203,13 +203,21 @@ impl Controller {
     }
 
     /// Applies the shown proposal to the document (ADR 35) and returns whether
-    /// the project changed.
+    /// the project changed. Records a failure notice when the folder no
+    /// longer has what it refers to.
     pub fn apply_proposal(&mut self) -> bool {
-        if self.editor.apply_proposal(&mut self.proposals) {
-            self.notice = None;
-            true
-        } else {
-            false
+        let applied = self.editor.apply_proposal(&mut self.proposals, &self.saved);
+        match applied {
+            Ok(changed) => {
+                if changed {
+                    self.notice = None;
+                }
+                changed
+            }
+            Err(problem) => {
+                self.notice = Some(Notice::Failed(problem));
+                false
+            }
         }
     }
 
@@ -219,7 +227,8 @@ impl Controller {
 
     /// Answers an agent request against the current document.
     pub fn handle_request(&mut self, request: Request) -> Response {
-        self.proposals.handle(self.editor.document(), request)
+        self.proposals
+            .handle(self.editor.document(), &self.saved, request)
     }
 
     /// Loops the selected clip, or every clip, and stops looping when a loop
@@ -897,5 +906,82 @@ mod tests {
         );
         assert_eq!(controller.status(None), Some((expected, true)));
         assert!(controller.snapshot(RATE).is_some());
+    }
+
+    /// An agent can name only what is in the folder of the open project, and
+    /// nothing before the project was saved. What goes missing before the
+    /// user applies the proposal is an error that changes nothing. Once it is
+    /// back, the proposal applies and its audio plays.
+    #[test]
+    fn a_proposal_names_only_what_is_in_the_folder() {
+        let scratch = Scratch::new("proposals");
+        let path = scratch.0.join("song.pathos");
+        let folder = AssetFolder::beside(&path).unwrap();
+        let freezing = Request::Propose {
+            summary: String::new(),
+            commands: vec![Edit::Apply(freeze(0, &recording())).to_string()],
+            anchor: None,
+        };
+        let setting = Request::Propose {
+            summary: String::new(),
+            commands: vec![Edit::Apply(set_state(0, &plugin_state())).to_string()],
+            anchor: None,
+        };
+        let plugged = || Editor::new(document(&["add-track", "set-plugin 0 clap synth"]));
+
+        // The files are there, but the project was never saved.
+        folder.store(&recording()).unwrap();
+        folder.store_state(&plugin_state()).unwrap();
+        let mut unnamed = Controller::default();
+        let mut named = Controller::default();
+        assert!(!named.open_cli_path(path.clone()));
+        for controller in [&mut unnamed, &mut named] {
+            controller.editor = plugged();
+            for request in [&freezing, &setting] {
+                let refused = "save the project first: its assets and plugin states are kept \
+                               beside its file";
+                let response = controller.handle_request(request.clone());
+                assert_eq!(response, Response::error(refused));
+            }
+            let Response::File { path: None, .. } = controller.handle_request(Request::File) else {
+                panic!("a path before the first save");
+            };
+        }
+
+        let mut controller = named;
+        assert!(controller.save_to(path.clone()));
+        let Response::File { path: sent, .. } = controller.handle_request(Request::File) else {
+            panic!("not a file");
+        };
+        assert_eq!(sent.as_deref(), path.to_str());
+        let file = folder.file(recording().id());
+        let aside = scratch.0.join("aside");
+        fs::rename(&file, &aside).unwrap();
+        let missing = format!("asset {}: its file is missing", recording().id());
+        let response = controller.handle_request(freezing.clone());
+        assert_eq!(response, Response::error(&missing));
+        fs::rename(&aside, &file).unwrap();
+        let Response::Proposed { id } = controller.handle_request(freezing) else {
+            panic!("expected Proposed");
+        };
+
+        let mut playback = Playback::new();
+        assert!(!playback.sounds(&mut controller));
+        fs::rename(&file, &aside).unwrap();
+        let before = controller.editor.document().clone();
+        assert!(!controller.apply_proposal());
+        assert_eq!(controller.status(None), Some((missing, true)));
+        assert_eq!(controller.editor.document(), &before);
+        assert_eq!(controller.proposals.status(id), Some(Status::Pending));
+        assert!(!playback.sounds(&mut controller));
+
+        fs::rename(&aside, &file).unwrap();
+        assert!(controller.apply_proposal());
+        assert_eq!(controller.status(None), None);
+        assert_eq!(controller.proposals.status(id), Some(Status::Applied));
+        assert!(playback.sounds(&mut controller));
+        let Response::Proposed { .. } = controller.handle_request(setting) else {
+            panic!("expected Proposed");
+        };
     }
 }

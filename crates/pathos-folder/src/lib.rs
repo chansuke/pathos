@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
 use std::num::NonZeroU32;
+use std::path::Path;
 use std::sync::Arc;
 
 use pathos_assets::{
@@ -184,14 +185,15 @@ pub fn load_audio(
 }
 
 /// The assets that a render of `project` plays: those of its frozen tracks,
-/// heard or not.
-pub fn load_assets(folder: Option<&AssetFolder>, project: &Project) -> Result<Assets, FolderError> {
+/// heard or not, from the folder beside its file at `path`.
+pub fn load_assets(path: &Path, project: &Project) -> Result<Assets, FolderError> {
+    let folder = AssetFolder::beside(path);
     let mut assets = Assets::new();
     for track in 0..project.track_count() {
         if let Some(asset) = project.plugin(track).and_then(|plugin| plugin.freeze)
             && !assets.contains_key(&asset.hash)
         {
-            assets.insert(asset.hash, load_audio(folder, &asset)?);
+            assets.insert(asset.hash, load_audio(folder.as_ref(), &asset)?);
         }
     }
     Ok(assets)
