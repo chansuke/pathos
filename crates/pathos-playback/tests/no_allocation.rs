@@ -8,12 +8,14 @@ use std::cell::Cell;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use pathos_core::{Command, Edit, History, PPQ};
+use pathos_core::{
+    AssetRef, Command, ContentHash, Edit, History, PPQ, PluginFormat, PluginIdentifier,
+};
 use pathos_playback::engine::{Engine, Snapshot, Transport};
 use pathos_playback::handoff::handoff;
 use pathos_playback::output::{buffer_len, fill_device};
 use pathos_playback::state::States;
-use pathos_render::{Assets, Score};
+use pathos_render::{Assets, Audio, AudioCache, AudioError, Samples, Score};
 
 thread_local! {
     static COUNTING: Cell<bool> = const { Cell::new(false) };
@@ -309,4 +311,119 @@ fn an_edit_during_playback_neither_allocates_nor_frees() {
     };
     history.edit(Edit::Apply(tempo)).unwrap();
     assert!(!play(&history, "another tempo"));
+}
+
+/// Edits add, change and remove frozen tracks. The engine takes and retires
+/// the snapshots that share their audio, and the audio is freed only when the
+/// UI thread collects the last snapshot that plays it.
+#[test]
+fn frozen_tracks_that_come_and_go_neither_allocate_nor_free() {
+    let rate = NonZeroU32::new(48_000).unwrap();
+    let (publisher, player) = handoff();
+    let transport = Arc::new(Transport::default());
+    let mut engine = Engine::new(player, transport.clone());
+    let mut states = States::default();
+    let mut cache = AudioCache::default();
+    let mut history = History::default();
+    let edit = |history: &mut History, edit| history.edit(edit).unwrap();
+    let mut out = vec![0.0; 2 * 1000];
+    let mut loaded = Vec::new();
+    transport.play();
+    // Plays a new snapshot and returns whether its last block sounds. The
+    // snapshot that it replaces is retired and not collected.
+    let mut play = |history: &History, loaded: &mut Vec<_>, what: &str| {
+        let load = |asset: &AssetRef| {
+            let samples = match asset.channels {
+                1 => Samples::Mono(vec![[0.5]; asset.frames as usize]),
+                _ => Samples::Stereo(vec![[0.5; 2]; asset.frames as usize]),
+            };
+            let audio = Arc::new(Audio { rate, samples });
+            loaded.push(Arc::downgrade(&audio));
+            Ok::<_, AudioError>(audio)
+        };
+        let score = Score::cached(history.present(), rate, &mut cache, load).unwrap();
+        publisher.collect();
+        publisher.publish(Snapshot::new(score, &mut states));
+        let made = allocations(|| {
+            engine.fill(&mut out[..2 * 256], 2);
+            // A jump to each side of the end of the mono audio.
+            transport.seek(99_000);
+            for _ in 0..3 {
+                engine.fill(&mut out, 2);
+            }
+            transport.seek(0);
+            engine.fill(&mut out, 1);
+            engine.fill(&mut out[..2 * 256], 2);
+        });
+        assert_eq!(made, 0, "{what}");
+        out.iter().any(|&sample| sample != 0.0)
+    };
+    let freeze = |track, digit: u8, frames, channels| {
+        Edit::Apply(Command::FreezeTrack {
+            track,
+            hash: ContentHash::from_bytes([digit; 32]),
+            frames,
+            rate: 48_000,
+            channels,
+        })
+    };
+    for track in 0..2 {
+        edit(&mut history, Edit::Apply(Command::AddTrack));
+        edit(
+            &mut history,
+            Edit::Apply(Command::SetPlugin {
+                track,
+                format: PluginFormat::Au,
+                identifier: PluginIdentifier::new("synth").unwrap(),
+            }),
+        );
+    }
+    assert!(!play(&history, &mut loaded, "unfrozen tracks"));
+    edit(&mut history, freeze(0, 1, 100_000, 1));
+    assert!(play(&history, &mut loaded, "a mono freeze"));
+    edit(&mut history, freeze(1, 2, 200_000, 2));
+    assert!(play(&history, &mut loaded, "a stereo freeze"));
+    for (command, sounds) in [
+        (
+            Command::SetTrackVolume {
+                track: 0,
+                volume: 20,
+            },
+            true,
+        ),
+        (
+            Command::SetTrackSolo {
+                track: 1,
+                solo: true,
+            },
+            true,
+        ),
+        (
+            Command::SetTrackMute {
+                track: 1,
+                muted: true,
+            },
+            false,
+        ),
+    ] {
+        edit(&mut history, Edit::Apply(command));
+        assert_eq!(play(&history, &mut loaded, "gains"), sounds, "{command:?}");
+    }
+    assert_eq!(loaded.len(), 2);
+
+    // The tracks lose their freeze, the first by an edit and the second by
+    // undo.
+    edit(
+        &mut history,
+        Edit::Apply(Command::RemovePlugin { track: 0 }),
+    );
+    play(&history, &mut loaded, "a removed plugin");
+    assert!(loaded[0].upgrade().is_some(), "the retired snapshot has it");
+    for _ in 0..5 {
+        edit(&mut history, Edit::Undo);
+    }
+    assert!(play(&history, &mut loaded, "an undone freeze"));
+    assert!(loaded[1].upgrade().is_some(), "the retired snapshot has it");
+    publisher.collect();
+    assert!(loaded[1].upgrade().is_none());
 }
