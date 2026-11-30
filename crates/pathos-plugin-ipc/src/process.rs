@@ -214,15 +214,19 @@ mod tests {
             child: child.unwrap(),
             ended: None,
         };
-        let pid = WaitId::Pid(process.pid().unwrap());
+        let pid = process.pid().unwrap();
         let options = WaitIdOptions::EXITED
             .union(WaitIdOptions::STOPPED)
             .union(WaitIdOptions::NOWAIT);
         let (sender, receiver) = mpsc::channel();
-        thread::spawn(move || sender.send(waitid(pid, options)).is_ok());
-        let status = receiver.recv_timeout(Duration::from_secs(30));
-        let status = status.expect("it neither exits nor stops").unwrap();
-        (process, status.unwrap())
+        // On macOS a status holds a pointer, so it cannot be sent to another
+        // thread. `NOWAIT` keeps it, so it is read again here.
+        thread::spawn(move || sender.send(waitid(WaitId::Pid(pid), options).is_ok()));
+        let waited = receiver.recv_timeout(Duration::from_secs(30));
+        assert!(waited.expect("it neither exits nor stops"));
+        let options = options.union(WaitIdOptions::NOHANG);
+        let status = waitid(WaitId::Pid(pid), options).unwrap();
+        (process, status.expect("the status is kept"))
     }
 
     #[test]
