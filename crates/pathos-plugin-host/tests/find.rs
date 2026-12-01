@@ -1,5 +1,6 @@
 //! Finding plugins with the real host process (ADR 41). Every search has
-//! folders of its own, which hold only copies of the test plugin.
+//! folders of its own, which hold only copies of the test plugin. The one
+//! that waits for a file that hangs is in `freeze.rs`.
 
 #![expect(
     clippy::unwrap_used,
@@ -15,7 +16,7 @@ use std::time::Duration;
 use pathos_plugins::Cancel;
 use pathos_plugins::find::{PluginSearch, ScanError, System, scan};
 use pathos_test_plugin::ports::{HANGS_ON_LOAD, LAYOUTS};
-use pathos_test_plugin::{CRASH_FILE, HANG_FILE, ID, NAME};
+use pathos_test_plugin::{HANG_FILE, ID, NAME};
 
 use crate::scratch::{Scratch, find, search};
 use crate::watched::Watched;
@@ -69,32 +70,6 @@ fn every_plugin_of_every_file_is_found_and_the_first_file_is_used() {
     let reason = &catalog.problems[0].reason;
     assert!(reason.contains("is not a CLAP plugin"), "{reason}");
     watched.check_that_all_ended();
-}
-
-#[test]
-fn a_file_that_crashes_or_hangs_does_not_stop_the_scan() {
-    let scratch = Scratch::new("faults");
-    let watched = Watched::new("find-faults", || {});
-    let crash = scratch.plugin(CRASH_FILE);
-    let hang = scratch.plugin(HANG_FILE);
-    let good = scratch.plugin("later.clap");
-    let search = search(&watched, vec![scratch.0.clone()]);
-    // The limit of the file that hangs is waited for.
-    let limit = Duration::from_secs(5);
-    let catalog = scan(&search, limit, &Cancel::new().unwrap()).unwrap();
-    watched.check_that_all_ended();
-    assert_eq!(find(&catalog, ID), Some(good));
-    let [crashed, hung] = &catalog.problems[..] else {
-        panic!("{:?}", catalog.problems);
-    };
-    assert_eq!((&crashed.place, &hung.place), (&crash, &hang));
-    assert!(
-        crashed
-            .reason
-            .starts_with("the plugin host ended: signal: 6"),
-        "{crashed}"
-    );
-    assert_eq!(hung.reason, "the plugin host did not answer in time");
 }
 
 #[test]
