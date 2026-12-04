@@ -75,9 +75,13 @@ fn load() -> Host {
     host
 }
 
+/// Activates the plugin for playback. Only a block can then set its
+/// parameters, so a request to set them shows that it is active.
 fn play() -> (Host, Playback) {
     let mut host = load();
     let (playback, _) = host.playback(RATE, BLOCK as u32, soon()).unwrap();
+    let set = host.set_parameters(&[], soon());
+    assert!(matches!(set, Err(HostError::Refused(_))), "{set:?}");
     (host, playback)
 }
 
@@ -109,6 +113,13 @@ fn expected(age: u64, rate: u32, key: u8) -> Frame {
 fn value(host: &mut Host, id: u32) -> f64 {
     let parameters = host.parameters(soon()).unwrap();
     parameters.iter().find(|p| p.id == id).unwrap().value
+}
+
+/// Activates the plugin for freezing, and checks that the plugin is told.
+fn freeze(host: &mut Host, rate: u32, block: usize) -> (Offline, u32) {
+    let activated = host.offline(rate, block as u32, soon()).unwrap();
+    assert_eq!(value(host, OFFLINE), 1.0, "the plugin is told");
+    activated
 }
 
 /// Exchanges a block once the block before it is done.
@@ -192,9 +203,8 @@ fn offline_gives_every_expected_sample_for_all_block_sizes_and_rates() {
     for rate in [44_100, 48_000, 96_000] {
         for block in [1, 37, 128, 1024] {
             let mut host = load();
-            let (mut offline, latency) = host.offline(rate, block as u32, soon()).unwrap();
+            let (mut offline, latency) = freeze(&mut host, rate, block);
             assert_eq!(latency, 0);
-            assert_eq!(value(&mut host, OFFLINE), 1.0, "the plugin is told");
             let events = [
                 on(5, 1, 60),
                 on(700, 2, 72),
@@ -392,7 +402,7 @@ fn a_change_of_latency_restarts_the_plugin_and_is_reported() {
     let state = host.save_state(soon()).unwrap();
     let mut host = load();
     host.load_state(state, soon()).unwrap();
-    let (mut offline, latency) = host.offline(RATE, BLOCK as u32, soon()).unwrap();
+    let (mut offline, latency) = freeze(&mut host, RATE, BLOCK);
     assert_eq!(latency, 64);
     let out = render(&mut offline, &[on(0, 1, 60)], BLOCK, BLOCK);
     assert_eq!((out[63], out[64]), ([0.0; 2], expected(0, RATE, 60)));
@@ -549,7 +559,7 @@ fn offline_gives_an_error_for_a_crash_a_hang_a_cancel_and_a_failure() {
     ];
     for (fault, deadline, cancel, is_expected) in cases {
         let mut host = load();
-        let (mut offline, _) = host.offline(RATE, BLOCK as u32, soon()).unwrap();
+        let (mut offline, _) = freeze(&mut host, RATE, BLOCK);
         let mut out = [[9.0; 2]; BLOCK];
         let mut too_long = [[0.0; 2]; BLOCK + 1];
         let invalid = offline.render(&[], START, &mut too_long, soon(), &goes_on);
