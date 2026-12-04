@@ -227,6 +227,20 @@ fn oversized_request_exceeding_max_request_is_rejected() {
         Response::Project(_)
     ));
 
+    // A request of exactly MAX_REQUEST bytes, newline included, is answered.
+    let mut stream = UnixStream::connect(&path).unwrap();
+    let mut longest = br#"{"request":"project"}"#.to_vec();
+    longest.resize(MAX_REQUEST as usize - 1, b' ');
+    longest.push(b'\n');
+    stream.write_all(&longest).unwrap();
+    stream.shutdown(Shutdown::Write).unwrap();
+    let mut line = String::new();
+    BufReader::new(&stream).read_line(&mut line).unwrap();
+    assert!(matches!(
+        serde_json::from_str(&line).unwrap(),
+        Response::Project(_)
+    ));
+
     request(&path, &Request::Proposal { id: u64::MAX }).unwrap();
     window.join().unwrap();
 }
