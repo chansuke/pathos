@@ -122,13 +122,19 @@ the project says. Without stored values, such a plugin can be frozen.
 Freezing sends one block at a time and waits for each, up to a deadline and
 unless it is cancelled. It gives every frame or an error, and after an error
 it gives nothing more. Each block has the song at its first frame: the
-position in beats and in seconds, and the tempo, which holds for the whole
-block. A beat is a quarter note. The plugin hears that the song plays, and it
-gets the start and the number of the bar, in 4/4 until a project has another
-meter. CLAP holds a position as a signed 64-bit number with 31 bits after the
-binary point, so a position is at least 0 and less than 2^32. The tempo is
-finite and more than 0. Both sides check these values. Playback does not send
-the song yet. This adds only data to the request and no step, so
+position in beats and in seconds, the tempo, and whether the song plays, which
+it always does in a freeze. A block can also have a song as an event at a
+later frame, such as at a change of the tempo or a jump of a loop. It comes
+first at its frame, and a frame has at most one. The host calls the plugin's
+process once for each song, from its frame up to the next one, with that song
+at the first frame of the call, so the block keeps one length. If one call
+fails or the ports change, the whole block fails, also the sound of the calls
+before it. A beat is a quarter note. The plugin gets the start and the number
+of the bar, in 4/4 until a project has another meter. CLAP holds a position
+as a signed 64-bit number with 31 bits after the binary point, so a position
+is at least 0 and less than 2^32. The tempo is finite and more than 0. Both
+sides check these values. Playback can send a song, but the app's playback
+does not send one yet. This adds only data to the request and no step, so
 `tla/PluginBlocks.tla` needs no change. A restart that the plugin asks for
 during playback is done between blocks, and the app is told the new latency;
 during a freeze it is put off.
@@ -344,13 +350,14 @@ reported track.
   is being written, plays a block out of place, waits for the host or loses a
   note-off for good, and a host that has not stopped does every block. The
   loom tests of `pathos-plugin-ipc` check the ring on weak memory, also that
-  a block gets its own song position or none.
+  a block gets its own song position or none, and its own songs as events.
 * With the real host process, tests cancel a host that hangs at its start and
   one whose plugin hangs as it is loaded, and expect that no process is left.
   They check that a refused parameter leaves the plugin unchanged, that a
   latency that is set applies from the first frame, and every field of the
-  song that the plugin gets. A state is kept up to its limit and refused one
-  byte after it.
+  song that the plugin gets, at the first frame of each call. A block that is
+  split into calls sounds the same as one that is not, and a state is kept up
+  to its limit and refused one byte after it.
 * `crates/pathos-plugin-host/tests/no_allocation.rs` covers the audio thread
   while it exchanges blocks with the host.
 * A property test makes random edits and finds that what the app compares
