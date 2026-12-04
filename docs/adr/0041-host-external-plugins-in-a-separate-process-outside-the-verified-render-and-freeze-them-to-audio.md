@@ -58,8 +58,14 @@ talks to it over a socket that the host inherits, since plugins print to the
 standard output. The messages have a version and a largest length, and neither
 process trusts what the other sends. The app ends a host that breaks the
 protocol, does not answer in time, or leaves a block of playback waiting for
-two seconds. A host ends at once when the app does, even while its plugin
-hangs. The app finds the host's program in the folder of its own.
+two seconds. The app can also cancel every wait for a host's messages, also
+while the host starts or its plugin hangs, and between messages that keep
+arriving. This kills the host with its process group, as a timeout does, but
+it is reported as a cancel. A host ends at once when the app does, even while
+its plugin hangs. The app finds the host's program in the folder of its own.
+The app can list the plugins of a file. Each says whether it has CLAP's
+`instrument` feature, and one without a list of features does not. Whether a
+plugin can be loaded does not depend on its features.
 
 The shared memory has no name that another process could open, its size cannot
 change, and each host gets new memory, so an old host cannot reach that of a
@@ -89,12 +95,36 @@ Every block carries its notes and parameter changes at exact frames:
 * A block that the plugin fails to process, or that holds a sample that is not
   finite, is silence and is reported.
 
-Freezing sends one block at a time to a host of its own and waits for each, up
-to a deadline and unless it is cancelled. It gives every frame or an error,
-and after an error it gives nothing more. The plugin is told that it renders
-offline if it has CLAP's render extension, and it is reset before frame 0,
-after its state was loaded. The app drops as many frames from the start as the
-latency that the plugin reports. A restart that the plugin asks for during
+Freezing prepares a host of its own in this order. The host loads the plugin
+and then its state, if there is one. It sets the parameters that changed after
+the state. If the plugin has CLAP's render extension, the host tells it that
+it renders offline. Then it activates the plugin and reads its latency. The
+plugin is reset before frame 0. A plugin that works only in real time, or that
+refuses to render offline, is not frozen, since it could leave out sound that
+it does not have in time.
+
+The parameters are set in one flush on the main thread, since CLAP allows this
+only while the plugin is inactive. In the first block they would be too late:
+a change of latency takes effect only at an activation. Before the flush, the
+host reads the range and the flags of every parameter. It sends the plugin
+nothing if one value is not finite or outside its range, the range is not
+valid, or the plugin does not have the parameter or says that it is read-only,
+which CLAP does not let a host change. A request has at most 16384 values, and
+a plugin with more than a million parameters is refused. The host does not
+compare the values afterwards, since a plugin can round them.
+
+Freezing sends one block at a time and waits for each, up to a deadline and
+unless it is cancelled. It gives every frame or an error, and after an error
+it gives nothing more. Each block has the song at its first frame: the
+position in beats and in seconds, and the tempo, which holds for the whole
+block. A beat is a quarter note. The plugin hears that the song plays, and it
+gets the start and the number of the bar, in 4/4 until a project has another
+meter. CLAP holds a position as a signed 64-bit number with 31 bits after the
+binary point, so a position is at least 0 and less than 2^32. The tempo is
+finite and more than 0. Both sides check these values. Playback does not send
+the song yet. This adds only data to the request and no step, so
+`tla/PluginBlocks.tla` needs no change. The app drops as many frames from the
+start as the latency that the plugin reports. A restart that the plugin asks for during
 playback is done between blocks, and the app is told the new latency; during
 a freeze it is put off.
 
@@ -172,7 +202,13 @@ plugin otherwise.
 * CI checks `tla/PluginBlocks.tla` with TLC: the app never takes a result that
   is being written, plays a block out of place, waits for the host or loses a
   note-off for good, and a host that has not stopped does every block. The
-  loom tests of `pathos-plugin-ipc` check the ring on weak memory.
+  loom tests of `pathos-plugin-ipc` check the ring on weak memory, also that
+  a block gets its own song position or none.
+* With the real host process, tests cancel a host that hangs at its start and
+  one whose plugin hangs as it is loaded, and expect that no process is left.
+  They check that a refused parameter leaves the plugin unchanged, that a
+  latency that is set applies from the first frame, and every field of the
+  song that the plugin gets.
 * `crates/pathos-plugin-host/tests/no_allocation.rs` covers the audio thread
   while it exchanges blocks with the host.
 * Locally, as for ADR 34, REAPER loads the same plugin with the same state

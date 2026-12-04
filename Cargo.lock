@@ -4146,6 +4146,7 @@ dependencies = [
  "clack-host",
  "pathos-plugin-ipc",
  "pathos-test-plugin",
+ "proptest",
 ]
 
 [[package]]

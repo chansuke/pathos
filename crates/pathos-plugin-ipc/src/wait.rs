@@ -43,14 +43,14 @@ fn now() -> Instant {
     Instant::now()
 }
 
-/// Waits until one of `files` is ready for `flags` or is closed, and returns
-/// which one is, the first before the others. Returns `None` at the deadline.
+/// Waits until one of `files` is ready for its flags or is closed, and
+/// returns which one is, the first before the others. Returns `None` at the
+/// deadline.
 pub(crate) fn wait<const N: usize>(
-    files: [BorrowedFd<'_>; N],
-    flags: PollFlags,
+    files: [(BorrowedFd<'_>, PollFlags); N],
     deadline: Deadline,
 ) -> io::Result<Option<usize>> {
-    let mut files = files.map(|file| PollFd::from_borrowed_fd(file, flags));
+    let mut files = files.map(|(file, flags)| PollFd::from_borrowed_fd(file, flags));
     loop {
         let timeout = Timespec::try_from(deadline.left()).map_err(io::Error::other)?;
         match poll(&mut files, Some(&timeout)) {
@@ -141,6 +141,13 @@ impl Cancel {
     pub fn cancel(&self) {
         self.0.1.wake();
     }
+
+    /// Whether it was cancelled. Work that can go on without a wait must ask
+    /// this, as with [`Deadline::has_passed`].
+    pub fn is_cancelled(&self) -> io::Result<bool> {
+        let now = Deadline::after(Duration::ZERO);
+        Ok(wait([(self.as_fd(), PollFlags::IN)], now)?.is_some())
+    }
 }
 
 impl AsFd for Cancel {
@@ -151,6 +158,7 @@ impl AsFd for Cancel {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
     use std::thread;
 
     use super::*;
@@ -158,7 +166,8 @@ mod tests {
     const LONG: Duration = Duration::from_secs(30);
 
     fn readable<const N: usize>(files: [BorrowedFd<'_>; N], limit: Duration) -> Option<usize> {
-        match wait(files, PollFlags::IN, Deadline::after(limit)) {
+        let files = files.map(|file| (file, PollFlags::IN));
+        match wait(files, Deadline::after(limit)) {
             Ok(ready) => ready,
             Err(error) => panic!("{error}"),
         }
@@ -174,12 +183,15 @@ mod tests {
         assert_eq!(readable([sleeper.as_fd()], Duration::ZERO), None);
     }
 
+    /// A sleep waits without a deadline, so the test gives up on it at its
+    /// own deadline instead.
     #[test]
     fn a_waker_wakes_a_thread_that_sleeps() {
         let (sleeper, waker) = pipe().unwrap();
-        let sleeps = thread::spawn(move || sleeper.sleep().unwrap());
+        let (wakes, woke) = mpsc::channel();
+        thread::spawn(move || wakes.send(sleeper.sleep().unwrap()));
         waker.wake();
-        assert!(sleeps.join().unwrap());
+        assert_eq!(woke.recv_timeout(LONG), Ok(true));
     }
 
     #[test]
@@ -189,6 +201,7 @@ mod tests {
         for _ in 0..200_000 {
             waker.wake();
         }
+        assert_eq!(readable([sleeper.as_fd()], Duration::ZERO), Some(0));
         assert!(sleeper.sleep().unwrap());
         assert_eq!(readable([sleeper.as_fd()], Duration::ZERO), Some(0));
     }
@@ -207,10 +220,13 @@ mod tests {
         let cancel = Cancel::new().unwrap();
         let files = || [cancel.as_fd(), sleeper.as_fd()];
         assert_eq!(readable(files(), Duration::ZERO), None);
+        assert!(!cancel.is_cancelled().unwrap());
         let other = cancel.clone();
         let cancels = thread::spawn(move || other.cancel());
         assert_eq!(readable(files(), LONG), Some(0));
         cancels.join().unwrap();
         assert_eq!(readable(files(), LONG), Some(0));
+        assert!(cancel.is_cancelled().unwrap());
+        assert!(cancel.is_cancelled().unwrap(), "asking does not change it");
     }
 }

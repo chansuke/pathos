@@ -9,7 +9,7 @@ use std::os::unix::net::UnixStream;
 use rustix::event::PollFlags;
 
 use crate::message::{BadMessage, Message};
-use crate::wait::{Deadline, set_nonblocking, wait};
+use crate::wait::{Cancel, Deadline, set_nonblocking, wait};
 
 /// How many bytes are read at once.
 const CHUNK: usize = 1 << 16;
@@ -25,6 +25,7 @@ pub enum ChannelError {
     /// The other side closed the channel, which it also does when it exits.
     Closed,
     TimedOut,
+    Cancelled,
     Io(io::Error),
 }
 
@@ -34,6 +35,7 @@ impl fmt::Display for ChannelError {
             Self::NotSent(error) | Self::Bad(error) => error.fmt(f),
             Self::Closed => write!(f, "the other process closed the channel"),
             Self::TimedOut => write!(f, "the other process did not answer in time"),
+            Self::Cancelled => write!(f, "the wait for the other process was cancelled"),
             Self::Io(error) => error.fmt(f),
         }
     }
@@ -55,15 +57,23 @@ impl From<io::Error> for ChannelError {
 #[derive(Debug)]
 pub struct Channel {
     socket: UnixStream,
+    cancel: Option<Cancel>,
     /// What has arrived and is not a whole message.
     received: Vec<u8>,
 }
 
 impl Channel {
     pub fn new(socket: UnixStream) -> io::Result<Self> {
+        Self::cancellable(socket, None)
+    }
+
+    /// The same, but once `cancel` is cancelled, nothing is sent or received
+    /// any more, even if it needs no wait.
+    pub(crate) fn cancellable(socket: UnixStream, cancel: Option<Cancel>) -> io::Result<Self> {
         set_nonblocking(&socket)?;
         Ok(Self {
             socket,
+            cancel,
             received: Vec::new(),
         })
     }
@@ -72,6 +82,7 @@ impl Channel {
         let bytes = message.to_bytes().map_err(ChannelError::NotSent)?;
         let mut left = &bytes[..];
         while !left.is_empty() {
+            self.check_cancel()?;
             match self.socket.write(left) {
                 Ok(count) => left = &left[count..],
                 Err(error) => self.wait_after(error, PollFlags::OUT, deadline)?,
@@ -84,6 +95,9 @@ impl Channel {
     /// message only if one has arrived.
     pub fn receive<M: Message>(&mut self, deadline: Deadline) -> Result<M, ChannelError> {
         loop {
+            // This comes first, also after each read, so that no message is
+            // returned that was sent after the cancel.
+            self.check_cancel()?;
             if let Some((message, used)) =
                 M::from_bytes(&self.received).map_err(ChannelError::Bad)?
             {
@@ -99,6 +113,13 @@ impl Channel {
         }
     }
 
+    fn check_cancel(&self) -> Result<(), ChannelError> {
+        match &self.cancel {
+            Some(cancel) if cancel.is_cancelled()? => Err(ChannelError::Cancelled),
+            _ => Ok(()),
+        }
+    }
+
     /// Waits until the socket is ready again, if that is what `error` says.
     fn wait_after(
         &self,
@@ -108,10 +129,17 @@ impl Channel {
     ) -> Result<(), ChannelError> {
         match error.kind() {
             io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock => {
-                match wait([self.socket.as_fd()], flags, deadline)? {
-                    Some(_) => Ok(()),
-                    None => Err(ChannelError::TimedOut),
-                }
+                let socket = (self.socket.as_fd(), flags);
+                let ready = if let Some(cancel) = &self.cancel {
+                    // A cancel can be read, also in a wait to write.
+                    match wait([(cancel.as_fd(), PollFlags::IN), socket], deadline)? {
+                        Some(0) => return Err(ChannelError::Cancelled),
+                        ready => ready,
+                    }
+                } else {
+                    wait([socket], deadline)?
+                };
+                ready.map(|_| ()).ok_or(ChannelError::TimedOut)
             }
             _ => Err(error.into()),
         }
@@ -196,6 +224,45 @@ mod tests {
         assert!(matches!(sent, Err(ChannelError::TimedOut)), "{sent:?}");
     }
 
+    fn cancellable_pair() -> (Channel, UnixStream, Cancel) {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let cancel = Cancel::new().unwrap();
+        let channel = Channel::cancellable(ours, Some(cancel.clone())).unwrap();
+        (channel, theirs, cancel)
+    }
+
+    #[test]
+    fn a_cancel_stops_what_needs_no_wait() {
+        let (mut app, mut host, cancel) = cancellable_pair();
+        host.write_all(&Reply::Done.to_bytes().unwrap()).unwrap();
+        host.write_all(&Reply::Done.to_bytes().unwrap()).unwrap();
+        assert_eq!(app.receive::<Reply>(late()).unwrap(), Reply::Done);
+        app.send(&Request::Latency, late()).unwrap();
+        cancel.cancel();
+        // The second message has been read from the socket.
+        let received = app.receive::<Reply>(late());
+        assert!(matches!(received, Err(ChannelError::Cancelled)));
+        let sent = app.send(&Request::Latency, late());
+        assert!(matches!(sent, Err(ChannelError::Cancelled)), "{sent:?}");
+    }
+
+    /// The wait itself ends, so a cancel that comes during one is found.
+    #[test]
+    fn a_cancel_wakes_a_wait_to_read_and_a_wait_to_write() {
+        let (mut app, _host, cancel) = cancellable_pair();
+        let full = app.send(&Request::LoadState(vec![0; 8 << 20]), soon());
+        assert!(matches!(full, Err(ChannelError::TimedOut)), "{full:?}");
+        cancel.cancel();
+        for flags in [PollFlags::IN, PollFlags::OUT] {
+            let would_block = io::ErrorKind::WouldBlock.into();
+            let waited = app.wait_after(would_block, flags, late());
+            assert!(
+                matches!(waited, Err(ChannelError::Cancelled)),
+                "{flags:?}: {waited:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_closed_channel_and_bad_bytes_are_errors() {
         let (mut app, host) = pair();
@@ -236,6 +303,7 @@ mod tests {
             (ChannelError::Bad(BadMessage::UnknownKind(99)), "kind 99"),
             (ChannelError::Closed, "closed"),
             (ChannelError::TimedOut, "in time"),
+            (ChannelError::Cancelled, "cancelled"),
             (ChannelError::Io(io::Error::other("no disk")), "no disk"),
         ];
         for (error, part) in texts {

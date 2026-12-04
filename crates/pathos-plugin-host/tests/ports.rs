@@ -16,14 +16,14 @@ use std::time::Duration;
 use pathos_plugin_ipc::app::{
     Host, HostError, HostProgram, Offline, OfflineError, Playback, Played, Status,
 };
-use pathos_plugin_ipc::block::{Event, EventKind, Frame};
+use pathos_plugin_ipc::block::{Event, EventKind, Frame, Transport};
 use pathos_plugin_ipc::ring::Taken;
 use pathos_plugin_ipc::wait::{Cancel, Deadline};
 use pathos_test_plugin::ports::{
-    BECOMES_INPUTS, BECOMES_INPUTS_LATER, EFFECT, INPUTS, LAYOUTS, MAIN_LATER, MONO_MAIN,
-    MOST_CHANNELS, MOST_PORTS, NO_CHANNELS, NO_FLAG, NO_OUTPUT, NOT_DESCRIBED, ONE_INPUT, OUTPUTS,
-    RESTLESS, SURROUND, SURROUND_TYPE, TOO_MANY_CHANNELS, TOO_MANY_INPUTS, TOO_MANY_OUTPUTS,
-    TOO_WIDE, WIDEST, layout,
+    BECOMES_INPUTS, BECOMES_INPUTS_LATER, EFFECT, HANGS_ON_LOAD, INPUTS, LAYOUTS, MAIN_LATER,
+    MONO_MAIN, MOST_CHANNELS, MOST_PORTS, NO_CHANNELS, NO_FLAG, NO_OUTPUT, NOT_DESCRIBED,
+    ONE_INPUT, OUTPUTS, REAL_TIME_ONLY, REFUSES_OFFLINE, RESTLESS, SURROUND, SURROUND_TYPE,
+    TOO_MANY_CHANNELS, TOO_MANY_INPUTS, TOO_MANY_OUTPUTS, TOO_WIDE, WIDEST, layout,
 };
 use pathos_test_plugin::{DEFAULT_GAIN, ID, PORTS, PORTS_NOW, sample};
 
@@ -43,6 +43,16 @@ const SUPPORTED: [&str; 11] = [
     BECOMES_INPUTS,
     BECOMES_INPUTS_LATER,
 ];
+
+/// The start of a song, for tests whose plugin does not use it.
+const START: Transport = Transport {
+    beats: 0.0,
+    seconds: 0.0,
+    tempo: 120.0,
+};
+
+/// Those that another test loads.
+const ELSEWHERE: [&str; 4] = [RESTLESS, REAL_TIME_ONLY, REFUSES_OFFLINE, HANGS_ON_LOAD];
 
 /// Long enough for a busy machine. Only a failure waits for all of it.
 fn soon() -> Deadline {
@@ -97,22 +107,31 @@ fn expected(id: &str, age: usize) -> Frame {
 }
 
 fn render(offline: &mut Offline, events: &[Event], out: &mut [Frame]) -> Result<(), OfflineError> {
-    offline.render(events, out, soon(), &Cancel::new().unwrap())
+    offline.render(events, START, out, soon(), &Cancel::new().unwrap())
 }
 
 /// Exchanges a block once the block before it is done.
 fn exchange(playback: &mut Playback, events: &[Event], frames: usize) -> (Taken, Vec<Frame>) {
-    playback.wait_until_ready(soon()).unwrap();
+    assert!(playback.wait_until_ready(soon()).unwrap(), "not done");
+    send(playback, events, frames)
+}
+
+/// Exchanges a block at once, when no block is due or the one that is due
+/// is done.
+fn send(playback: &mut Playback, events: &[Event], frames: usize) -> (Taken, Vec<Frame>) {
     let mut out = vec![[9.0; 2]; frames];
     match playback.exchange(events, false, &mut out) {
-        Played::Exchanged(exchanged) => (exchanged.taken, out),
+        Played::Exchanged(exchanged) => {
+            assert_eq!(exchanged.sent, Ok(()));
+            (exchanged.taken, out)
+        }
         Played::Ended => panic!("the host has ended"),
     }
 }
 
 /// Checks the note from its start, in three blocks.
 fn check_playback(playback: &mut Playback, id: &str, frames: usize) {
-    exchange(playback, &[on()], frames);
+    send(playback, &[on()], frames);
     for block in 0..3 {
         let (taken, out) = exchange(playback, &[], frames);
         assert_eq!(taken, Taken::Sound, "{id}");
@@ -216,8 +235,9 @@ fn a_plugin_that_is_not_supported_is_refused_with_the_reason() {
         (TOO_MANY_CHANNELS, memory.to_owned()),
         (EFFECT, no_notes.to_owned()),
     ];
-    // Every plugin of the file is supported, refused here, or refused later.
-    assert_eq!(SUPPORTED.len() + cases.len() + 1, LAYOUTS.len());
+    // Every plugin of the file is loaded by a test.
+    let loaded = SUPPORTED.len() + cases.len() + ELSEWHERE.len();
+    assert_eq!(loaded, LAYOUTS.len());
     let mut host = start();
     for (id, expected) in cases {
         match host.load(&plugin(), id, soon()) {
@@ -270,7 +290,7 @@ fn ports_that_change_in_playback_are_read_again_at_a_restart() {
         for id in [MONO_MAIN, INPUTS, MOST_PORTS] {
             let mut host = load(OUTPUTS);
             let (mut playback, _) = host.playback(RATE, 64, soon()).unwrap();
-            exchange(&mut playback, &[change(parameter, id)], 64);
+            send(&mut playback, &[change(parameter, id)], 64);
             assert!(playback.wait_until_ready(soon()).unwrap());
             wait_for_restart(&mut host).unwrap();
             check_playback(&mut playback, id, 64);
@@ -282,7 +302,7 @@ fn ports_that_change_in_playback_are_read_again_at_a_restart() {
 fn ports_that_are_not_supported_after_a_restart_end_the_host() {
     let mut host = load(OUTPUTS);
     let (mut playback, _) = host.playback(RATE, 64, soon()).unwrap();
-    exchange(&mut playback, &[change(PORTS, SURROUND)], 64);
+    send(&mut playback, &[change(PORTS, SURROUND)], 64);
     check_that_it_ends(&mut host);
 }
 

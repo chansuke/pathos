@@ -90,6 +90,50 @@ impl Event {
     }
 }
 
+/// The number of 64-bit words that a transport takes in the shared memory.
+pub(crate) const TRANSPORT_WORDS: usize = 3;
+
+/// Every position is less than this, since CLAP holds one as a signed 64-bit
+/// number with 31 bits after the binary point.
+const POSITIONS_END: f64 = (1u64 << 32) as f64;
+
+/// The song at the first frame of a block, in which it plays. Positions are
+/// from 0 and less than 2 to the power of 32.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Transport {
+    /// The quarter notes since the start of the song.
+    pub beats: f64,
+    /// The seconds since the start of the song.
+    pub seconds: f64,
+    /// The quarter notes per minute, which is finite and more than 0. It
+    /// holds for the whole block.
+    pub tempo: f64,
+}
+
+impl Transport {
+    pub fn is_valid(&self) -> bool {
+        let positions = 0.0..POSITIONS_END;
+        positions.contains(&self.beats)
+            && positions.contains(&self.seconds)
+            && self.tempo.is_finite()
+            && self.tempo > 0.0
+    }
+
+    pub(crate) fn to_words(self) -> [u64; TRANSPORT_WORDS] {
+        [self.beats, self.seconds, self.tempo].map(f64::to_bits)
+    }
+
+    /// The values are not checked; see [`is_valid`](Self::is_valid).
+    pub(crate) fn from_words(words: [u64; TRANSPORT_WORDS]) -> Self {
+        let [beats, seconds, tempo] = words.map(f64::from_bits);
+        Self {
+            beats,
+            seconds,
+            tempo,
+        }
+    }
+}
+
 fn is_note(note: u32, key: u8) -> bool {
     i32::try_from(note).is_ok() && key <= LAST_KEY
 }
@@ -103,7 +147,15 @@ pub fn are_valid(events: &[Event], frames: u32) -> bool {
 
 #[cfg(all(test, not(loom)))]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
+
+    const SONG: Transport = Transport {
+        beats: 1.5,
+        seconds: 0.75,
+        tempo: 120.0,
+    };
 
     fn note_on(note: u32, key: u8, velocity: f64) -> EventKind {
         EventKind::NoteOn {
@@ -156,6 +208,67 @@ mod tests {
         for (value, valid) in [(1e9, true), (f64::INFINITY, false), (f64::NAN, false)] {
             let event = at(0, EventKind::Parameter { id: 1, value });
             assert_eq!(event.is_valid(64), valid, "{value}");
+        }
+    }
+
+    #[test]
+    fn a_transport_is_valid_only_in_its_ranges() {
+        // Not the constant, so that this checks it: 2 to the power of 32.
+        let end = 4_294_967_296f64;
+        for (position, valid) in [
+            (0.0, true),
+            (end.next_down(), true),
+            (end, false),
+            (0f64.next_down(), false),
+            (f64::NAN, false),
+            (f64::INFINITY, false),
+        ] {
+            let beats = Transport {
+                beats: position,
+                ..SONG
+            };
+            let seconds = Transport {
+                seconds: position,
+                ..SONG
+            };
+            assert_eq!(beats.is_valid(), valid, "{beats:?}");
+            assert_eq!(seconds.is_valid(), valid, "{seconds:?}");
+        }
+        for (tempo, valid) in [
+            (0f64.next_up(), true),
+            (f64::MAX, true),
+            (0.0, false),
+            (-120.0, false),
+            (f64::NAN, false),
+            (f64::INFINITY, false),
+        ] {
+            assert_eq!(Transport { tempo, ..SONG }.is_valid(), valid, "{tempo}");
+        }
+    }
+
+    /// The bits of any number, or of one near the end of the positions.
+    fn bits() -> impl Strategy<Value = u64> {
+        prop_oneof![any::<u64>(), (0.0..1e10f64).prop_map(f64::to_bits)]
+    }
+
+    proptest! {
+        #[test]
+        fn words_hold_every_transport(words: [u64; TRANSPORT_WORDS]) {
+            prop_assert_eq!(Transport::from_words(words).to_words(), words);
+        }
+
+        #[test]
+        fn a_valid_transport_has_only_finite_numbers_in_the_range_of_clap(
+            [beats, seconds, tempo] in [bits(), bits(), bits()],
+        ) {
+            let song = Transport::from_words([beats, seconds, tempo]);
+            let fits = |position: f64| {
+                let fixed = (position * (1u64 << 31) as f64).round();
+                position >= 0.0 && fixed < i64::MAX as f64
+            };
+            let valid = fits(song.beats) && fits(song.seconds)
+                && song.tempo > 0.0 && song.tempo < f64::INFINITY;
+            prop_assert_eq!(song.is_valid(), valid);
         }
     }
 

@@ -5,6 +5,7 @@
 //! It is never shipped.
 
 pub mod ports;
+pub mod song;
 
 use std::cell::Cell;
 use std::ffi::CStr;
@@ -34,7 +35,7 @@ use clack_plugin::prelude::*;
 use clack_plugin::stream::{InputStream, OutputStream};
 use clack_plugin::utils::Cookie;
 
-use crate::ports::{LAYOUTS, Layout, layout};
+use crate::ports::{LAYOUTS, Layout, Offline, layout};
 
 pub const ID: &str = "pathos.test-plugin";
 pub const NAME: &str = "pathos test plugin";
@@ -59,6 +60,19 @@ pub const PORTS: u32 = 6;
 /// CLAP forbids. The plugin asks for its main thread, and tells the host
 /// there.
 pub const PORTS_NOW: u32 = 7;
+/// How often the host flushed the parameters while the plugin was inactive.
+/// It cannot be set.
+pub const FLUSHES: u32 = 8;
+/// How many parameters the plugin says that it has. It describes only those
+/// that are here.
+pub const PARAMETER_COUNT: u32 = 9;
+/// Their ranges are not valid: the largest value is not a number, or is less
+/// than the smallest one.
+pub const NO_RANGE: u32 = 10;
+pub const REVERSED_RANGE: u32 = 11;
+/// If it is 1, the left channel of each block starts with the samples from
+/// which [`song::heard`] reads what the host says about the song.
+pub const SONG: u32 = 12;
 
 pub const DEFAULT_GAIN: f64 = 0.5;
 pub const MAX_LATENCY: u32 = 4096;
@@ -73,8 +87,7 @@ pub const FAULT_NOT_FINITE: f64 = 4.0;
 /// Processing the block fails.
 pub const FAULT_FAILED: f64 = 5.0;
 /// The block is done, and the main thread hangs after it. It first starts
-/// another process, which must not outlive the host, and prints [`HANGS`] to
-/// the standard error.
+/// another process and prints [`HANGS`].
 pub const FAULT_HANG_MAIN: f64 = 6.0;
 pub const HANGS: &str = "the main thread hangs";
 
@@ -89,7 +102,7 @@ pub fn sample(age: u64, rate: u32, key: u8, velocity: f64, gain: f64) -> f32 {
 
 /// Each parameter: its identifier, name, largest value and whether the host
 /// cannot set it. The smallest value is always 0.
-const PARAMETERS: [(u32, &str, f64, bool); 7] = [
+const PARAMETERS: [(u32, &str, f64, bool); 12] = [
     (GAIN, "Gain", 1.0, false),
     (LATENCY, "Latency", MAX_LATENCY as f64, false),
     (FAULT, "Fault", FAULT_HANG_MAIN, false),
@@ -97,6 +110,11 @@ const PARAMETERS: [(u32, &str, f64, bool); 7] = [
     (OFFLINE, "Offline", 1.0, true),
     (PORTS, "Ports", (LAYOUTS.len() - 1) as f64, false),
     (PORTS_NOW, "Ports now", (LAYOUTS.len() - 1) as f64, false),
+    (FLUSHES, "Flushes", u32::MAX as f64, true),
+    (PARAMETER_COUNT, "Parameter count", u32::MAX as f64, false),
+    (NO_RANGE, "No range", f64::NAN, false),
+    (REVERSED_RANGE, "Reversed range", -1.0, false),
+    (SONG, "Song", 1.0, false),
 ];
 
 pub struct TestPlugin;
@@ -107,6 +125,9 @@ pub struct Shared<'a> {
     latency: AtomicU32,
     callbacks: AtomicU32,
     offline: AtomicU32,
+    flushes: AtomicU32,
+    parameter_count: AtomicU32,
+    plays_song: AtomicBool,
     /// The layout that the main thread changes to.
     next_layout: AtomicU32,
     /// Whether the next `on_main_thread` changes the layout.
@@ -145,6 +166,8 @@ impl Shared<'_> {
                 self.change_now.store(true, Ordering::Release);
                 self.host.request_callback();
             }
+            PARAMETER_COUNT => self.parameter_count.store(value as u32, Ordering::Relaxed),
+            SONG => self.plays_song.store(value == 1.0, Ordering::Relaxed),
             FAULT => return Some(value),
             _ => {}
         }
@@ -197,6 +220,16 @@ impl MainThread<'_> {
     }
 }
 
+/// Hangs after it has started another process, which must not outlive the
+/// host, and has printed [`HANGS`] to the standard error.
+fn hang_main() -> ! {
+    let _child = std::process::Command::new("sleep").arg("600").spawn();
+    eprintln!("{HANGS}");
+    loop {
+        std::thread::park();
+    }
+}
+
 impl<'a> PluginMainThread<'a, Shared<'a>> for MainThread<'a> {
     fn on_main_thread(&self) {
         self.shared.callbacks.fetch_add(1, Ordering::Relaxed);
@@ -204,11 +237,7 @@ impl<'a> PluginMainThread<'a, Shared<'a>> for MainThread<'a> {
             self.change_layout();
         }
         if self.shared.hang_main.load(Ordering::Acquire) {
-            let _child = std::process::Command::new("sleep").arg("600").spawn();
-            eprintln!("{HANGS}");
-            loop {
-                std::thread::park();
-            }
+            hang_main();
         }
     }
 }
@@ -234,9 +263,7 @@ pub struct TestEntry(PluginFactoryWrapper<Factory>);
 
 impl Entry for TestEntry {
     fn new(_plugin_path: Option<&CStr>) -> Result<Self, EntryLoadError> {
-        let descriptors = LAYOUTS
-            .iter()
-            .map(|layout| PluginDescriptor::new(layout.id, NAME));
+        let descriptors = const { &LAYOUTS }.iter().map(descriptor);
         Ok(Self(PluginFactoryWrapper::new(Factory(
             descriptors.collect(),
         ))))
@@ -247,8 +274,23 @@ impl Entry for TestEntry {
     }
 }
 
+/// It lives as long as the process, as the file does.
+fn descriptor(layout: &Layout) -> &'static PluginDescriptor {
+    let features = layout.features.unwrap_or_default().iter().copied();
+    let descriptor = PluginDescriptor::new(layout.id, NAME).with_features(features);
+    let descriptor: &PluginDescriptor = Box::leak(Box::new(descriptor));
+    if layout.features.is_some() {
+        return descriptor;
+    }
+    let mut raw = *descriptor.as_raw();
+    raw.features = std::ptr::null();
+    // SAFETY: the list of features may be null. All other fields are those of
+    // a descriptor that is never freed, and neither is this one.
+    unsafe { PluginDescriptor::from_raw(Box::leak(Box::new(raw))) }
+}
+
 /// The descriptors, in the order of [`LAYOUTS`].
-struct Factory(Vec<PluginDescriptor>);
+struct Factory(Vec<&'static PluginDescriptor>);
 
 impl PluginFactoryImpl for Factory {
     fn plugin_count(&self) -> u32 {
@@ -256,7 +298,7 @@ impl PluginFactoryImpl for Factory {
     }
 
     fn plugin_descriptor(&self, index: u32) -> Option<&PluginDescriptor> {
-        self.0.get(index as usize)
+        self.0.get(index as usize).copied()
     }
 
     fn create_plugin<'a>(
@@ -267,6 +309,9 @@ impl PluginFactoryImpl for Factory {
         let mut descriptors = self.0.iter().enumerate();
         let (layout, descriptor) =
             descriptors.find(|(_, descriptor)| descriptor.id() == Some(plugin_id))?;
+        if LAYOUTS.get(layout).is_some_and(|layout| layout.hangs) {
+            hang_main();
+        }
         Some(PluginInstance::new::<TestPlugin>(
             host_info,
             descriptor,
@@ -293,6 +338,9 @@ fn new_shared(host: HostSharedHandle<'_>, layout: usize) -> Shared<'_> {
         latency: AtomicU32::new(0),
         callbacks: AtomicU32::new(0),
         offline: AtomicU32::new(0),
+        flushes: AtomicU32::new(0),
+        parameter_count: AtomicU32::new(PARAMETERS.len() as u32),
+        plays_song: AtomicBool::new(false),
         next_layout: AtomicU32::new(layout as u32),
         change_now: AtomicBool::new(false),
         hang_main: AtomicBool::new(false),
@@ -443,6 +491,14 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, MainThread<'a>> for Processor<'a> 
                 }
             }
         }
+        if self.shared.plays_song.load(Ordering::Relaxed)
+            && let Some(left) = channels.iter_mut().next()
+        {
+            let samples = song::samples(song::words(process.transport));
+            for (place, sample) in left.iter_mut().zip(samples) {
+                *place = sample;
+            }
+        }
         match fault {
             Some(FAULT_CRASH) => std::process::abort(),
             Some(FAULT_HANG) => loop {
@@ -514,10 +570,13 @@ impl PluginLatencyImpl for MainThread<'_> {
 
 impl PluginRenderImpl for MainThread<'_> {
     fn has_hard_realtime_requirement(&self) -> bool {
-        false
+        self.layout().offline == Offline::RealTimeOnly
     }
 
     fn set(&self, mode: RenderMode) -> Result<(), PluginError> {
+        if mode == RenderMode::Offline && self.layout().offline != Offline::Works {
+            return Err(PluginError::Message("asked to refuse"));
+        }
         let offline = u32::from(mode == RenderMode::Offline);
         self.shared.offline.store(offline, Ordering::Relaxed);
         Ok(())
@@ -562,7 +621,7 @@ impl PluginStateImpl for MainThread<'_> {
 
 impl PluginMainThreadParams for MainThread<'_> {
     fn count(&self) -> u32 {
-        PARAMETERS.len() as u32
+        self.shared.parameter_count.load(Ordering::Relaxed)
     }
 
     fn get_info(&self, index: u32, info: &mut ParamInfoWriter) {
@@ -593,6 +652,12 @@ impl PluginMainThreadParams for MainThread<'_> {
             FAULT => Some(0.0),
             CALLBACKS => Some(count(&shared.callbacks)),
             OFFLINE => Some(count(&shared.offline)),
+            FLUSHES => Some(count(&shared.flushes)),
+            PARAMETER_COUNT => Some(count(&shared.parameter_count)),
+            SONG => Some(f64::from(u8::from(
+                shared.plays_song.load(Ordering::Relaxed),
+            ))),
+            NO_RANGE | REVERSED_RANGE => Some(0.0),
             PORTS | PORTS_NOW => Some(self.layout.get() as f64),
             _ => None,
         }
@@ -612,6 +677,7 @@ impl PluginMainThreadParams for MainThread<'_> {
     }
 
     fn flush(&self, input: &InputEvents, _output: &mut OutputEvents) {
+        self.shared.flushes.fetch_add(1, Ordering::Relaxed);
         for event in input {
             if let Some(CoreEventSpace::ParamValue(change)) = event.as_core_event()
                 && let Some(id) = change.param_id()
