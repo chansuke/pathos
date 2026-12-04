@@ -67,11 +67,19 @@ fn check<T>(result: Result<T, HostError>, closed: &Receiver<()>) {
     closed.recv_timeout(LIMIT).expect("a process still runs");
 }
 
+/// The start runs on another thread, so that the test ends at its deadline
+/// even if the start never looks at the deadline.
 #[test]
 fn a_cancel_ends_a_host_that_hangs_at_its_start() {
     let cancel = Cancel::new().unwrap();
     let (program, closed) = program("start", "", &cancel);
-    check(Host::start_cancellable(program, cancel, soon()), &closed);
+    let (ends, ended) = mpsc::channel();
+    thread::spawn(move || {
+        let started = Host::start_cancellable(program, cancel, soon());
+        ends.send(started.map(|_| ()))
+    });
+    let started = ended.recv_timeout(LIMIT).expect("the start did not end");
+    check(started, &closed);
 }
 
 #[test]
