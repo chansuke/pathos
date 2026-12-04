@@ -45,7 +45,8 @@ and `src/editor.rs` in full. It fails when a mutant is missed or times out and
 lists the missed mutants in the job summary. The mutants are tested in shards
 that run side by side, four on a pull request and eight on the schedule: each
 shard selects the same mutants with `cargo mutants --shard`, and a job named
-`mutants` passes when every shard has passed.
+`mutants` passes when every shard has passed. A pull request that changes none
+of these paths starts no shard.
 
 A missed mutant is a gap in the tests, to be closed with a test or a better
 generator. It is excluded in `.cargo/mutants.toml` only when no test can catch
