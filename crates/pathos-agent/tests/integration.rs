@@ -4,9 +4,10 @@
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::Shutdown;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
@@ -384,4 +385,73 @@ fn symlink_parent_directory_is_refused() {
         Listener::bind(&link.join("agent.sock")),
         Err(BindError::NotPrivate(_))
     ));
+}
+
+#[test]
+fn each_bind_error_tells_why_the_window_cannot_listen() {
+    let temp = TempDir::new("bind-errors");
+    let path = temp.socket();
+    let listener = Listener::bind(&path).unwrap();
+    let in_use = Listener::bind(&path).unwrap_err();
+    assert!(matches!(in_use, BindError::InUse));
+    assert_eq!(in_use.to_string(), "another window answers agents");
+    drop(listener);
+
+    let open = temp.0.join("open");
+    fs::DirBuilder::new().mode(0o755).create(&open).unwrap();
+    fs::set_permissions(&open, fs::Permissions::from_mode(0o755)).unwrap();
+    let not_private = Listener::bind(&open.join("agent.sock")).unwrap_err();
+    assert!(matches!(not_private, BindError::NotPrivate(_)));
+    assert_eq!(
+        not_private.to_string(),
+        format!("{} is open to other users", open.display())
+    );
+
+    // The directory of the socket cannot be made in a parent the user may
+    // not write to, and the window says so.
+    let locked = temp.0.join("locked");
+    fs::DirBuilder::new().mode(0o500).create(&locked).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
+    let denied = Listener::bind(&locked.join("pathos").join("agent.sock")).unwrap_err();
+    let BindError::Io(error) = &denied else {
+        panic!("not an I/O error: {denied:?}");
+    };
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(denied.to_string(), error.to_string());
+}
+
+#[test]
+fn pathos_mcp_relays_an_agent_to_the_window_named_by_pathos_socket() {
+    let temp = TempDir::new("pathos-mcp");
+    let path = temp.socket();
+    let listener = Listener::bind(&path).unwrap();
+    let window = spawn_window(listener, document(&["add-track"]));
+
+    let mut mcp = Command::new(env!("CARGO_BIN_EXE_pathos-mcp"))
+        .env("PATHOS_SOCKET", &path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                      "params": {"name": "get_project", "arguments": {}}});
+    // Dropping standard input ends the session once the call is answered.
+    mcp.stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{call}\n").as_bytes())
+        .unwrap();
+    let output = mcp.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(reply["id"], 1);
+    assert_eq!(reply["result"]["isError"], false);
+    let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+    let Response::Project(state) = serde_json::from_str(text).unwrap() else {
+        panic!("not a project: {text}");
+    };
+    assert_eq!(state.tracks.len(), 1);
+
+    request(&path, &Request::Proposal { id: u64::MAX }).unwrap();
+    window.join().unwrap();
 }
