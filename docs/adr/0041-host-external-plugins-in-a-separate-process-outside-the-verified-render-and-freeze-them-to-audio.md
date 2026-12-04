@@ -233,7 +233,9 @@ The model treats the identifier, the hash and the values as tokens: it
 specifies that they are kept, undone and saved, not what they sound like.
 
 A state has at most 64 MiB, the largest body of a message of the plugin host,
-and can be empty. Its hash is the SHA-256 of these bytes: `pathos-state-v1` in
+and can be empty. The host keeps no more while the plugin writes it: a write
+that passes the limit fails, and so does the state, even if the plugin then
+says that it saved it. Its hash is the SHA-256 of these bytes: `pathos-state-v1` in
 ASCII and a zero byte, the number of bytes of the state as a little-endian
 64-bit number, and the bytes of the state. The file holds the bytes as they
 are and is named by the hash, with the extension `state`, in the folder of
@@ -347,7 +349,8 @@ reported track.
   one whose plugin hangs as it is loaded, and expect that no process is left.
   They check that a refused parameter leaves the plugin unchanged, that a
   latency that is set applies from the first frame, and every field of the
-  song that the plugin gets.
+  song that the plugin gets. A state is kept up to its limit and refused one
+  byte after it.
 * `crates/pathos-plugin-host/tests/no_allocation.rs` covers the audio thread
   while it exchanges blocks with the host.
 * A property test makes random edits and finds that what the app compares
