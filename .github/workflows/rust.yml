@@ -9,9 +9,7 @@ permissions:
   contents: read
 
 jobs:
-  # Formatting, clippy and cargo deny, the tests and the loom tests run in
-  # jobs side by side; a job named `lint` passes when all of them have passed.
-  clippy:
+  lint:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -24,7 +22,7 @@ jobs:
           cmd-format: nix develop -c {0}
           # Pull requests restore the cache that main saves.
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Check formatting, clippy, licenses, advisories and sources
+      - name: Lint and test
         run: |
           nix develop -c bash -euo pipefail -c '
             echo "::group::Check formatting"
@@ -38,60 +36,20 @@ jobs:
             echo "::group::Check licenses, advisories and sources"
             cargo deny check
             echo "::endgroup::"
-          '
 
-  test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          cmd-format: nix develop -c {0}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      # Every crate except pathos-core (which runs against the Lean model in
-      # the Spec workflow); the REAPER comparison is ignored (ADR 34).
-      - name: Test workspace crates
-        run: nix develop -c cargo test --locked --workspace --exclude pathos-core
+            # Every crate except pathos-core (which runs against the Lean model
+            # in the Spec workflow); the REAPER comparison is ignored (ADR 34).
+            echo "::group::Test workspace crates"
+            cargo test --locked --workspace --exclude pathos-core
+            echo "::endgroup::"
 
-  loom:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          cmd-format: nix develop -c {0}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      # The loom tests run every interleaving of the snapshot hand-off within
-      # their bound and check the invariants of tla/SnapshotHandoff.tla
-      # (ADR 18).
-      - name: Test playback hand-off under loom
-        run: |
-          nix develop -c bash -euo pipefail -c '
+            # The loom tests run every interleaving of the snapshot hand-off
+            # within their bound and check the invariants of
+            # tla/SnapshotHandoff.tla (ADR 18).
+            echo "::group::Test playback hand-off under loom"
             RUSTFLAGS="${RUSTFLAGS:-} --cfg loom" cargo test --locked -p pathos-playback --release --target-dir target/loom
+            echo "::endgroup::"
           '
-
-  # The check that a pull request requires.
-  lint:
-    needs: [clippy, test, loom]
-    if: ${{ !cancelled() }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Require formatting, clippy, cargo deny and the tests to pass
-        env:
-          CLIPPY_RESULT: ${{ needs.clippy.result }}
-          TEST_RESULT: ${{ needs.test.result }}
-          LOOM_RESULT: ${{ needs.loom.result }}
-        run: |
-          test "$CLIPPY_RESULT" = success
-          test "$TEST_RESULT" = success
-          test "$LOOM_RESULT" = success
 
   # The render needs no model, so its tests run here rather than with the
   # differential tests. Its hash test fails if a render depends on the platform
