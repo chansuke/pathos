@@ -83,12 +83,11 @@ impl LimitedState {
         let length = length
             .filter(|length| *length <= self.limit)
             .ok_or(StateFailure::TooLarge)?;
-        if length > self.bytes.capacity() {
-            let capacity = length.next_multiple_of(CHUNK).min(self.limit);
-            self.bytes
-                .try_reserve_exact(capacity - self.bytes.len())
-                .map_err(|_| StateFailure::OutOfMemory)?;
-        }
+        // This reserves nothing while the bytes fit.
+        let capacity = length.next_multiple_of(CHUNK).min(self.limit);
+        self.bytes
+            .try_reserve_exact(capacity - self.bytes.len())
+            .map_err(|_| StateFailure::OutOfMemory)?;
         self.bytes.extend_from_slice(bytes);
         Ok(())
     }
