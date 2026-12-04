@@ -14,4 +14,6 @@ pub mod message;
 pub mod process;
 pub mod ring;
 #[cfg(not(loom))]
+pub mod state;
+#[cfg(not(loom))]
 pub mod wait;
