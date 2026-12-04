@@ -113,33 +113,27 @@ fn run(
         while !stop.load(Ordering::Acquire) {
             match exchange.receiver.receive() {
                 Ok(Some(block)) => {
-                    let before = block.before();
-                    let frames = block.frames();
-                    let song = block.transport().map(song);
-                    if before.reset {
+                    if block.before().reset {
                         processor.reset();
                         exchange.keys = 0;
                         exchange.time = 0;
                     }
-                    buffers.events.clear();
-                    push_events(
-                        &mut buffers.events,
+                    let call = Call {
+                        events: block.events(),
+                        song: block.transport(),
+                        before: block.before(),
+                        start: 0,
+                    };
+                    let processed = process(
+                        &mut processor,
+                        buffers,
                         form.dialect,
-                        before,
                         &mut exchange.keys,
-                        block.events(),
+                        (call, block.frames()),
+                        exchange.time,
+                        asked,
                     );
-                    // The buffers fit only the ports that were read. After
-                    // a change, the blocks fail until the next activation.
-                    let processed = !asked.ports_changed.load(Ordering::Acquire)
-                        && process(
-                            &mut processor,
-                            buffers,
-                            frames,
-                            exchange.time,
-                            song.as_ref(),
-                        );
-                    exchange.time += frames as u64;
+                    exchange.time += block.frames() as u64;
                     block.finish(buffers.ports.main().filter(|_| processed));
                     exchange.done.wake();
                 }
@@ -175,28 +169,95 @@ fn run(
     }
 }
 
-/// Returns whether the plugin processed the block.
+/// What is left of a block, from the first frame of the next call of the
+/// plugin's process.
+#[derive(Clone, Copy)]
+struct Call<'a> {
+    /// The events from that frame on.
+    events: &'a [Event],
+    /// The song before the first of them.
+    song: Option<Transport>,
+    before: Before,
+    start: usize,
+}
+
+impl<'a> Call<'a> {
+    /// The song of the call, its events, its end, and what is left after it.
+    /// A song at its first frame is its own, and it ends before the next one,
+    /// which comes first at a later frame, as a checked block has it.
+    fn split(mut self, frames: usize) -> (Self, usize, Option<Self>) {
+        if let Some((first, rest)) = self.events.split_first()
+            && let EventKind::Song(song) = first.kind
+            && first.frame as usize == self.start
+        {
+            self.song = Some(song);
+            self.events = rest;
+        }
+        let is_song = |event: &Event| matches!(event.kind, EventKind::Song(_));
+        let length = self.events.iter().position(is_song);
+        let (events, later) = self.events.split_at(length.unwrap_or(self.events.len()));
+        let end = later.first().map_or(frames, |song| song.frame as usize);
+        let next = Call {
+            events: later,
+            song: self.song,
+            // Only the first call stops the notes.
+            before: Before::default(),
+            start: end,
+        };
+        let call = Self { events, ..self };
+        (call, end, (!later.is_empty()).then_some(next))
+    }
+}
+
+/// Processes a block of `frames` frames in one call of the plugin's process
+/// for each song in it, with the song at the first frame of the call. Returns
+/// whether every call succeeded: one that fails fails the block, and so does
+/// a change of the ports, since the buffers fit only the ports that were
+/// read. After such a change, the blocks fail until the next activation.
 fn process(
     processor: &mut PluginAudioProcessor<Callbacks>,
     buffers: &mut Buffers,
-    frames: usize,
+    dialect: NoteDialect,
+    keys: &mut u128,
+    (call, frames): (Call<'_>, usize),
     time: u64,
-    song: Option<&TransportEvent>,
+    asked: &Asked,
 ) -> bool {
     let Ok(processor) = processor.as_started_mut() else {
         return false;
     };
-    let (inputs, mut outputs) = buffers.ports.silent(frames);
-    processor
-        .process(
+    let mut next = Some(call);
+    while let Some(call) = next {
+        let (call, end, later) = call.split(frames);
+        if asked.ports_changed.load(Ordering::Acquire) {
+            return false;
+        }
+        buffers.events.clear();
+        let offset = call.start as u32;
+        push_events(
+            &mut buffers.events,
+            dialect,
+            call.before,
+            keys,
+            offset,
+            call.events,
+        );
+        let song = call.song.map(song);
+        let (inputs, mut outputs) = buffers.ports.silent(call.start..end);
+        let processed = processor.process(
             &inputs,
             &mut outputs,
             &buffers.events.as_input(),
             &mut OutputEvents::void(),
-            Some(time),
-            song,
-        )
-        .is_ok()
+            Some(time + call.start as u64),
+            song.as_ref(),
+        );
+        if processed.is_err() {
+            return false;
+        }
+        next = later;
+    }
+    true
 }
 
 /// What CLAP calls the transport, which was checked, at the first frame of a
@@ -231,14 +292,16 @@ fn song(transport: Transport) -> TransportEvent {
     }
 }
 
-/// Adds the events of a block for the plugin. Before them, if the block says
-/// so, every key in `keys` gets a note-off for all of its notes. A reset has
-/// stopped the notes already and left no key in `keys`.
+/// Adds the events of a call for the plugin, at their frames after `start`.
+/// Before them, if the block says so, every key in `keys` gets a note-off for
+/// all of its notes. A reset has stopped the notes already and left no key in
+/// `keys`.
 fn push_events(
     buffer: &mut EventBuffer,
     dialect: NoteDialect,
     before: Before,
     keys: &mut u128,
+    start: u32,
     events: &[Event],
 ) {
     let clap = dialect == NoteDialect::Clap;
@@ -257,7 +320,7 @@ fn push_events(
         *keys = 0;
     }
     for event in events {
-        let time = event.frame;
+        let time = event.frame - start;
         match event.kind {
             EventKind::NoteOn {
                 note,
@@ -290,8 +353,7 @@ fn push_events(
                     buffer.push(&ParamValueEvent::new(time, id, all, value));
                 }
             }
-            // A song is given to the call of the plugin's process that it
-            // starts, not as an event.
+            // A song starts a call of its own.
             EventKind::Song(_) => {}
         }
     }
@@ -362,6 +424,7 @@ mod tests {
             NoteDialect::Clap,
             Before::default(),
             &mut keys,
+            0,
             &events,
         );
         assert_eq!(note_offs(&buffer), [(60, Some(1))]);
@@ -372,6 +435,7 @@ mod tests {
             NoteDialect::Clap,
             stop_notes(),
             &mut keys,
+            0,
             &next,
         );
         assert_eq!(note_offs(&buffer), [(60, None), (127, None)]);
@@ -388,6 +452,7 @@ mod tests {
             NoteDialect::Midi,
             Before::default(),
             &mut keys,
+            0,
             &events,
         );
         assert_eq!(midi(&buffer), [(3, [0x90, 60, 127]), (3, [0x90, 61, 1])]);
@@ -401,6 +466,7 @@ mod tests {
             NoteDialect::Midi,
             stop_notes(),
             &mut keys,
+            0,
             &[off],
         );
         let stopped = [(0, [0x80, 60, 0]), (0, [0x80, 61, 0]), (0, [0xb0, 123, 0])];
@@ -421,6 +487,7 @@ mod tests {
             NoteDialect::Clap,
             Before::default(),
             &mut 0,
+            0,
             &events,
         );
         assert_eq!(

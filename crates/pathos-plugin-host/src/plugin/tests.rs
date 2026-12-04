@@ -84,9 +84,18 @@ impl Test {
         frames: usize,
     ) -> (Taken, Vec<Frame>) {
         let event = event.map(|kind| Event { frame: 0, kind });
+        self.process_events(event.as_slice(), transport, frames)
+    }
+
+    fn process_events(
+        &mut self,
+        events: &[Event],
+        transport: Option<Transport>,
+        frames: usize,
+    ) -> (Taken, Vec<Frame>) {
         let sent = self
             .sender
-            .send(frames, event.as_slice(), transport, Before::default())
+            .send(frames, events, transport, Before::default())
             .unwrap();
         self.waker.wake();
         self.done.recv_timeout(Duration::from_secs(15)).unwrap();
@@ -130,6 +139,23 @@ fn the_audio_thread_neither_allocates_nor_frees_with_many_ports() {
             assert_eq!(taken, Taken::Sound, "{id}");
             assert_ne!(out, vec![[0.0; 2]; frames], "{id}");
         }
+        // A song at every frame, so a call for each, with a note in each.
+        let mut events = Vec::new();
+        for frame in 0..MAX as u32 {
+            let note = EventKind::NoteOn {
+                note: frame,
+                key: KEY,
+                velocity: 1.0,
+            };
+            events.push(Event {
+                frame,
+                kind: EventKind::Song(song),
+            });
+            events.push(Event { frame, kind: note });
+        }
+        let (taken, out) = test.process_events(&events, None, MAX);
+        assert_eq!(taken, Taken::Sound, "{id}");
+        assert_ne!(out, vec![[0.0; 2]; MAX], "{id}");
         // The thread waits for the next block and runs no other code.
         assert_eq!(allocations::count(), 0, "{id}");
     }
