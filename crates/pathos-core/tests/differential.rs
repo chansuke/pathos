@@ -15,8 +15,9 @@ use std::path::PathBuf;
 use std::process::{Command as Process, Output, Stdio};
 
 use pathos_core::{
-    CENTER_PAN, Command, Document, Edit, EditError, Event, History, LoadError, MAX_PAN, MAX_PITCH,
-    MAX_TICK, MAX_US_PER_QUARTER, MAX_VELOCITY, MAX_VOLUME, UNITY_VOLUME, UnrecognizedEdit,
+    CENTER_PAN, Command, ContentHash, Document, Edit, EditError, Event, History, LoadError,
+    MAX_PAN, MAX_PITCH, MAX_TICK, MAX_US_PER_QUARTER, MAX_VELOCITY, MAX_VOLUME, PluginFormat,
+    PluginIdentifier, Project, UNITY_VOLUME, UnrecognizedEdit,
 };
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;
@@ -72,6 +73,9 @@ errors! {
     UnknownNote => "unknown-note",
     InvalidVolume => "invalid-volume",
     InvalidPan => "invalid-pan",
+    NoPlugin => "no-plugin",
+    InvalidParameter => "invalid-parameter",
+    InvalidAsset => "invalid-asset",
     NothingToUndo => "nothing-to-undo",
     NothingToRedo => "nothing-to-redo",
 }
@@ -127,10 +131,41 @@ request_kinds! {
     Request::Edit(Edit::Apply(Command::SetTrackSolo { solo: false, .. })) => "unsolo-track",
     Request::Edit(Edit::Apply(Command::SetTrackPan { .. })) => "set-track-pan",
     Request::Edit(Edit::Apply(Command::SetMasterVolume { .. })) => "set-master-volume",
+    Request::Edit(Edit::Apply(Command::SetPlugin { .. })) => "set-plugin",
+    Request::Edit(Edit::Apply(Command::RemovePlugin { .. })) => "remove-plugin",
+    Request::Edit(Edit::Apply(Command::SetPluginState { .. })) => "set-plugin-state",
+    Request::Edit(Edit::Apply(Command::SetPluginParameter { .. })) => "set-plugin-parameter",
+    Request::Edit(Edit::Apply(Command::FreezeTrack { .. })) => "freeze-track",
     Request::Edit(Edit::Undo) => "undo",
     Request::Edit(Edit::Redo) => "redo",
     Request::Micros(_) => "micros",
     Request::Schedule(_) => "schedule",
+}
+
+/// The plugin of a track with its parameters, then its freeze.
+fn render_plugin(project: &Project, track: u64) -> String {
+    let Some(plugin) = project.plugin(track) else {
+        return String::new();
+    };
+    let state = plugin
+        .state
+        .map_or("-".to_owned(), |state| state.to_string());
+    let parameters: Vec<String> = project
+        .parameters(track)
+        .map(|parameter| format!("{}={}", parameter.id, parameter.value))
+        .collect();
+    let freeze = plugin.freeze.map_or(String::new(), |asset| {
+        format!(
+            "[{}/{}/{}/{}]",
+            asset.hash, asset.frames, asset.rate, asset.channels
+        )
+    });
+    format!(
+        "({} {} {state} {}){freeze}",
+        plugin.format,
+        plugin.identifier,
+        parameters.join(",")
+    )
 }
 
 fn render(history: &History) -> String {
@@ -140,7 +175,8 @@ fn render(history: &History) -> String {
             let track = project.track(index).unwrap();
             let muted = if track.muted { "m" } else { "" };
             let solo = if track.solo { "s" } else { "" };
-            format!("{}:{}{muted}{solo}", track.volume, track.pan)
+            let plugin = render_plugin(project, index);
+            format!("{}:{}{muted}{solo}{plugin}", track.volume, track.pan)
         })
         .collect();
     let tempo: Vec<String> = project
@@ -424,6 +460,197 @@ fn command() -> impl Strategy<Value = Command> {
     ]
 }
 
+fn format() -> impl Strategy<Value = PluginFormat> {
+    prop_oneof![
+        Just(PluginFormat::Clap),
+        Just(PluginFormat::Vst3),
+        Just(PluginFormat::Au)
+    ]
+}
+
+/// A few identifiers, with the shortest and the longest.
+fn identifier() -> impl Strategy<Value = PluginIdentifier> {
+    prop_oneof![
+        Just("!".to_owned()),
+        Just("org.example:synth/2,(a)".to_owned()),
+        Just("~".repeat(128)),
+    ]
+    .prop_map(|text| PluginIdentifier::new(&text).unwrap())
+}
+
+/// Mostly a few hashes, so that a command often sets the one already there.
+fn hash() -> impl Strategy<Value = ContentHash> {
+    prop_oneof![
+        3 => prop_oneof![
+            Just("0".repeat(64)),
+            Just(format!("{}1", "0".repeat(63))),
+            Just("f".repeat(64)),
+        ],
+        1 => "[0-9a-f]{64}",
+    ]
+    .prop_map(|text| ContentHash::new(&text).unwrap())
+}
+
+/// A few ids, so that parameters meet, with the limits of the range.
+fn parameter_id() -> impl Strategy<Value = u64> {
+    let max = u64::from(u32::MAX);
+    prop_oneof![
+        8 => 0u64..4,
+        1 => Just(max),
+        2 => prop_oneof![Just(max + 1), Just(max + 2), Just(u64::MAX)],
+    ]
+}
+
+/// A few values, so that a command often sets the one already there, with
+/// the bits of a NaN and the highest number.
+fn parameter_value() -> impl Strategy<Value = u64> {
+    prop_oneof![
+        6 => 0u64..2,
+        1 => Just(0.5f64.to_bits()),
+        1 => Just(f64::NAN.to_bits()),
+        1 => Just(u64::MAX),
+    ]
+}
+
+/// The frames or the rate of an asset, mostly in range, with the limits.
+fn asset_number() -> impl Strategy<Value = u64> {
+    let max = u64::from(u32::MAX);
+    prop_oneof![
+        8 => 1u64..100_000,
+        2 => prop_oneof![Just(1), Just(max)],
+        1 => prop_oneof![Just(0), Just(max + 1), Just(max + 2), Just(u64::MAX)],
+    ]
+}
+
+fn channels() -> impl Strategy<Value = u64> {
+    prop_oneof![
+        8 => 1u64..3,
+        1 => prop_oneof![Just(0), Just(3), Just(256 + 1), Just(u64::MAX)],
+    ]
+}
+
+fn plugin_command() -> impl Strategy<Value = Command> {
+    let track = 0u64..4;
+    prop_oneof![
+        3 => (track.clone(), format(), identifier()).prop_map(|(track, format, identifier)| {
+            Command::SetPlugin { track, format, identifier }
+        }),
+        3 => track.clone().prop_map(|track| Command::RemovePlugin { track }),
+        2 => (track.clone(), hash())
+            .prop_map(|(track, state)| Command::SetPluginState { track, state }),
+        3 => (track.clone(), parameter_id(), parameter_value())
+            .prop_map(|(track, id, value)| Command::SetPluginParameter { track, id, value }),
+        3 => (track, hash(), asset_number(), asset_number(), channels()).prop_map(
+            |(track, hash, frames, rate, channels)| Command::FreezeTrack {
+                track,
+                hash,
+                frames,
+                rate,
+                channels,
+            }
+        ),
+    ]
+}
+
+/// A command that prepares an edit, and the edit, which is applied once the
+/// tracks are frozen. Some edits repeat the command, which changes nothing.
+fn prepared_edit() -> impl Strategy<Value = (Option<Command>, Command)> {
+    let track = 0u64..3;
+    let id = 0u64..3;
+    let grid_tick = (0u64..16).prop_map(|step| step * GRID);
+    let note = (0u64..3, 1u64..4, 60u64..64)
+        .prop_map(|(start, length, pitch)| (start * (GRID / 2), length * (GRID / 2), pitch));
+    let add_note = |id, (start, length, pitch): (u64, u64, u64)| Command::AddNote {
+        id,
+        start,
+        length,
+        pitch,
+        velocity: 100,
+    };
+    // A clip is edited with a new note and without one.
+    let maybe_note = prop::option::of(note.clone());
+    prop_oneof![
+        8 => command().prop_map(|edit| (None, edit)).boxed(),
+        4 => plugin_command().prop_map(|edit| (None, edit)).boxed(),
+        2 => (grid_tick.clone(), 1u64..3, 1u64..3).prop_map(|(tick, before, after)| {
+            let set = |us_per_quarter| Command::SetTempo { tick, us_per_quarter };
+            (Some(set(before)), set(after))
+        }),
+        1 => grid_tick.clone().prop_map(|tick| {
+            (Some(Command::SetTempo { tick, us_per_quarter: 1 }), Command::RemoveTempo { tick })
+        }),
+        4 => (id.clone(), maybe_note.clone(), track.clone(), grid_tick.clone()).prop_map(
+            move |(id, note, track, start)| {
+                (note.map(|note| add_note(id, note)), Command::MoveClip { id, track, start })
+            }
+        ),
+        2 => (id.clone(), maybe_note.clone(), (1u64..6).prop_map(|step| step * GRID)).prop_map(move |(id, note, tick)| {
+            (note.map(|note| add_note(id, note)), Command::SplitClip { id, tick })
+        }),
+        1 => (id.clone(), maybe_note.clone())
+            .prop_map(move |(id, note)| (note.map(|note| add_note(id, note)), Command::DeleteClip { id })),
+        2 => (id, note).prop_map(move |(id, note)| {
+            let (start, _, pitch) = note;
+            (Some(add_note(id, note)), Command::RemoveNote { id, start, pitch })
+        }),
+        2 => (track.clone(), hash(), hash(), any::<bool>()).prop_map(
+            |(track, before, after, same)| {
+                let set = |state| Command::SetPluginState { track, state };
+                (Some(set(before)), set(if same { before } else { after }))
+            }
+        ),
+        2 => (track, 0u64..3, 0u64..2, 0u64..2).prop_map(|(track, id, before, after)| {
+            let set = |value| Command::SetPluginParameter { track, id, value };
+            (Some(set(before)), set(after))
+        }),
+    ]
+}
+
+/// Plugins on the tracks, all frozen, then an edit that keeps or removes a
+/// freeze, and perhaps its undo and redo. Commands on their own rarely meet a
+/// track that is frozen.
+fn frozen_then_edit() -> impl Strategy<Value = Vec<Request>> {
+    let (plugins, undo) = (any::<bool>(), any::<bool>());
+    (
+        format(),
+        identifier(),
+        hash(),
+        prepared_edit().boxed(),
+        plugins,
+        undo,
+    )
+        .prop_map(
+            |(format, identifier, hash, (prepare, edit), plugins, undo)| {
+                let apply = |command| Request::Edit(Edit::Apply(command));
+                let mut requests = Vec::new();
+                if plugins {
+                    requests.extend((0..3).map(|track| {
+                        apply(Command::SetPlugin {
+                            track,
+                            format,
+                            identifier,
+                        })
+                    }));
+                }
+                requests.extend(prepare.map(apply));
+                requests.extend((0..3).map(|track| {
+                    apply(Command::FreezeTrack {
+                        track,
+                        hash,
+                        frames: 1,
+                        rate: 48_000,
+                        channels: 2,
+                    })
+                }));
+                requests.push(apply(edit));
+                if undo {
+                    requests.extend([Request::Edit(Edit::Undo), Request::Edit(Edit::Redo)]);
+                }
+                requests
+            },
+        )
+}
+
 /// A note followed by a request about the same note: its removal, or a note of
 /// the same pitch starting during it. A state-free generator rarely names an
 /// existing note, so this reaches those rules whenever the first note is added.
@@ -610,6 +837,28 @@ fn cases() -> u32 {
         .unwrap_or(2000)
 }
 
+/// Three tracks and three clips on them, whose ids are known at the start of a
+/// trace, then edits of frozen tracks.
+fn frozen_opening() -> impl Strategy<Value = Vec<Request>> {
+    let edits = prop::collection::vec(frozen_then_edit().boxed(), 1..8);
+    edits.prop_map(|edits| {
+        let apply = |command| Request::Edit(Edit::Apply(command));
+        let tracks = (0..3).map(|_| apply(Command::AddTrack));
+        let clips = (0..3).map(|track| {
+            apply(Command::AddClip {
+                track,
+                start: 0,
+                length: 4 * GRID,
+            })
+        });
+        tracks.chain(clips).chain(edits.concat()).collect()
+    })
+}
+
+/// Half of the traces open with frozen tracks; the others start empty.
+///
+/// The chunks on plugins are boxed, since their values do not fit the stack of
+/// a test together with the others.
 fn trace() -> impl Strategy<Value = Vec<Request>> {
     let chunk = prop_oneof![
         14 => request().prop_map(|request| vec![request]),
@@ -618,8 +867,16 @@ fn trace() -> impl Strategy<Value = Vec<Request>> {
         3 => notes_then_split(),
         2 => move_clip_scenario(),
         1 => tempo_pair(),
+        3 => plugin_command().prop_map(|command| vec![Request::Edit(Edit::Apply(command))])
+            .boxed(),
+        4 => frozen_then_edit().boxed(),
     ];
-    prop::collection::vec(chunk, 1..90).prop_map(|chunks| chunks.concat())
+    let opening = prop::option::of(frozen_opening().boxed());
+    (opening, prop::collection::vec(chunk, 1..90)).prop_map(|(opening, chunks)| {
+        let mut requests = opening.unwrap_or_default();
+        requests.extend(chunks.concat());
+        requests
+    })
 }
 
 proptest! {
@@ -1052,6 +1309,113 @@ fn core_agrees_with_model_on_boundaries() {
             Request::Schedule(u64::MAX),
         ],
     ];
+    let zeros = "0".repeat(64);
+    let ones = "1".repeat(64);
+    let longest = "~".repeat(128);
+    let freeze = |track| format!("freeze-track {track} {zeros} 1 1 1");
+    // Two tracks with plugins and two clips, the first with a note that lasts
+    // from 240 to 480, all frozen.
+    let frozen = |edits: &[&str]| {
+        let mut lines: Vec<String> = [
+            "add-track",
+            "add-track",
+            "set-plugin 0 clap a",
+            "set-plugin 1 vst3 b",
+            "add-clip 0 0 960",
+            "add-clip 1 0 960",
+            "add-note 0 240 240 60 100",
+        ]
+        .map(str::to_owned)
+        .into();
+        for edit in edits {
+            lines.extend([freeze(0), freeze(1), (*edit).to_owned()]);
+        }
+        lines.extend(["undo".to_owned(), "redo".to_owned()]);
+        lines
+    };
+    let set_state = format!("set-plugin-state 0 {ones}");
+    let plugin_traces: Vec<Vec<String>> = vec![
+        // The limits of the numbers, and which error is reported when several
+        // apply. Every format and the longest identifier.
+        [
+            format!("freeze-track 0 {zeros} 0 0 0"),
+            "set-plugin-parameter 0 4294967296 0".into(),
+            "add-track".into(),
+            format!("freeze-track 0 {zeros} 0 0 0"),
+            "set-plugin-parameter 0 4294967296 0".into(),
+            "set-plugin-state 0 ".to_owned() + &zeros,
+            "remove-plugin 0".into(),
+            format!("set-plugin 0 au {longest}"),
+            "set-plugin 1 clap a".into(),
+            "set-plugin-parameter 0 4294967296 0".into(),
+            "set-plugin-parameter 0 4294967295 18446744073709551615".into(),
+            "set-plugin-parameter 0 0 0".into(),
+            "set-plugin-parameter 0 1 2".into(),
+            format!("freeze-track 0 {zeros} 0 1 1"),
+            format!("freeze-track 0 {zeros} 1 0 1"),
+            format!("freeze-track 0 {zeros} 1 1 0"),
+            format!("freeze-track 0 {zeros} 1 1 3"),
+            format!("freeze-track 0 {zeros} 1 1 257"),
+            format!("freeze-track 0 {zeros} 4294967296 1 1"),
+            format!("freeze-track 0 {zeros} 1 4294967296 1"),
+            format!("freeze-track 0 {ones} 4294967295 4294967295 2"),
+            set_state.clone(),
+            "set-plugin 0 vst3 a".into(),
+            "remove-plugin 0".into(),
+            "undo".into(),
+        ]
+        .into(),
+        // Mixing, an empty clip and a value set to what it was keep a freeze.
+        frozen(&[
+            "set-track-volume 0 0",
+            "set-track-pan 0 0",
+            "mute-track 0",
+            "solo-track 1",
+            "set-master-volume 0",
+            "add-clip 0 1920 960",
+            "move-clip 2 1 1920",
+            "split-clip 2 2400",
+            "delete-clip 2",
+            "set-tempo 0 500000",
+            "move-clip 0 0 0",
+        ]),
+        // A split keeps a freeze when a note ends or starts at it, and removes
+        // it when it cuts the note.
+        frozen(&["split-clip 0 480", "split-clip 0 240"]),
+        frozen(&["split-clip 0 479"]),
+        frozen(&["split-clip 0 241"]),
+        // A clip with notes that moves changes both tracks, or its own.
+        frozen(&["move-clip 0 1 960", "move-clip 0 1 961"]),
+        frozen(&["delete-clip 1", "delete-clip 0"]),
+        frozen(&["add-note 1 0 1 60 1", "remove-note 1 0 60"]),
+        // A tempo edit that changes the list changes every track, even when
+        // the tempo stays the same.
+        frozen(&[
+            "set-tempo 960 500000",
+            "set-tempo 960 1",
+            "remove-tempo 960",
+        ]),
+        // A parameter or a state changes the track unless it was the same. A
+        // state also empties the parameters.
+        frozen(&[
+            "set-plugin-parameter 0 1 5",
+            "set-plugin-parameter 0 1 5",
+            "set-plugin-parameter 0 1 6",
+            &set_state,
+            &set_state,
+            "set-plugin-parameter 0 1 6",
+            &set_state,
+        ]),
+        // Setting a plugin removes the freeze, even when it is the same one.
+        frozen(&["set-plugin 0 clap a", "remove-plugin 1"]),
+    ];
+    for lines in plugin_traces {
+        let trace: Vec<Request> = lines
+            .iter()
+            .map(|line| Request::Edit(line.parse().unwrap()))
+            .collect();
+        assert_eq!(core_replies(&trace), model_replies(&trace), "{lines:?}");
+    }
     for trace in traces.into_iter().chain(note_traces).chain(schedule_traces) {
         assert_eq!(core_replies(&trace), model_replies(&trace), "{trace:?}");
     }
@@ -1101,9 +1465,102 @@ const REACHABLE_ERRORS: &[(&str, EditError)] = &[
     ("set-track-pan", EditError::UnknownTrack),
     ("set-track-pan", EditError::InvalidPan),
     ("set-master-volume", EditError::InvalidVolume),
+    ("set-plugin", EditError::UnknownTrack),
+    ("remove-plugin", EditError::UnknownTrack),
+    ("remove-plugin", EditError::NoPlugin),
+    ("set-plugin-state", EditError::UnknownTrack),
+    ("set-plugin-state", EditError::NoPlugin),
+    ("set-plugin-parameter", EditError::UnknownTrack),
+    ("set-plugin-parameter", EditError::NoPlugin),
+    ("set-plugin-parameter", EditError::InvalidParameter),
+    ("freeze-track", EditError::UnknownTrack),
+    ("freeze-track", EditError::NoPlugin),
+    ("freeze-track", EditError::InvalidAsset),
     ("undo", EditError::NothingToUndo),
     ("redo", EditError::NothingToRedo),
 ];
+
+/// Every kind of edit that can leave the freeze of a track it concerns. Each
+/// must reach [`MIN_HITS`].
+const KEEPS_FREEZE: &[&str] = &[
+    "add-clip",
+    "move-clip",
+    "split-clip",
+    "delete-clip",
+    "set-tempo",
+    "set-track-volume",
+    "mute-track",
+    "unmute-track",
+    "solo-track",
+    "unsolo-track",
+    "set-track-pan",
+    "set-master-volume",
+    "set-plugin-state",
+    "set-plugin-parameter",
+    "freeze-track",
+];
+
+/// Every kind of edit that can remove the freeze of a track. Each must reach
+/// [`MIN_HITS`]. An undo or a redo does so by restoring a project.
+const REMOVES_FREEZE: &[&str] = &[
+    "move-clip",
+    "split-clip",
+    "delete-clip",
+    "set-tempo",
+    "remove-tempo",
+    "add-note",
+    "remove-note",
+    "set-plugin",
+    "remove-plugin",
+    "set-plugin-state",
+    "set-plugin-parameter",
+    "undo",
+    "redo",
+];
+
+/// The frozen tracks that `edit` concerns, whose freeze it keeps or removes.
+fn frozen_tracks(project: &Project, edit: Edit) -> Vec<u64> {
+    let track_of = |id| {
+        let clip = project.clips().iter().find(|clip| clip.id == id);
+        clip.map(|clip| clip.track)
+    };
+    let all = || (0..project.track_count()).collect();
+    let mut tracks: Vec<u64> = match edit {
+        Edit::Undo | Edit::Redo => all(),
+        Edit::Apply(command) => match command {
+            Command::AddTrack => Vec::new(),
+            Command::SetTempo { .. }
+            | Command::RemoveTempo { .. }
+            | Command::SetMasterVolume { .. } => all(),
+            Command::MoveClip { id, track, .. } => {
+                track_of(id).into_iter().chain([track]).collect()
+            }
+            Command::SplitClip { id, .. }
+            | Command::DeleteClip { id }
+            | Command::AddNote { id, .. }
+            | Command::RemoveNote { id, .. } => track_of(id).into_iter().collect(),
+            Command::AddClip { track, .. }
+            | Command::SetTrackVolume { track, .. }
+            | Command::SetTrackMute { track, .. }
+            | Command::SetTrackSolo { track, .. }
+            | Command::SetTrackPan { track, .. }
+            | Command::SetPlugin { track, .. }
+            | Command::RemovePlugin { track }
+            | Command::SetPluginState { track, .. }
+            | Command::SetPluginParameter { track, .. }
+            | Command::FreezeTrack { track, .. } => vec![track],
+        },
+    };
+    tracks.sort_unstable();
+    tracks.dedup();
+    tracks.retain(|&track| is_frozen(project, track));
+    tracks
+}
+
+fn is_frozen(project: &Project, track: u64) -> bool {
+    let plugin = project.plugin(track);
+    plugin.is_some_and(|plugin| plugin.freeze.is_some())
+}
 
 /// How often the generated traces reach each rule. The traces come from a
 /// fixed seed, so the counts change only when the generators or the rules do.
@@ -1114,6 +1571,9 @@ fn generators_reach_every_rule() {
     let mut hits: BTreeMap<(String, String), u32> = BTreeMap::new();
     let mut split_clip_with_notes: u32 = 0;
     let mut split_clip_crossing_note: u32 = 0;
+    let mut keeps_freeze: BTreeMap<&str, u32> = BTreeMap::new();
+    let mut removes_freeze: BTreeMap<&str, u32> = BTreeMap::new();
+    let mut move_removes_two: u32 = 0;
     for _ in 0..COVERAGE_TRACES {
         let trace = trace().new_tree(&mut runner).unwrap().current();
         let mut history = History::default();
@@ -1141,8 +1601,21 @@ fn generators_reach_every_rule() {
                         }
                         _ => None,
                     };
+                    let frozen = frozen_tracks(history.present(), edit);
                     match history.edit(edit) {
                         Ok(()) => {
+                            let removed = frozen
+                                .iter()
+                                .filter(|&&track| !is_frozen(history.present(), track))
+                                .count();
+                            if removed > 0 {
+                                *removes_freeze.entry(request.kind()).or_default() += 1;
+                            } else if !frozen.is_empty() {
+                                *keeps_freeze.entry(request.kind()).or_default() += 1;
+                            }
+                            if removed == 2 && request.kind() == "move-clip" {
+                                move_removes_two += 1;
+                            }
                             if let Some((has_notes, crosses)) = split_note_info {
                                 if has_notes {
                                     split_clip_with_notes += 1;
@@ -1170,6 +1643,13 @@ fn generators_reach_every_rule() {
     }
     println!("| split-clip | ok (with notes) | {split_clip_with_notes} |");
     println!("| split-clip | ok (crossing note) | {split_clip_crossing_note} |");
+    for (kind, count) in &keeps_freeze {
+        println!("| {kind} | ok (keeps a freeze) | {count} |");
+    }
+    for (kind, count) in &removes_freeze {
+        println!("| {kind} | ok (removes a freeze) | {count} |");
+    }
+    println!("| move-clip | ok (removes two freezes) | {move_removes_two} |");
 
     let expected_errors: BTreeSet<(&str, &str)> = REACHABLE_ERRORS
         .iter()
@@ -1212,10 +1692,25 @@ fn generators_reach_every_rule() {
             "split-clip ok (crossing note)".to_owned(),
             split_clip_crossing_note,
         ),
+        (
+            "move-clip ok (removes two freezes)".to_owned(),
+            move_removes_two,
+        ),
     ];
+    let freezes = [
+        (KEEPS_FREEZE, &keeps_freeze, "keeps"),
+        (REMOVES_FREEZE, &removes_freeze, "removes"),
+    ];
+    let freezes = freezes.iter().flat_map(|&(kinds, hits, does)| {
+        kinds.iter().map(move |&kind| {
+            let count = hits.get(kind).copied().unwrap_or_default();
+            (format!("{kind} ok ({does} a freeze)"), count)
+        })
+    });
     let rare: Vec<_> = errors
         .chain(successes)
         .chain(special)
+        .chain(freezes)
         .filter(|(_, count)| *count < MIN_HITS)
         .collect();
     assert!(
@@ -1235,6 +1730,7 @@ fn parser_agrees_with_model_on_edge_inputs() {
         "  add-track  \n",
         "\tadd-track\t\r\n  add-clip   00   000   0240  \r\n",
         "add-track\nadd-clip 0 0 960\n  add-note  0   0  240  060  100 \nundo\nredo\n",
+        "add-track\n\t set-plugin  00   clap  a:b,c \r\nset-plugin-parameter 0 007 0000000000000000000000018446744073709551615\n",
     ];
     for file in valid_files {
         let document = Document::load(file).unwrap();
@@ -1277,7 +1773,70 @@ fn parser_agrees_with_model_on_edge_inputs() {
         "# comment",
         "// comment",
     ];
-    for line in invalid_lines {
+    let hash = "a".repeat(64);
+    // What is wrong with a token or a number of a command on plugins. Lean
+    // reads these numbers as strictly as Rust does.
+    let mut plugin_lines: Vec<String> = [
+        "set-plugin 0 clap",
+        "set-plugin 0 CLAP a",
+        "set-plugin 0 lv2 a",
+        "set-plugin 0 clap a b",
+        "set-plugin 0 clap a\tb",
+        "set-plugin 0 clap a\u{b}",
+        "set-plugin 0 clap \u{c}a",
+        "set-plugin 0 clap a\u{c}",
+        "set-plugin 0 clap a\u{7f}",
+        "set-plugin 0 clap \0",
+        "set-plugin 0 clap é",
+        "set-plugin 0 clap a\u{a0}b",
+        "set-plugin 1_0 clap a",
+        "set-plugin +1 clap a",
+        "set-plugin 18446744073709551616 clap a",
+        "remove-plugin",
+        "remove-plugin 18446744073709551616",
+        "set-plugin-state 0",
+        "set-plugin-parameter 0 1",
+        "set-plugin-parameter 0 1_0 2",
+        "set-plugin-parameter 0 18446744073709551616 2",
+        "set-plugin-parameter 0 1 18446744073709551616",
+        "set-plugin-parameter 0 1 1.5",
+        "set-plugin-parameter 0 1 -1",
+        "set-plugin-parameter 0 ０ 1",
+    ]
+    .map(str::to_owned)
+    .into();
+    plugin_lines.push(format!("set-plugin 0 clap {}", "a".repeat(129)));
+    plugin_lines.push(format!("set-plugin 0 clap {}", "é".repeat(64)));
+    for wrong in [
+        "a".repeat(63),
+        "a".repeat(65),
+        "A".repeat(64),
+        "g".repeat(64),
+        "é".repeat(32),
+        format!("+{}", "a".repeat(63)),
+        format!("{} {}", "a".repeat(32), "a".repeat(32)),
+    ] {
+        plugin_lines.push(format!("set-plugin-state 0 {wrong}"));
+        plugin_lines.push(format!("freeze-track 0 {wrong} 1 1 1"));
+    }
+    for numbers in [
+        "1 1",
+        "1 1 1 1",
+        "18446744073709551616 1 1",
+        "1 18446744073709551616 1",
+        "1 1 18446744073709551616",
+        "1 1_0 1",
+    ] {
+        plugin_lines.push(format!("freeze-track 0 {hash} {numbers}"));
+    }
+    let plugin_lines = plugin_lines.iter().map(String::as_str);
+    // Neither trims a form feed or a vertical tab.
+    let untrimmed = ["add-track\u{c}", "\u{c}add-track", "add-track\u{b}"];
+    for line in invalid_lines
+        .into_iter()
+        .chain(plugin_lines)
+        .chain(untrimmed)
+    {
         assert_eq!(line.parse::<Edit>(), Err(UnrecognizedEdit), "{line:?}");
         let file = format!("{line}\n");
         assert_eq!(

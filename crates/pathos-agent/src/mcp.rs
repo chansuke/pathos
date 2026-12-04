@@ -23,15 +23,24 @@ ending within the clip, not overlapping a note of the same pitch); remove-note \
 ID START PITCH; set-track-volume TRACK VOLUME (thousandths of a gain of 1, up \
 to 2000); mute-track TRACK; unmute-track TRACK; solo-track TRACK; \
 unsolo-track TRACK; set-track-pan TRACK PAN (0 left, 100 center, 200 right); \
-set-master-volume VOLUME. Clips on a track must not overlap and nothing may \
+set-master-volume VOLUME; set-plugin TRACK FORMAT IDENTIFIER (FORMAT is clap, \
+vst3 or au and IDENTIFIER is 1 to 128 printable ASCII characters without \
+spaces; it replaces the track's plugin and removes its state, parameters and \
+freeze); remove-plugin TRACK; set-plugin-state TRACK HASH (removes the \
+parameters set before it); set-plugin-parameter TRACK ID VALUE (ID is below \
+2^32 and VALUE is the bits of a 64-bit float as a decimal number); \
+freeze-track TRACK HASH FRAMES RATE CHANNELS (records audio that plays in \
+place of the plugin; FRAMES and RATE are from 1 to 2^32 - 1 and CHANNELS is 1 \
+or 2). A HASH is 64 lowercase hex digits. A change to the tempo, or to a \
+track's notes or plugin, removes the track's freeze. Clips on a track must not overlap and nothing may \
 lie beyond tick 2^40.";
 
 fn tools() -> Value {
     json!([
         {
             "name": "get_project",
-            "description": "Read the project open in pathos: its tracks, master \
-                volume, tempo map, clips with their notes, the id the next clip \
+            "description": "Read the project open in pathos: its tracks with \
+                their plugins and freezes, master volume, tempo map, clips with their notes, the id the next clip \
                 receives, and the number of edits so far.",
             "inputSchema": {"type": "object", "properties": {}},
             "annotations": {"readOnlyHint": true}
@@ -561,8 +570,9 @@ mod tests {
 
     #[test]
     fn commands_description_lists_every_command_keyword() {
-        use pathos_core::{Command, Edit};
+        use pathos_core::{Command, ContentHash, Edit, PluginFormat, PluginIdentifier};
 
+        let hash = ContentHash::new(&"a".repeat(64)).unwrap();
         let samples: &[Command] = &[
             Command::AddTrack,
             Command::AddClip {
@@ -616,6 +626,28 @@ mod tests {
             },
             Command::SetTrackPan { track: 0, pan: 100 },
             Command::SetMasterVolume { volume: 1000 },
+            Command::SetPlugin {
+                track: 0,
+                format: PluginFormat::Clap,
+                identifier: PluginIdentifier::new("synth").unwrap(),
+            },
+            Command::RemovePlugin { track: 0 },
+            Command::SetPluginState {
+                track: 0,
+                state: hash,
+            },
+            Command::SetPluginParameter {
+                track: 0,
+                id: 0,
+                value: 0,
+            },
+            Command::FreezeTrack {
+                track: 0,
+                hash,
+                frames: 1,
+                rate: 48_000,
+                channels: 2,
+            },
         ];
         let tokens: Vec<&str> = COMMANDS
             .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
@@ -640,7 +672,12 @@ mod tests {
                 | Command::SetTrackSolo { solo: true, .. }
                 | Command::SetTrackSolo { solo: false, .. }
                 | Command::SetTrackPan { .. }
-                | Command::SetMasterVolume { .. } => {}
+                | Command::SetMasterVolume { .. }
+                | Command::SetPlugin { .. }
+                | Command::RemovePlugin { .. }
+                | Command::SetPluginState { .. }
+                | Command::SetPluginParameter { .. }
+                | Command::FreezeTrack { .. } => {}
             }
             let text = Edit::Apply(command).to_string();
             let keyword = text.split_whitespace().next().unwrap();

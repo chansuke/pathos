@@ -419,6 +419,98 @@ theorem tracksWellFormed_iff (p : Project) :
   unfold tracksWellFormed
   simp
 
+/-- The order check of parameters, as a relation between every two parameters. -/
+theorem parameters_ordered_iff (l : List Parameter) :
+    Plugin.wellFormed.ordered l = true ↔ l.Pairwise (fun a b => a.id < b.id) := by
+  induction l with
+  | nil => simp [Plugin.wellFormed.ordered]
+  | cons a rest ih =>
+    cases rest with
+    | nil => simp [Plugin.wellFormed.ordered]
+    | cons b rest =>
+      simp only [Plugin.wellFormed.ordered, Bool.and_eq_true, decide_eq_true_eq, ih,
+        List.pairwise_cons]
+      constructor
+      · rintro ⟨ab, rest_ok⟩
+        refine ⟨?_, rest_ok⟩
+        intro x mem
+        simp only [List.mem_cons] at mem
+        rcases mem with rfl | mem
+        · exact ab
+        · exact Nat.lt_trans ab (rest_ok.1 x mem)
+      · rintro ⟨all, rest_ok⟩
+        exact ⟨all b (by simp), rest_ok⟩
+
+/-- A well-formed plugin, as a check of each parameter and a relation. -/
+theorem Plugin.wellFormed_iff (plugin : Plugin) :
+    plugin.wellFormed = true ↔
+      (∀ x ∈ plugin.parameters, x.id ≤ maxParameterId) ∧
+        plugin.parameters.Pairwise (fun a b => a.id < b.id) := by
+  simp [Plugin.wellFormed, parameters_ordered_iff]
+
+/-- Inserting a parameter adds only that parameter. -/
+theorem mem_insertParameter {parameter x : Parameter} :
+    ∀ {l : List Parameter}, x ∈ insertParameter parameter l → x = parameter ∨ x ∈ l
+  | [], mem => by simpa [insertParameter] using mem
+  | head :: rest, mem => by
+    simp only [insertParameter] at mem
+    split at mem
+    · simpa using mem
+    · split at mem
+      · simp only [List.mem_cons] at mem ⊢
+        exact mem.imp_right Or.inr
+      · simp only [List.mem_cons] at mem ⊢
+        rcases mem with h | h
+        · exact Or.inr (Or.inl h)
+        · exact (mem_insertParameter h).imp_right Or.inr
+
+/-- Inserting a parameter keeps the parameters strictly ordered by id. -/
+theorem insertParameter_pairwise (parameter : Parameter) :
+    ∀ {l : List Parameter}, l.Pairwise (fun a b => a.id < b.id) →
+      (insertParameter parameter l).Pairwise (fun a b => a.id < b.id)
+  | [], _ => by simp [insertParameter]
+  | head :: rest, ok => by
+    rw [List.pairwise_cons] at ok
+    simp only [insertParameter]
+    split
+    · rename_i lt
+      refine List.pairwise_cons.mpr ⟨?_, List.pairwise_cons.mpr ok⟩
+      intro x mem
+      simp only [List.mem_cons] at mem
+      rcases mem with rfl | mem
+      · exact lt
+      · exact Nat.lt_trans lt (ok.1 x mem)
+    · split
+      · rename_i _ eq
+        simp only [beq_iff_eq] at eq
+        exact List.pairwise_cons.mpr ⟨fun x mem => eq ▸ ok.1 x mem, ok.2⟩
+      · rename_i notLt notEq
+        refine List.pairwise_cons.mpr ⟨?_, insertParameter_pairwise parameter ok.2⟩
+        intro x mem
+        rcases mem_insertParameter mem with rfl | mem
+        · simp only [beq_iff_eq] at notEq
+          omega
+        · exact ok.1 x mem
+
+/-- Setting a parameter with an id in range keeps a plugin well-formed. -/
+theorem insertParameter_wellFormed (plugin : Plugin) (parameter : Parameter)
+    (wf : plugin.wellFormed = true) (inRange : parameter.id ≤ maxParameterId) :
+    { plugin with
+      parameters := insertParameter parameter plugin.parameters }.wellFormed = true := by
+  rw [Plugin.wellFormed_iff] at wf ⊢
+  refine ⟨?_, insertParameter_pairwise parameter wf.2⟩
+  intro x mem
+  rcases mem_insertParameter mem with rfl | mem
+  · exact inRange
+  · exact wf.1 x mem
+
+/-- Well-formed plugins, as a check of each track. -/
+theorem pluginsWellFormed_iff (p : Project) :
+    pluginsWellFormed p = true ↔
+      ∀ t ∈ p.tracks, (∀ plugin, t.plugin = some plugin → plugin.wellFormed = true) ∧
+        (∀ asset, t.freeze = some asset → t.plugin.isSome = true ∧ asset.wellFormed = true) := by
+  simp [pluginsWellFormed, Option.all_eq_true]
+
 /-- A clip stays well-formed with more tracks and a later next id. -/
 theorem ClipOk.mono {count count' n n' : Nat} {c : Clip} (ok : ClipOk count n c)
     (more : count ≤ count') (later : n ≤ n') : ClipOk count' n' c := by
@@ -489,20 +581,23 @@ theorem replaceClip_pairwise (p : Project) (c : Clip)
 
 /-! ## Commands -/
 
-/-- Every command keeps a well-formed project well-formed. -/
-theorem step_preserves_wellFormed (p q : Project) (n n' : Nat) (c : Command)
-    (wf : p.wellFormed n = true) (ok : step p n c = .ok (q, n')) :
-    q.wellFormed n' = true := by
-  unfold Project.wellFormed at wf ⊢
-  simp only [Bool.and_eq_true] at wf ⊢
+/-- `perform` keeps all of a well-formed project well-formed but the plugins. -/
+theorem perform_preserves_tracks_tempo_clips {p q : Project} {n n' : Nat} {c : Command}
+    (wf : (tracksWellFormed p = true ∧ tempoWellFormed p.tempo = true) ∧
+      clipsWellFormed p n = true)
+    (ok : perform p n c = .ok (q, n')) :
+    (tracksWellFormed q = true ∧ tempoWellFormed q.tempo = true) ∧
+      clipsWellFormed q n' = true := by
   obtain ⟨⟨tracksOk, tempoOk⟩, clipsOk⟩ := wf
   rw [clipsWellFormed_iff] at clipsOk ⊢
   rw [tracksWellFormed_iff] at tracksOk ⊢
   obtain ⟨each, ids, apart⟩ := clipsOk
   rcases c with _ | ⟨track, start, length⟩ | ⟨id, track, start⟩ | ⟨id, tick⟩ | ⟨id⟩ |
       ⟨tick, us⟩ | ⟨tick⟩ | ⟨id, start, length, pitch, velocity⟩ | ⟨id, start, pitch⟩ |
-      ⟨track, volume⟩ | ⟨track, muted⟩ | ⟨track, solo⟩ | ⟨track, pan⟩ | ⟨volume⟩ <;>
-    simp only [step, bind, Except.bind, pure, Except.pure, throw, throwThe,
+      ⟨track, volume⟩ | ⟨track, muted⟩ | ⟨track, solo⟩ | ⟨track, pan⟩ | ⟨volume⟩ |
+      ⟨track, format, identifier⟩ | ⟨track⟩ | ⟨track, state⟩ | ⟨track, id, value⟩ |
+      ⟨track, asset⟩ <;>
+    simp only [perform, bind, Except.bind, pure, Except.pure, throw, throwThe,
       MonadExceptOf.throw] at ok <;> repeat' split at ok
   all_goals try (simp at ok; done)
   all_goals simp only [Except.ok.injEq, Prod.mk.injEq] at ok
@@ -720,5 +815,104 @@ theorem step_preserves_wellFormed (p q : Project) (n n' : Nat) (c : Command)
     rename_i inRange
     simp only [gt_iff_lt, Nat.not_lt] at inRange
     exact ⟨⟨⟨tracksOk.1, inRange⟩, tempoOk⟩, each, ids, apart⟩
+  -- The commands on plugins, which keep the volume and the pan of a track.
+  all_goals
+    have trackOk := tracksOk.1 _ (List.mem_of_getElem? ‹p.tracks[_]? = some _›)
+    refine ⟨⟨⟨?_, tracksOk.2⟩, tempoOk⟩, ?_, ids, apart⟩
+    · intro x mx
+      rcases List.mem_or_eq_of_mem_set mx with mx | rfl
+      · exact tracksOk.1 x mx
+      · exact trackOk
+    · intro c mc
+      exact (each c mc).mono (by simp [Project.trackCount]) (Nat.le_refl _)
+
+/-- `perform` keeps the plugins of a project well-formed. -/
+theorem perform_preserves_plugins {p q : Project} {n n' : Nat} {c : Command}
+    (wf : pluginsWellFormed p = true) (ok : perform p n c = .ok (q, n')) :
+    pluginsWellFormed q = true := by
+  rw [pluginsWellFormed_iff] at wf ⊢
+  cases c <;>
+    simp only [perform, bind, Except.bind, pure, Except.pure, throw, throwThe,
+      MonadExceptOf.throw] at ok <;> repeat' split at ok
+  all_goals try (simp at ok; done)
+  all_goals simp only [Except.ok.injEq, Prod.mk.injEq] at ok
+  all_goals obtain ⟨rfl, rfl⟩ := ok
+  -- The commands that change no track.
+  all_goals try exact wf
+  -- addTrack
+  next =>
+    intro t mt
+    simp only [List.mem_append, List.mem_singleton] at mt
+    rcases mt with mt | rfl
+    · exact wf t mt
+    · exact ⟨nofun, nofun⟩
+  -- The others change one track.
+  all_goals
+    have old := wf _ (List.mem_of_getElem? ‹p.tracks[_]? = some _›)
+    intro x mx
+    rcases List.mem_or_eq_of_mem_set mx with mx | rfl
+    · exact wf x mx
+  -- setTrackVolume, setTrackMute, setTrackSolo, setTrackPan
+  iterate 4
+    next => exact old
+  -- setPlugin
+  next => exact ⟨fun _ eq => by cases eq; rfl, nofun⟩
+  -- removePlugin
+  next => exact ⟨nofun, nofun⟩
+  -- setPluginState
+  next =>
+    exact ⟨fun _ eq => by cases eq; rfl, fun asset eq => ⟨rfl, (old.2 asset eq).2⟩⟩
+  -- setPluginParameter
+  next =>
+    rename_i plugin has inRange
+    refine ⟨fun _ eq => ?_, fun asset eq => ⟨rfl, (old.2 asset eq).2⟩⟩
+    cases eq
+    exact insertParameter_wellFormed plugin _ (old.1 plugin has) (Nat.not_lt.mp inRange)
+  -- freezeTrack
+  next =>
+    rename_i has valid
+    refine ⟨old.1, fun _ eq => ?_⟩
+    cases eq
+    exact ⟨by simp [has], by simpa using valid⟩
+
+/-- Removing stale freezes keeps the plugins well-formed. -/
+theorem thaw_preserves_plugins {p after : Project} (wf : pluginsWellFormed after = true) :
+    pluginsWellFormed (p.thaw after) = true := by
+  rw [pluginsWellFormed_iff] at wf ⊢
+  intro t mt
+  simp only [Project.thaw, List.mem_mapIdx] at mt
+  obtain ⟨track, inRange, rfl⟩ := mt
+  have old := wf _ (List.getElem_mem inRange)
+  split
+  · exact old
+  · exact ⟨old.1, nofun⟩
+
+/-- Removing stale freezes keeps the volume and the pan of every track. -/
+theorem thaw_preserves_tracks {p after : Project} (wf : tracksWellFormed after = true) :
+    tracksWellFormed (p.thaw after) = true := by
+  rw [tracksWellFormed_iff] at wf ⊢
+  refine ⟨?_, wf.2⟩
+  intro t mt
+  simp only [Project.thaw, List.mem_mapIdx] at mt
+  obtain ⟨track, inRange, rfl⟩ := mt
+  have old := wf.1 _ (List.getElem_mem inRange)
+  split <;> exact old
+
+/-- Every command keeps a well-formed project well-formed. -/
+theorem step_preserves_wellFormed (p q : Project) (n n' : Nat) (c : Command)
+    (wf : p.wellFormed n = true) (ok : step p n c = .ok (q, n')) :
+    q.wellFormed n' = true := by
+  replace ok := step_perform ok
+  obtain ⟨after, ok, rfl⟩ := ok
+  simp only [Project.wellFormed, Bool.and_eq_true] at wf ⊢
+  obtain ⟨⟨⟨pluginsOk, tracksOk⟩, tempoOk⟩, clipsOk⟩ := wf
+  have rest := perform_preserves_tracks_tempo_clips ⟨⟨tracksOk, tempoOk⟩, clipsOk⟩ ok
+  refine ⟨⟨⟨thaw_preserves_plugins (perform_preserves_plugins pluginsOk ok),
+    thaw_preserves_tracks rest.1.1⟩, rest.1.2⟩, ?_⟩
+  -- The clips are those of `after`, on as many tracks.
+  have clipsOk := rest.2
+  rw [clipsWellFormed_iff] at clipsOk ⊢
+  exact ⟨fun c mc => (clipsOk.1 c mc).mono (by simp [Project.thaw, Project.trackCount])
+    (Nat.le_refl _), clipsOk.2⟩
 
 end Pathos

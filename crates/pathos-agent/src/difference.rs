@@ -1,12 +1,14 @@
 //! What a proposal changes, line by line, as the window shows it (ADR 35).
 
-use pathos_core::{CENTER_PAN, Clip, Note, PPQ, Project, Tick, Track};
+use pathos_core::{
+    AssetRef, CENTER_PAN, Clip, ContentHash, Note, PPQ, Parameter, Plugin, Project, Tick, Track,
+};
 
 /// The beats of a bar, as the ruler and the metronome count them.
 const BEATS_PER_BAR: u64 = 4;
 
-/// The changes from `before` to `after`: tracks, the master volume, tempo
-/// changes, then clips and their notes by id.
+/// The changes from `before` to `after`: tracks with their plugins and
+/// freezes, the master volume, tempo changes, then clips and their notes by id.
 pub fn difference(before: &Project, after: &Project) -> Vec<String> {
     let mut changes = Vec::new();
     for index in 0..after.track_count() {
@@ -18,6 +20,7 @@ pub fn difference(before: &Project, after: &Project) -> Vec<String> {
             }
             Some(old) => changes.extend(track_changes(index, old, new)),
         }
+        changes.extend(plugin_changes(index, before, after));
     }
     if before.master_volume() != after.master_volume() {
         changes.push(format!(
@@ -132,6 +135,77 @@ fn track_changes(index: u64, old: Track, new: Track) -> Vec<String> {
         ));
     }
     changes
+}
+
+fn plugin_changes(index: u64, before: &Project, after: &Project) -> Vec<String> {
+    let name = track_name(index);
+    let mut changes = Vec::new();
+    let (old, new) = (before.plugin(index), after.plugin(index));
+    let called = |plugin: &Plugin| format!("{} {}", plugin.format, plugin.identifier);
+    match (old.map(called), new.map(called)) {
+        (None, Some(new)) => changes.push(format!("add plugin {new} to {name}")),
+        (Some(old), None) => changes.push(format!("remove plugin {old} from {name}")),
+        (Some(old), Some(new)) if old != new => {
+            changes.push(format!("{name} plugin {old} -> {new}"));
+        }
+        _ => {}
+    }
+    // Removing a plugin removes its state and parameters with it.
+    if let Some(new) = new {
+        let old_state = old.and_then(|plugin| plugin.state);
+        if old_state != new.state {
+            let state = |state: Option<ContentHash>| state.map_or("none".into(), short_hash);
+            changes.push(format!(
+                "{name} plugin state {} -> {}",
+                state(old_state),
+                state(new.state)
+            ));
+        }
+        let old: Vec<&Parameter> = before.parameters(index).collect();
+        let new: Vec<&Parameter> = after.parameters(index).collect();
+        for parameter in &old {
+            if !new.iter().any(|other| other.id == parameter.id) {
+                changes.push(format!("{name} plugin: clear parameter {}", parameter.id));
+            }
+        }
+        for parameter in new {
+            if !old.contains(&parameter) {
+                changes.push(format!(
+                    "{name} plugin: set parameter {} to {:?}",
+                    parameter.id,
+                    f64::from_bits(parameter.value)
+                ));
+            }
+        }
+    }
+    let freeze = |plugin: Option<&Plugin>| plugin.and_then(|plugin| plugin.freeze);
+    match (freeze(old), freeze(new)) {
+        (Some(_), None) => changes.push(format!("unfreeze {name}")),
+        (old, Some(new)) if old != Some(new) => {
+            changes.push(format!("freeze {name} to {}", asset(&new)));
+        }
+        _ => {}
+    }
+    changes
+}
+
+/// The first digits of a hash, which tell the assets of a project apart.
+fn short_hash(hash: ContentHash) -> String {
+    hash.to_string().chars().take(8).collect()
+}
+
+fn asset(asset: &AssetRef) -> String {
+    format!(
+        "{}, {} frames at {} Hz, {}",
+        short_hash(asset.hash),
+        asset.frames,
+        asset.rate,
+        if asset.channels == 1 {
+            "mono"
+        } else {
+            "stereo"
+        }
+    )
 }
 
 /// A track as the window names it.
@@ -330,6 +404,71 @@ mod tests {
                 "remove the tempo change at bar 2 beat 1",
                 "add clip 0 on Track 1, bar 1 beat 1, 4 beats, with 2 notes",
             ]
+        );
+    }
+    #[test]
+    fn it_shows_plugins_states_parameters_and_freezes() {
+        let (a, b) = ("a".repeat(64), "b".repeat(64));
+        let half = 0.5f64.to_bits();
+        let added = [
+            "add-track".to_owned(),
+            "set-plugin 0 clap synth".into(),
+            format!("set-plugin-state 0 {a}"),
+            format!("set-plugin-parameter 0 1 {half}"),
+            "set-plugin-parameter 0 2 0".into(),
+            format!("freeze-track 0 {a} 96000 48000 2"),
+        ];
+        let with = |edits: &[&str]| {
+            let lines: Vec<&str> = added.iter().map(String::as_str).collect();
+            project(&[&lines, edits].concat())
+        };
+        assert_eq!(
+            difference(&project(&[]), &with(&[])),
+            [
+                "add Track 1",
+                "add plugin clap synth to Track 1",
+                "Track 1 plugin state none -> aaaaaaaa",
+                "Track 1 plugin: set parameter 1 to 0.5",
+                "Track 1 plugin: set parameter 2 to 0.0",
+                "freeze Track 1 to aaaaaaaa, 96000 frames at 48000 Hz, stereo",
+            ]
+        );
+        assert_eq!(
+            difference(&with(&[]), &with(&["set-plugin-parameter 0 2 1"])),
+            [
+                "Track 1 plugin: set parameter 2 to 5e-324",
+                "unfreeze Track 1",
+            ]
+        );
+        let state = format!("set-plugin-state 0 {b}");
+        let parameter = format!("set-plugin-parameter 0 2 {half}");
+        let freeze = format!("freeze-track 0 {b} 1 44100 1");
+        assert_eq!(
+            difference(&with(&[]), &with(&[&state, &parameter, &freeze])),
+            [
+                "Track 1 plugin state aaaaaaaa -> bbbbbbbb",
+                "Track 1 plugin: clear parameter 1",
+                "Track 1 plugin: set parameter 2 to 0.5",
+                "freeze Track 1 to bbbbbbbb, 1 frames at 44100 Hz, mono",
+            ]
+        );
+        assert_eq!(
+            difference(&with(&[]), &with(&["set-plugin 0 vst3 synth"])),
+            [
+                "Track 1 plugin clap synth -> vst3 synth",
+                "Track 1 plugin state aaaaaaaa -> none",
+                "Track 1 plugin: clear parameter 1",
+                "Track 1 plugin: clear parameter 2",
+                "unfreeze Track 1",
+            ]
+        );
+        assert_eq!(
+            difference(&with(&[]), &with(&["remove-plugin 0"])),
+            ["remove plugin clap synth from Track 1", "unfreeze Track 1"]
+        );
+        assert_eq!(
+            difference(&with(&[]), &with(&["mute-track 0"])),
+            ["mute Track 1"]
         );
     }
 }
