@@ -421,6 +421,12 @@ mod tests {
             refuse(anchor(None, 0, MAX_TICK + 1)),
             format!("the anchor must end by tick {MAX_TICK}")
         );
+        // A range may end on the last tick itself.
+        let last = anchor(None, MAX_TICK - 960, MAX_TICK);
+        let id = proposals
+            .report(&document, String::new(), &[], last)
+            .unwrap();
+        assert_eq!(proposals.status(id), Some(Status::Pending));
     }
 
     #[test]
