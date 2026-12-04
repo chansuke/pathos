@@ -10,9 +10,17 @@ permissions:
   contents: read
 
 jobs:
-  mutants:
+  # Each shard selects the same mutants and tests every Nth of them, so the
+  # shards together test each mutant once. The schedule mutates far more, so
+  # it uses more shards.
+  shard:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(github.event_name == 'pull_request' && '[0, 1, 2, 3]' || '[0, 1, 2, 3, 4, 5, 6, 7]') }}
+    name: shard (${{ matrix.shard }}/${{ strategy.job-total }})
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -56,6 +64,7 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           PATHOS_MODEL: ${{ github.workspace }}/spec/.lake/build/bin/pathos-model
+          SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
         run: |
           status=0
           while read -r name; do
@@ -72,13 +81,16 @@ jobs:
             esac
             [ "$EVENT" = pull_request ] && args+=(--in-diff "$RUNNER_TEMP/$name.diff")
             nix develop -c cargo mutants -p "$package" --test-package "$package" \
+              --shard "$SHARD" --sharding round-robin \
               -o "$RUNNER_TEMP/$name" "${args[@]}" || status=1
           done < "$RUNNER_TEMP/packages.txt"
           exit "$status"
       - name: Report the mutants the tests missed
         if: ${{ !cancelled() }}
+        env:
+          SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
         run: |
-          echo "### Mutants" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Mutants, shard $SHARD" >> "$GITHUB_STEP_SUMMARY"
           for out in "$RUNNER_TEMP"/*/mutants.out; do
             [ -d "$out" ] || continue
             name=$(basename "$(dirname "$out")")
@@ -92,3 +104,15 @@ jobs:
               fi
             } >> "$GITHUB_STEP_SUMMARY"
           done
+
+  # The check that a pull request requires: every shard ran and passed.
+  mutants:
+    needs: shard
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every shard to pass
+        env:
+          SHARD_RESULT: ${{ needs.shard.result }}
+        run: test "$SHARD_RESULT" = success
