@@ -1,5 +1,6 @@
 //! The deterministic render of pathos (ADR 15): the note schedule of a
-//! project, played by the devices of its tracks (ADR 38).
+//! project, played by the devices of its tracks (ADR 38), and the stored
+//! audio of its frozen tracks (ADR 41).
 //!
 //! The reference render of a project is the render of its frames from 0 on,
 //! with every device reset before frame 0. It is the same however it is cut
@@ -10,16 +11,20 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::ops::Range;
+use std::sync::Arc;
 
 use pathos_core::{
-    CENTER_PAN, Event, MAX_PAN, MAX_TICK, PPQ, Project, TempoMap, Tick, UNITY_VOLUME,
+    AssetRef, CENTER_PAN, Event, MAX_PAN, MAX_TICK, PPQ, Project, TempoMap, Tick, UNITY_VOLUME,
 };
 
 pub use pathos_dsp::{FREQUENCIES, Frame};
 use pathos_dsp::{Tone, Triangle};
 
-use crate::track::{Note, Track, TrackState};
+pub use crate::audio::{Assets, Audio, AudioCache, AudioError, AudioProblem, Samples, find};
+use crate::track::{Frozen, Note};
+pub use crate::track::{Track, TrackState};
 
+mod audio;
 mod track;
 pub mod wav;
 
@@ -37,20 +42,49 @@ const BEAT_PITCH: usize = 81;
 /// The level of a click, below a note at full velocity.
 const CLICK_LEVEL: f32 = 0.5;
 
-/// The reference render: the first `frames` frames of the project at
-/// `sample_rate`. Each track is weighted by its volume (ADR 20) and placed by
-/// its pan (ADR 21), and every note by the master volume (ADR 24).
-pub fn render(project: &Project, sample_rate: NonZeroU32, frames: usize) -> Vec<Frame> {
-    let score = Score::new(project, sample_rate);
-    let mut out = vec![[0.0; 2]; frames];
-    score.render(&mut score.new_state(), 0, &mut out);
-    out
+/// The frames of a project, and what is missing from them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Render {
+    pub frames: Vec<Frame>,
+    /// The tracks of [`unfrozen_tracks`], which are silent in the frames.
+    pub unfrozen: Vec<u64>,
 }
 
-/// The notes of a project at one sample rate and the devices that play them.
-/// It does not change; what a render keeps from one frame to the next is a
-/// [`State`]. Playback builds a score off the audio thread for each edit and
-/// renders it block by block (ADR 18).
+/// The reference render: the first `frames` frames of the project at
+/// `sample_rate`, with `assets` for its frozen tracks. Each track is weighted
+/// by its volume (ADR 20) and placed by its pan (ADR 21), and all by the
+/// master volume (ADR 24). An asset that is missing or cannot be converted to
+/// the rate is an error, also one of a track that is not heard.
+pub fn render(
+    project: &Project,
+    sample_rate: NonZeroU32,
+    frames: usize,
+    assets: &Assets,
+) -> Result<Render, AudioError> {
+    let score = Score::new(project, sample_rate, assets)?;
+    Ok(Render {
+        frames: score.first(frames),
+        unfrozen: score.unfrozen,
+    })
+}
+
+/// The tracks that would be heard but are silent, since they have a plugin
+/// and are not frozen (ADR 41). One without notes counts too, since a plugin
+/// can sound without them.
+pub fn unfrozen_tracks(project: &Project) -> Vec<u64> {
+    (0..project.track_count())
+        .filter(|&track| {
+            let plugin = project.plugin(track);
+            plugin.is_some_and(|plugin| plugin.freeze.is_none()) && project.heard(track)
+        })
+        .collect()
+}
+
+/// The notes of a project at one sample rate, the devices that play them, and
+/// the audio of its frozen tracks. It does not change; what a render keeps
+/// from one frame to the next is a [`State`]. Playback builds a score off the
+/// audio thread for each edit and renders its [tracks](Self::tracks) block by
+/// block, each with a state that the scores share (ADR 39).
 #[derive(Clone, Debug)]
 pub struct Score {
     /// Each track of the project. They are added up in this order, which
@@ -63,6 +97,7 @@ pub struct Score {
     rate: NonZeroU32,
     /// Whether a click sounds on every beat (ADR 23).
     metronome: bool,
+    unfrozen: Vec<u64>,
 }
 
 /// What a render of a [`Score`] keeps from one frame to the next: for each
@@ -85,13 +120,41 @@ fn gains(track: pathos_core::Track) -> Frame {
 }
 
 impl Score {
-    pub fn new(project: &Project, sample_rate: NonZeroU32) -> Self {
+    /// A score with the audio of its frozen tracks from `assets`, converted
+    /// to `sample_rate`.
+    pub fn new(
+        project: &Project,
+        sample_rate: NonZeroU32,
+        assets: &Assets,
+    ) -> Result<Self, AudioError> {
+        Self::cached(project, sample_rate, &mut AudioCache::default(), |asset| {
+            find(assets, asset)
+        })
+    }
+
+    /// A score like that of [`new`](Self::new). It takes the audio of its
+    /// frozen tracks from the living scores made with the same `cache`, and
+    /// asks `load` only for an asset that none of them has at this rate.
+    pub fn cached<E: From<AudioError>>(
+        project: &Project,
+        sample_rate: NonZeroU32,
+        cache: &mut AudioCache,
+        mut load: impl FnMut(&AssetRef) -> Result<Arc<Audio>, E>,
+    ) -> Result<Self, E> {
+        cache.clean();
         // Exactly 1 at volume 1000, which leaves every level as it was before
         // the project had a master volume (ADR 24).
         let master = f32::from(project.master_volume()) / f32::from(UNITY_VOLUME);
         let mut notes = vec![Vec::new(); project.track_count() as usize];
         let mut sounding = BTreeMap::new();
-        for event in project.schedule(sample_rate.get().into()) {
+        // A plugin takes the place of the instrument, also while the track is
+        // not frozen.
+        let plays_notes = |event: &Event| {
+            let (Event::On { track, .. } | Event::Off { track, .. }) = event;
+            project.plugin(*track).is_none()
+        };
+        let events = project.schedule(sample_rate.get().into());
+        for event in events.into_iter().filter(plays_notes) {
             match event {
                 Event::On {
                     sample,
@@ -125,22 +188,34 @@ impl Score {
         }
         let tracks = (0..)
             .zip(notes)
-            .map(|(track, notes)| Track {
-                instrument: Triangle {
-                    rate: sample_rate,
-                    gains: gains(project.track(track).unwrap_or_default()),
-                    master,
-                },
-                notes,
+            .map(|(track, notes)| {
+                let gains = gains(project.track(track).unwrap_or_default());
+                let freeze = project.plugin(track).and_then(|plugin| plugin.freeze);
+                let audio = freeze.map(|asset| cache.get(&asset, sample_rate, &mut load));
+                let frozen = audio.transpose()?.map(|audio| Frozen {
+                    audio,
+                    levels: gains.map(|gain| gain * master),
+                    heard: project.heard(track),
+                });
+                Ok(Track {
+                    instrument: Triangle {
+                        rate: sample_rate,
+                        gains,
+                        master,
+                    },
+                    notes,
+                    frozen,
+                })
             })
-            .collect();
-        Self {
+            .collect::<Result<_, E>>()?;
+        Ok(Self {
             tracks,
             looped: None,
             tempo: project.tempo_map(),
             rate: sample_rate,
             metronome: false,
-        }
+            unfrozen: unfrozen_tracks(project),
+        })
     }
 
     /// The score, whose playback repeats `ticks` (ADR 22). The range is turned
@@ -208,6 +283,17 @@ impl Score {
         beat
     }
 
+    /// The tracks, in the order in which they are added up. Playback renders
+    /// each with a state that outlives the score (ADR 39).
+    pub fn tracks(&self) -> &[Track] {
+        &self.tracks
+    }
+
+    /// The tracks of [`unfrozen_tracks`], which are silent in the score.
+    pub fn unfrozen(&self) -> &[u64] {
+        &self.unfrozen
+    }
+
     /// The frames that playback repeats, if any.
     pub fn looped_frames(&self) -> Option<Range<u64>> {
         self.looped.clone()
@@ -230,30 +316,25 @@ impl Score {
         }
     }
 
-    /// Releases the notes that sound, as at the end of a loop. Their tails
-    /// ring on over the next frames, whichever those are.
-    pub fn release(&self, state: &mut State) {
-        for (track, state) in self.tracks.iter().zip(&mut state.tracks) {
-            track.release(state);
-        }
+    /// The first `frames` frames, from reset devices.
+    pub fn first(&self, frames: usize) -> Vec<Frame> {
+        let mut out = vec![[0.0; 2]; frames];
+        self.render(&mut self.new_state(), 0, &mut out);
+        out
     }
 
     /// Writes the frames from `start` on to `out`, and leaves `state`, which
     /// [`new_state`](Self::new_state) of this score made, as it is after
     /// them. Blocks rendered one after another join into the render of the
-    /// whole. Before a frame that does not follow the last one rendered,
-    /// [`reset`](Self::reset) or [`release`](Self::release) the state.
+    /// whole. At a frame that does not follow the last one rendered, as at
+    /// the end of a loop, the notes that sound are released and their tails
+    /// ring on, unless the state was [`reset`](Self::reset).
     pub fn render(&self, state: &mut State, start: u64, out: &mut [Frame]) {
-        self.render_song(state, start, out);
-        self.add_clicks(start, out);
-    }
-
-    /// [`Score::render`] without the metronome: the notes alone.
-    pub fn render_song(&self, state: &mut State, start: u64, out: &mut [Frame]) {
         out.fill([0.0; 2]);
         for (track, state) in self.tracks.iter().zip(&mut state.tracks) {
-            track.add(state, start.into(), out);
+            track.add(state, start, out);
         }
+        self.add_clicks(start, out);
     }
 
     /// Adds the metronome's clicks that sound in `out`, which holds the frames

@@ -2,10 +2,12 @@
 //! the window as a request on its socket (ADR 35).
 
 use std::io::{self, BufRead, Write};
+use std::path::Path;
 
 use serde_json::{Value, json};
 
-use pathos_core::Document;
+use pathos_core::{Document, Project};
+use pathos_measure::Assets;
 
 use crate::protocol::{Anchor, Request, Response};
 
@@ -30,9 +32,14 @@ freeze); remove-plugin TRACK; set-plugin-state TRACK HASH (removes the \
 parameters set before it); set-plugin-parameter TRACK ID VALUE (ID is below \
 2^32 and VALUE is the bits of a 64-bit float as a decimal number); \
 freeze-track TRACK HASH FRAMES RATE CHANNELS (records audio that plays in \
-place of the plugin; FRAMES and RATE are from 1 to 2^32 - 1 and CHANNELS is 1 \
-or 2). A HASH is 64 lowercase hex digits. A change to the tempo, or to a \
-track's notes or plugin, removes the track's freeze. Clips on a track must not overlap and nothing may \
+place of the plugin, frame 0 of it at the start of the song; FRAMES and RATE \
+are from 1 to 2^32 - 1 and CHANNELS is 1 or 2). A HASH is 64 lowercase hex \
+digits and names audio or a plugin state in the folder beside the project \
+file. A command with one is refused unless the project was saved, its folder \
+has what the HASH names, and the numbers are right. A track with a plugin \
+plays its audio while it is frozen and is silent otherwise; its notes do not \
+sound in either case. A change to the tempo, or to a track's notes or plugin, \
+removes the track's freeze. Clips on a track must not overlap and nothing may \
 lie beyond tick 2^40.";
 
 fn tools() -> Value {
@@ -80,7 +87,13 @@ fn tools() -> Value {
                 each octave band in dBFS, and the loudness, true peak and \
                 correlation of each bar (four beats). Each track is measured \
                 alone, soloed and unmuted, at its volume and pan; the master as \
-                it is heard. Levels are absent for silence. No audio is given, \
+                it is heard. Levels are absent for silence. A frozen track is \
+                measured with its frozen audio. A track whose plugin is not \
+                frozen has no sound in the render: unfrozen is true for each \
+                such track, whose measurements are those of silence and not \
+                of its sound, and unfrozen_tracks lists those that would be \
+                heard, which the measurements of the master lack. Say so in a \
+                review. No audio is given, \
                 so a review from these numbers cannot judge sound beyond them; \
                 say so in findings that depend on it. Songs over ten minutes \
                 are refused.",
@@ -136,18 +149,21 @@ fn tools() -> Value {
 }
 
 /// Serves MCP messages from `input`, one JSON-RPC message per line, until it
-/// ends. `call` sends a request to the window.
+/// ends. `call` sends a request to the window. `load` reads the assets that
+/// the frozen tracks of a project play from beside its file, or tells why it
+/// cannot.
 pub fn serve(
     input: impl BufRead,
     mut output: impl Write,
     mut call: impl FnMut(&Request) -> io::Result<Response>,
+    mut load: impl FnMut(&Path, &Project) -> Result<Assets, String>,
 ) -> io::Result<()> {
     for line in input.lines() {
         let line = line?;
         if line.trim().is_empty() {
             continue;
         }
-        if let Some(reply) = answer(&line, &mut call) {
+        if let Some(reply) = answer(&line, &mut call, &mut load) {
             writeln!(output, "{reply}")?;
             output.flush()?;
         }
@@ -156,7 +172,11 @@ pub fn serve(
 }
 
 /// The reply to one message, or none for a notification or a reply.
-fn answer(line: &str, call: &mut impl FnMut(&Request) -> io::Result<Response>) -> Option<Value> {
+fn answer(
+    line: &str,
+    call: &mut impl FnMut(&Request) -> io::Result<Response>,
+    load: &mut impl FnMut(&Path, &Project) -> Result<Assets, String>,
+) -> Option<Value> {
     let message: Value = match serde_json::from_str(line) {
         Ok(message) => message,
         Err(error) => return Some(failure(Value::Null, -32700, &error.to_string())),
@@ -192,7 +212,7 @@ fn answer(line: &str, call: &mut impl FnMut(&Request) -> io::Result<Response>) -
         "tools/call" => match tool_request(&params) {
             Err(message) => failure(id, -32602, &message),
             Ok(Tool::Relay(request)) => success(id, tool_result(call(&request))),
-            Ok(Tool::Measure) => success(id, measurements(call(&Request::File))),
+            Ok(Tool::Measure) => success(id, measurements(call(&Request::File), load)),
         },
         _ => failure(id, -32601, &format!("no method {method}")),
     })
@@ -275,23 +295,47 @@ fn tool_request(params: &Value) -> Result<Tool, String> {
 
 /// The result of `get_measurements` from the window's response to a request
 /// for its project file.
-fn measurements(response: io::Result<Response>) -> Value {
-    let text = match response {
-        Ok(Response::File { text }) => text,
+fn measurements(
+    response: io::Result<Response>,
+    load: &mut impl FnMut(&Path, &Project) -> Result<Assets, String>,
+) -> Value {
+    let (text, path) = match response {
+        Ok(Response::File { text, path }) => (text, path),
         Ok(Response::Error { .. }) | Err(_) => return tool_result(response),
         Ok(_) => return tool_result(Ok(Response::error("the window did not send its file"))),
     };
-    let measured = Document::load(&text)
-        .map_err(|error| format!("the project file does not load: {error}"))
-        .and_then(|document| {
-            pathos_measure::measure(document.history().present()).map_err(|error| error.to_string())
-        })
-        // Compact, since a song has many bars and the agent reads it whole.
-        .map(|report| serde_json::to_string(&report).unwrap_or_default());
-    match measured {
+    match measure(&text, path.as_deref().map(Path::new), load) {
         Ok(text) => json!({"content": [{"type": "text", "text": text}], "isError": false}),
         Err(text) => json!({"content": [{"type": "text", "text": text}], "isError": true}),
     }
+}
+
+/// Measures the project in `text`, whose file is at `path`.
+fn measure(
+    text: &str,
+    path: Option<&Path>,
+    load: &mut impl FnMut(&Path, &Project) -> Result<Assets, String>,
+) -> Result<String, String> {
+    let document =
+        Document::load(text).map_err(|error| format!("the project file does not load: {error}"))?;
+    let project = document.history().present();
+    let frozen = (0..project.track_count())
+        .filter_map(|track| project.plugin(track))
+        .any(|plugin| plugin.freeze.is_some());
+    let assets = match path {
+        Some(path) if frozen => load(path, project)?,
+        None if frozen => {
+            return Err(
+                "the audio of the frozen tracks cannot be found: the project was \
+                        never saved, or its path is not UTF-8"
+                    .into(),
+            );
+        }
+        _ => Assets::new(),
+    };
+    let report = pathos_measure::measure(project, &assets).map_err(|error| error.to_string())?;
+    // Compact, since a song has many bars and the agent reads it whole.
+    Ok(serde_json::to_string(&report).unwrap_or_default())
 }
 
 /// The result of a tool call: the window's response as JSON text, an error
@@ -333,10 +377,15 @@ mod tests {
         let input: String = messages.iter().map(|m| format!("{m}\n")).collect();
         let mut output = Vec::new();
         let mut requests = Vec::new();
-        serve(input.as_bytes(), &mut output, |request| {
-            requests.push(request.clone());
-            respond(request)
-        })
+        serve(
+            input.as_bytes(),
+            &mut output,
+            |request| {
+                requests.push(request.clone());
+                respond(request)
+            },
+            |_, _| unreachable!(),
+        )
         .unwrap();
         let replies = String::from_utf8(output)
             .unwrap()
@@ -448,6 +497,7 @@ mod tests {
         let (replies, requests) = exchange(&[call("get_measurements")], |_| {
             Ok(Response::File {
                 text: "add-track\nadd-clip 0 0 3840\nadd-note 0 0 3840 69 100\n".into(),
+                path: None,
             })
         });
         assert_eq!(requests, [Request::File]);
@@ -468,6 +518,7 @@ mod tests {
         let (replies, _) = exchange(&[call("get_measurements")], |_| {
             Ok(Response::File {
                 text: "delete-clip 0\n".into(),
+                path: None,
             })
         });
         assert_eq!(
@@ -560,7 +611,13 @@ mod tests {
         assert_eq!(replies[3]["error"]["code"], -32601);
 
         let mut output = Vec::new();
-        serve("not json\n".as_bytes(), &mut output, |_| unreachable!()).unwrap();
+        serve(
+            "not json\n".as_bytes(),
+            &mut output,
+            |_| unreachable!(),
+            |_, _| unreachable!(),
+        )
+        .unwrap();
         let reply: Value = serde_json::from_slice(&output).unwrap();
         assert_eq!(
             (reply["id"].clone(), reply["error"]["code"].clone()),
@@ -804,6 +861,7 @@ mod tests {
         let (replies, _) = exchange(&[call], |_| {
             Ok(Response::File {
                 text: "add-track\nadd-clip 0 0 1152960\n".into(),
+                path: None,
             })
         });
         assert_eq!(replies[0]["result"]["isError"], true);
@@ -817,12 +875,121 @@ mod tests {
             {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{}}\n\
             {\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"ping\"}\n";
         let mut output = Vec::new();
-        serve(input.as_bytes(), &mut output, |_| unreachable!()).unwrap();
+        serve(
+            input.as_bytes(),
+            &mut output,
+            |_| unreachable!(),
+            |_, _| unreachable!(),
+        )
+        .unwrap();
         let replies: Vec<Value> = String::from_utf8(output)
             .unwrap()
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
         assert_eq!(replies, [json!({"jsonrpc": "2.0", "id": 8, "result": {}})]);
+    }
+
+    /// The assets come from beside the path that the window sends with the
+    /// project, and only for one with a frozen track. An error tells what is
+    /// wrong.
+    #[test]
+    fn measurements_use_the_assets_beside_the_project() {
+        use std::cell::RefCell;
+        use std::num::NonZeroU32;
+        use std::sync::Arc;
+
+        use pathos_core::ContentHash;
+        use pathos_render::{Audio, Samples};
+
+        let hash = ContentHash::new(&"a".repeat(64)).unwrap();
+        let unfrozen = "add-track\nadd-track\nset-plugin 0 clap a\nset-plugin 1 clap b\n";
+        let frozen = format!("{unfrozen}freeze-track 1 {hash} 4800 48000 1\n");
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                          "params": {"name": "get_measurements"}});
+        let loads = RefCell::new(Vec::new());
+        let measure = |text: &str, path: Option<&str>, loaded: Result<Assets, String>| {
+            let mut output = Vec::new();
+            let response = Response::File {
+                text: text.into(),
+                path: path.map(str::to_string),
+            };
+            serve(
+                format!("{call}\n").as_bytes(),
+                &mut output,
+                |_| Ok(response.clone()),
+                |path, project| {
+                    let path = path.to_str().unwrap().to_string();
+                    loads.borrow_mut().push((path, project.track_count()));
+                    loaded.clone()
+                },
+            )
+            .unwrap();
+            let reply: Value = serde_json::from_slice(&output).unwrap();
+            let text = &reply["result"]["content"][0]["text"];
+            let text = text.as_str().unwrap().to_string();
+            (reply["result"]["isError"] == true, text)
+        };
+        let sound = Audio {
+            rate: NonZeroU32::new(48_000).unwrap(),
+            samples: Samples::Mono(vec![[0.5]; 4800]),
+        };
+        let assets = Assets::from([(hash, Arc::new(sound))]);
+        let (error, text) = measure(&frozen, Some("/songs/a.pathos"), Ok(assets));
+        assert!(!error, "{text}");
+        let report: pathos_measure::Report = serde_json::from_str(&text).unwrap();
+        assert_eq!(report.seconds, 0.1);
+        assert_eq!(report.unfrozen_tracks, [0]);
+        let unfrozen_flags: Vec<_> = report.tracks.iter().map(|track| track.unfrozen).collect();
+        assert_eq!(unfrozen_flags, [true, false]);
+        assert!(report.master.true_peak.is_some());
+        // An agent reads these names, which the description of the tool has.
+        for name in ["\"unfrozen_tracks\":[0]", "\"unfrozen\":true"] {
+            assert!(text.contains(name), "{name} in {text}");
+        }
+        assert_eq!(loads.take(), [("/songs/a.pathos".to_string(), 2)]);
+
+        for path in [None, Some("/songs/a.pathos")] {
+            let (error, text) = measure(unfrozen, path, Err("not read".into()));
+            assert!(!error, "{text}");
+            assert!(text.contains("\"unfrozen_tracks\":[0,1]"), "{text}");
+        }
+        assert_eq!(
+            measure(&frozen, None, Err("not read".into())),
+            (
+                true,
+                "the audio of the frozen tracks cannot be found: the project was never saved, \
+                 or its path is not UTF-8"
+                    .into()
+            )
+        );
+        assert!(loads.take().is_empty());
+        assert_eq!(
+            measure(&frozen, Some("a"), Err("its file is missing".into())),
+            (true, "its file is missing".into())
+        );
+        assert_eq!(
+            measure(&frozen, Some("a"), Ok(Assets::new())),
+            (true, format!("asset {hash}: the render does not have it"))
+        );
+    }
+
+    /// The text that an agent reads about plugins says what the tools do.
+    #[test]
+    fn the_tools_explain_frozen_and_unfrozen_tracks() {
+        let tools = tools();
+        let description = |name: &str| {
+            let tools = tools.as_array().unwrap();
+            let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
+            tool["description"].as_str().unwrap().to_string()
+        };
+        let measurements = description("get_measurements");
+        for name in ["unfrozen_tracks", "unfrozen is true"] {
+            assert!(measurements.contains(name), "{name} in {measurements}");
+        }
+        for name in ["propose_commands", "report_finding"] {
+            let text = description(name);
+            assert!(text.contains("unless the project was saved"), "{text}");
+        }
     }
 }

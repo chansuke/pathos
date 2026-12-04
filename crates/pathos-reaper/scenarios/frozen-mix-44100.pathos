@@ -1,0 +1,28 @@
+add-track
+add-track
+add-track
+add-track
+add-track
+add-clip 0 0 3840
+add-note 0 0 1500 69 100
+add-note 0 1800 1200 60 127
+add-clip 4 0 1920
+add-note 1 0 1920 64 127
+add-clip 1 0 1920
+add-note 2 100 1000 72 127
+set-tempo 1920 400000
+set-plugin 1 clap synth
+set-plugin 2 vst3 synth
+set-plugin 3 clap synth
+set-plugin 4 clap synth
+set-track-volume 0 900
+set-track-pan 0 130
+set-track-volume 1 700
+set-track-pan 1 40
+set-track-volume 2 1300
+set-track-pan 2 155
+mute-track 3
+freeze-track 1 feeabd55ee30a62741a501d6b7f94d0994613a0bb2a39eb5ddb892867dd0aaf7 60001 44100 1
+freeze-track 2 3b2d2f3b64fd91de6e377467dc07b92af7b856fea202a5b1a6221022756e4ad9 75007 44100 2
+freeze-track 3 feeabd55ee30a62741a501d6b7f94d0994613a0bb2a39eb5ddb892867dd0aaf7 60001 44100 1
+set-master-volume 800

@@ -56,7 +56,7 @@ impl fmt::Debug for PluginIdentifier {
 
 /// The hash of an asset (ADR 40) or of a plugin's state (ADR 41), written as
 /// 64 lowercase hex digits.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[cfg_attr(kani, derive(kani::Arbitrary))]
 pub struct ContentHash {
     /// The first 32 digits. Two numbers are compared without a loop, which
@@ -77,6 +77,22 @@ impl ContentHash {
             high: u128::from_str_radix(high, 16).ok()?,
             low: u128::from_str_radix(low, 16).ok()?,
         })
+    }
+
+    /// The hash whose digits are those of `bytes`, two for each byte.
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        ContentHash {
+            high: u128::from_be_bytes(std::array::from_fn(|index| bytes[index])),
+            low: u128::from_be_bytes(std::array::from_fn(|index| bytes[16 + index])),
+        }
+    }
+
+    /// The bytes that [`from_bytes`](Self::from_bytes) makes the hash from.
+    pub fn to_bytes(self) -> [u8; 32] {
+        let mut bytes = [0; 32];
+        bytes[..16].copy_from_slice(&self.high.to_be_bytes());
+        bytes[16..].copy_from_slice(&self.low.to_be_bytes());
+        bytes
     }
 }
 
@@ -122,14 +138,18 @@ impl fmt::Display for PluginFormat {
     }
 }
 
-/// A reference to an asset, a piece of audio (ADR 40).
+/// A reference to an asset, a piece of audio (ADR 40). Only this crate makes
+/// one, so its numbers are in range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(kani, derive(kani::Arbitrary))]
+#[non_exhaustive]
 pub struct AssetRef {
     pub hash: ContentHash,
+    /// Not 0.
     pub frames: u32,
-    /// In samples per second.
+    /// In samples per second, and not 0.
     pub rate: u32,
+    /// 1 or 2.
     pub channels: u8,
 }
 
@@ -148,6 +168,15 @@ impl AssetRef {
             channels,
         })
     }
+}
+
+/// What an edit refers to outside the project file, in the folder beside it
+/// (ADR 40, ADR 41).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reference {
+    Asset(AssetRef),
+    /// The state of a plugin.
+    State(ContentHash),
 }
 
 /// A plugin on a track. Its parameters are in
@@ -210,6 +239,19 @@ mod tests {
         ] {
             assert_eq!(ContentHash::new(&text), None, "{text:?}");
         }
+    }
+
+    #[test]
+    fn a_hash_is_its_digits_in_bytes() {
+        let text = "00".repeat(15) + "01fe" + &"20".repeat(14) + "0a";
+        let hash = ContentHash::new(&text).unwrap();
+        let mut bytes = [0x20; 32];
+        bytes[..15].fill(0);
+        bytes[15] = 0x01;
+        bytes[16] = 0xfe;
+        bytes[31] = 0x0a;
+        assert_eq!(hash.to_bytes(), bytes);
+        assert_eq!(ContentHash::from_bytes(bytes), hash);
     }
 
     #[test]

@@ -11,20 +11,34 @@ use syn::visit::Visit;
 /// The workspace crates each crate may depend on, outside its
 /// dev-dependencies. pathos-core comes first and depends on nothing, so the
 /// Lean model is its whole specification (ADR 3). pathos-dsp knows nothing of
-/// the project (ADR 38).
+/// the project (ADR 38), and neither does pathos-assets (ADR 40).
+/// pathos-folder is where the hashes of the project and the files of
+/// pathos-assets meet, so the core and the render read no files.
 const CRATES: &[(&str, &[&str])] = &[
     ("pathos-core", &[]),
     ("pathos-dsp", &[]),
+    ("pathos-assets", &[]),
     ("pathos-render", &["pathos-core", "pathos-dsp"]),
+    (
+        "pathos-folder",
+        &["pathos-assets", "pathos-core", "pathos-render"],
+    ),
     ("pathos-measure", &["pathos-core", "pathos-render"]),
     ("pathos-playback", &["pathos-core", "pathos-render"]),
     ("pathos-reaper", &["pathos-core", "pathos-render"]),
-    ("pathos-agent", &["pathos-core", "pathos-measure"]),
+    // Only `pathos-mcp` uses the folder, and passes what it reads in. The
+    // window passes its check in.
+    (
+        "pathos-agent",
+        &["pathos-core", "pathos-folder", "pathos-measure"],
+    ),
     (
         "pathos",
         &[
             "pathos-agent",
+            "pathos-assets",
             "pathos-core",
+            "pathos-folder",
             "pathos-playback",
             "pathos-render",
         ],

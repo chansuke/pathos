@@ -8,9 +8,10 @@ use std::num::NonZeroU32;
 use std::ops::Range;
 
 use pathos_core::{Command, Event, PPQ, Project, Tick, UNITY_VOLUME};
-use pathos_render::Frame;
+use pathos_render::{AudioCache, AudioError, Frame, Score};
 use serde::{Deserialize, Serialize};
 
+pub use pathos_render::Assets;
 pub use signal::BANDS;
 
 /// The rate at which a project is rendered to be measured.
@@ -26,9 +27,12 @@ const BEATS_PER_BAR: u64 = 4;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Report {
     pub sample_rate: u32,
-    /// The length of the song: up to the end of its last clip or its last
-    /// note, whichever is later.
+    /// The length of the song: up to the end of its last clip, its last note
+    /// or the audio of its frozen tracks, whichever is latest.
     pub seconds: f64,
+    /// The tracks that the master lacks: they would be heard, but their
+    /// plugin is not frozen, so the render has no sound for them (ADR 41).
+    pub unfrozen_tracks: Vec<u64>,
     pub master: Measurements,
     /// Each track as it sounds alone, soloed and unmuted, at its volume and
     /// pan.
@@ -39,6 +43,9 @@ pub struct Report {
 pub struct TrackMeasurements {
     pub track: u64,
     pub muted: bool,
+    /// Whether the track has a plugin that is not frozen. Its measurements
+    /// are then those of silence and not of its sound.
+    pub unfrozen: bool,
     #[serde(flatten)]
     pub measurements: Measurements,
 }
@@ -92,9 +99,40 @@ impl std::fmt::Display for TooLong {
 
 impl std::error::Error for TooLong {}
 
-/// Renders `project` at [`SAMPLE_RATE`] and measures the master and each
-/// track.
-pub fn measure(project: &Project) -> Result<Report, TooLong> {
+/// Why a project was not measured.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MeasureError {
+    TooLong(TooLong),
+    /// The audio of a frozen track is missing or cannot be converted.
+    Audio(AudioError),
+}
+
+impl std::fmt::Display for MeasureError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MeasureError::TooLong(error) => error.fmt(f),
+            MeasureError::Audio(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for MeasureError {}
+
+impl From<TooLong> for MeasureError {
+    fn from(error: TooLong) -> Self {
+        MeasureError::TooLong(error)
+    }
+}
+
+impl From<AudioError> for MeasureError {
+    fn from(error: AudioError) -> Self {
+        MeasureError::Audio(error)
+    }
+}
+
+/// Renders `project` with `assets` at [`SAMPLE_RATE`] and measures the master
+/// and each track.
+pub fn measure(project: &Project, assets: &Assets) -> Result<Report, MeasureError> {
     const RATE: NonZeroU32 = match NonZeroU32::new(SAMPLE_RATE) {
         Some(rate) => rate,
         None => panic!("SAMPLE_RATE is not zero"),
@@ -102,19 +140,32 @@ pub fn measure(project: &Project) -> Result<Report, TooLong> {
     let frames = check_length(project)?;
     let seconds = frames as f64 / f64::from(SAMPLE_RATE);
     let bars = bars(project, frames);
-    let measured =
-        |project: &Project| measurements(&pathos_render::render(project, RATE, frames), &bars);
-    let tracks = (0..project.track_count())
-        .map(|track| TrackMeasurements {
-            track,
-            muted: project.track(track).is_some_and(|settings| settings.muted),
-            measurements: measured(&alone(project, track)),
+    let mut cache = AudioCache::default();
+    let mut score = |project: &Project| {
+        Score::cached(project, RATE, &mut cache, |asset| {
+            pathos_render::find(assets, asset)
         })
-        .collect();
+    };
+    // It has the audio of every track, so the scores of the tracks take it
+    // from here and do not convert it again.
+    let master = score(project)?;
+    let measured = |score: &Score| measurements(&score.first(frames), &bars);
+    let tracks = (0..project.track_count())
+        .map(|track| {
+            let alone = score(&alone(project, track))?;
+            Ok(TrackMeasurements {
+                track,
+                muted: project.track(track).is_some_and(|settings| settings.muted),
+                unfrozen: alone.unfrozen().contains(&track),
+                measurements: measured(&alone),
+            })
+        })
+        .collect::<Result<_, AudioError>>()?;
     Ok(Report {
         sample_rate: SAMPLE_RATE,
         seconds: round(seconds),
-        master: measured(project),
+        unfrozen_tracks: master.unfrozen().to_vec(),
+        master: measured(&master),
         tracks,
     })
 }
@@ -158,8 +209,9 @@ fn alone(project: &Project, track: u64) -> Project {
     alone
 }
 
-/// The frames of the song: up to the end of the last clip, or of the last
-/// note if that is later. A note fades out within its own length (ADR 15).
+/// The frames of the song: up to the end of the last clip, of the last note
+/// or of the audio of a frozen track. A note fades out within its own length
+/// (ADR 15), while frozen audio can ring on after the last clip.
 fn song_frames(project: &Project) -> u64 {
     let rate = u64::from(SAMPLE_RATE);
     let tempo = project.tempo_map();
@@ -191,7 +243,12 @@ fn song_frames(project: &Project) -> u64 {
         .map_or(0, |event| match *event {
             Event::On { sample, .. } | Event::Off { sample, .. } => sample,
         });
-    u64::try_from(clips.max(notes)).unwrap_or(u64::MAX)
+    let frozen = (0..project.track_count())
+        .filter_map(|track| project.plugin(track)?.freeze)
+        .map(|asset| (u128::from(asset.frames) * u128::from(rate)).div_ceil(asset.rate.into()))
+        .max()
+        .unwrap_or(0);
+    u64::try_from(clips.max(notes).max(frozen)).unwrap_or(u64::MAX)
 }
 
 /// Each bar that starts within `frames`, with its start tick and its frames.
@@ -247,8 +304,12 @@ fn round(value: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use pathos_core::{ContentHash, Document, Edit};
+    use pathos_render::{Audio, AudioProblem, Samples};
+
     use super::*;
-    use pathos_core::{Document, Edit};
 
     fn project(lines: &[&str]) -> Project {
         let mut document = Document::default();
@@ -258,9 +319,19 @@ mod tests {
         document.history().present().clone()
     }
 
+    fn too_long(project: &Project) -> TooLong {
+        match measure(project, &Assets::new()) {
+            Err(MeasureError::TooLong(error)) => {
+                assert_eq!(MeasureError::TooLong(error).to_string(), error.to_string());
+                error
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
     #[test]
     fn an_empty_project_has_nothing_to_measure() {
-        let report = measure(&Project::default()).unwrap();
+        let report = measure(&Project::default(), &Assets::new()).unwrap();
         assert_eq!(report.seconds, 0.0);
         assert_eq!(report.master.loudness, None);
         assert_eq!(report.master.true_peak, None);
@@ -282,7 +353,7 @@ mod tests {
             "set-track-pan 1 0",
             "mute-track 1",
         ]);
-        let report = measure(&project).unwrap();
+        let report = measure(&project, &Assets::new()).unwrap();
         assert_eq!(report.seconds, 4.0);
         let [first, second] = &report.tracks[..] else {
             panic!("two tracks");
@@ -341,7 +412,7 @@ mod tests {
             vec![(0, 0..96_000), (3840, 96_000..150_000),]
         );
 
-        let report = measure(&project).unwrap();
+        let report = measure(&project, &Assets::new()).unwrap();
         assert_eq!(report.seconds, 6.0);
         assert_eq!(report.master.bars.len(), 2);
         assert_eq!(report.master.bars[0].start_tick, 0);
@@ -367,7 +438,7 @@ mod tests {
         assert!(!isolated.track(0).unwrap().solo);
         assert!(isolated.track(1).unwrap().solo);
 
-        let report = measure(&project).unwrap();
+        let report = measure(&project, &Assets::new()).unwrap();
         assert_eq!(
             report.master.loudness,
             report.tracks[0].measurements.loudness
@@ -394,9 +465,9 @@ mod tests {
             "set-master-volume 0",
         ]);
 
-        let base_report = measure(&base).unwrap();
-        let half_report = measure(&half_master).unwrap();
-        let muted_report = measure(&muted_master).unwrap();
+        let base_report = measure(&base, &Assets::new()).unwrap();
+        let half_report = measure(&half_master, &Assets::new()).unwrap();
+        let muted_report = measure(&muted_master, &Assets::new()).unwrap();
 
         // Each track is measured at unity master volume (ADR 36).
         assert_eq!(half_report.tracks, base_report.tracks);
@@ -433,7 +504,7 @@ mod tests {
         // Checked before `measure`, which would render the whole song if the
         // limit let it through.
         assert!(check_length(&one_tick_past).is_err());
-        let error = measure(&one_tick_past).unwrap_err();
+        let error = too_long(&one_tick_past);
         assert!(error.seconds > MAX_SECONDS as f64);
     }
 
@@ -453,8 +524,102 @@ mod tests {
         let start = 11 * 60 * 2 * PPQ;
         let project = project(&["add-track", &format!("add-clip 0 {start} 1920")]);
         assert!(check_length(&project).is_err());
-        let error = measure(&project).unwrap_err();
+        let error = too_long(&project);
         assert!(error.seconds > 660.0);
         assert!(error.to_string().starts_with("the song lasts 661 seconds"));
+    }
+
+    /// One second at 24 kHz of a square wave, on both channels.
+    fn square() -> (ContentHash, Arc<Audio>) {
+        let hash = ContentHash::new(&"a".repeat(64)).unwrap();
+        let sample = |frame: u32| if frame % 48 < 24 { 0.5 } else { -0.5 };
+        let audio = Audio {
+            rate: NonZeroU32::new(24_000).unwrap(),
+            samples: Samples::Mono((0..24_000).map(|frame| [sample(frame)]).collect()),
+        };
+        (hash, Arc::new(audio))
+    }
+
+    /// Track 1 is frozen and track 2 has a plugin that is not, with a note.
+    /// Track 3 is like track 2 but muted.
+    fn plugins() -> Project {
+        let freeze = format!("freeze-track 0 {} 24000 24000 1", square().0);
+        project(&[
+            "add-track",
+            "add-track",
+            "add-track",
+            "set-plugin 0 clap synth",
+            "set-plugin 1 clap synth",
+            "set-plugin 2 clap synth",
+            "add-clip 1 0 960",
+            "add-note 0 0 960 69 127",
+            "mute-track 2",
+            &freeze,
+        ])
+    }
+
+    /// The song ends with the frozen audio, which is measured, and the report
+    /// tells the silence of a track that is not frozen from its sound.
+    #[test]
+    fn the_report_measures_frozen_tracks_and_names_those_that_are_not() {
+        let project = plugins();
+        let assets = Assets::from([square()]);
+        let report = measure(&project, &assets).unwrap();
+        assert_eq!(report.seconds, 1.0);
+        assert_eq!(report.unfrozen_tracks, [1]);
+        let unfrozen: Vec<bool> = report.tracks.iter().map(|track| track.unfrozen).collect();
+        assert_eq!(unfrozen, [false, true, true]);
+        let loudness = |track: usize| report.tracks[track].measurements.loudness;
+        assert!(loudness(0).is_some());
+        assert_eq!((loudness(1), loudness(2)), (None, None));
+        assert_eq!(report.master, report.tracks[0].measurements);
+        let peak = report.master.true_peak.unwrap();
+        assert!((-6.0..-3.0).contains(&peak), "{peak}");
+
+        // A solo takes the track that is not frozen out of the mix.
+        let (soloed, _) = project
+            .apply(
+                0,
+                Command::SetTrackSolo {
+                    track: 0,
+                    solo: true,
+                },
+            )
+            .unwrap();
+        let soloed = measure(&soloed, &assets).unwrap();
+        assert!(soloed.unfrozen_tracks.is_empty());
+        assert_eq!(soloed.tracks, report.tracks);
+    }
+
+    /// Frozen audio counts to its last frame, rounded up, and within the
+    /// limit.
+    #[test]
+    fn frozen_audio_counts_for_the_length_of_the_song() {
+        let length = |frames: u64, rate: u64| {
+            let hash = "a".repeat(64);
+            check_length(&project(&[
+                "add-track",
+                "set-plugin 0 clap synth",
+                &format!("freeze-track 0 {hash} {frames} {rate} 2"),
+            ]))
+        };
+        assert_eq!(length(1, 44_100), Ok(2));
+        assert_eq!(length(441, 44_100), Ok(480));
+        assert_eq!(length(600, 1), Ok(600 * 48_000));
+        assert!(length(601, 1).is_err());
+        assert!(length(u32::MAX.into(), 1).is_err());
+    }
+
+    #[test]
+    fn a_missing_asset_is_an_error_and_not_silence() {
+        let error = measure(&plugins(), &Assets::new()).unwrap_err();
+        let MeasureError::Audio(audio) = error else {
+            panic!("{error}");
+        };
+        assert_eq!(
+            (audio.hash, audio.problem),
+            (square().0, AudioProblem::Missing)
+        );
+        assert_eq!(error.to_string(), audio.to_string());
     }
 }

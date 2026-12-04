@@ -1,7 +1,12 @@
-//! One track of a score, and how its notes drive its device (ADR 38).
+//! One track of a score, and how its notes drive its device (ADR 38) or its
+//! frozen audio plays (ADR 41).
+
+use std::sync::Arc;
 
 use pathos_core::MAX_PITCH;
 use pathos_dsp::{Device, DeviceEvent, Frame, Triangle, Voices};
+
+use crate::audio::Audio;
 
 /// A note of a track, which sounds from frame `on` up to `off`.
 #[derive(Clone, Copy, Debug)]
@@ -12,66 +17,123 @@ pub(crate) struct Note {
     pub(crate) velocity: u8,
 }
 
-/// The notes of a track and the device that plays them.
+/// The audio that a frozen track plays from frame 0 of the song on. A sample
+/// follows from its frame alone, so it needs no state.
 #[derive(Clone, Debug)]
-pub(crate) struct Track<D = Triangle> {
-    pub(crate) instrument: D,
-    /// In the order of their note-ons, which is the order in which the
-    /// instrument adds them up.
-    pub(crate) notes: Vec<Note>,
+pub(crate) struct Frozen {
+    /// At the rate of the score. Only dropping the score lets go of it, which
+    /// the audio thread never does (ADR 18).
+    pub(crate) audio: Arc<Audio>,
+    /// The gains of the track and the master in the left and the right
+    /// channel.
+    pub(crate) levels: Frame,
+    /// A track that is not heard keeps its audio, so that hearing it again
+    /// does not load and convert it.
+    pub(crate) heard: bool,
 }
 
-/// What a track keeps from one frame to the next.
+/// The notes of a track and the device that plays them, or the audio of a
+/// frozen track. Only [`new_state`](Self::new_state) allocates, so the audio
+/// thread can call the other methods. A later score may render its version of
+/// the track with the same state (ADR 39).
 #[derive(Clone, Debug)]
-pub(crate) struct TrackState<S = Voices> {
+pub struct Track<D = Triangle> {
+    pub(crate) instrument: D,
+    /// In the order of their note-ons and then their pitches, which is the
+    /// order in which the instrument adds them up. A track with a plugin has
+    /// none, so those that sounded before it had one are released.
+    pub(crate) notes: Vec<Note>,
+    pub(crate) frozen: Option<Frozen>,
+}
+
+/// What a track keeps from one frame to the next: the state of its device
+/// and the notes that sound.
+#[derive(Clone, Debug)]
+pub struct TrackState<S = Voices> {
     instrument: S,
     /// The notes that sound: their note-on was sent and their note-off was
     /// not. Notes of one pitch on one track never overlap, so there is at
     /// most one of each pitch.
     sounding: Vec<Note>,
+    /// The frame after the last one rendered.
+    next: u128,
 }
 
 impl<D: Device> Track<D> {
-    pub(crate) fn new_state(&self) -> TrackState<D::State> {
+    /// A reset state, with all the memory that rendering the track needs.
+    pub fn new_state(&self) -> TrackState<D::State> {
         TrackState {
             instrument: self.instrument.new_state(),
             sounding: Vec::with_capacity(usize::from(MAX_PITCH) + 1),
+            next: 0,
         }
     }
 
-    pub(crate) fn reset(&self, state: &mut TrackState<D::State>) {
+    /// Resets the device, as at a seek, and forgets the notes that sound.
+    pub fn reset(&self, state: &mut TrackState<D::State>) {
         self.instrument.reset(&mut state.instrument);
         state.sounding.clear();
     }
 
     /// Sends the note-off of each note that sounds.
-    pub(crate) fn release(&self, state: &mut TrackState<D::State>) {
-        self.stop_notes(state, u128::MAX);
+    fn release(&self, state: &mut TrackState<D::State>) {
+        self.stop_notes(state, |_| true);
     }
 
-    /// Sends the note-offs up to `frame`, which take effect on the next frame
-    /// to be processed.
-    fn stop_notes(&self, state: &mut TrackState<D::State>, frame: u128) {
-        let stopped = state.sounding.iter().filter(|note| note.off <= frame);
+    /// Releases the notes that sound but are not notes of this track: after
+    /// an edit, their note-offs lie on frames that may never come. A note
+    /// stays if this track has one of its pitch that starts and stops on its
+    /// frames. Its velocity may differ: it is heard from the next note-on.
+    pub fn release_missing(&self, state: &mut TrackState<D::State>) {
+        // At most one note of a pitch starts on a frame.
+        let has = |sounding: &Note| {
+            self.notes
+                .binary_search_by_key(&sounding.start(), Note::start)
+                .is_ok_and(|index| self.notes[index].off == sounding.off)
+        };
+        self.stop_notes(state, |note| !has(note));
+    }
+
+    /// Sends the note-offs of the notes that sound and that `stops` picks,
+    /// which take effect on the next frame to be processed, and forgets them.
+    fn stop_notes(&self, state: &mut TrackState<D::State>, stops: impl Fn(&Note) -> bool) {
+        let stopped = state.sounding.iter().filter(|note| stops(note));
         let offs = stopped.map(|note| DeviceEvent::NoteOff { pitch: note.pitch });
         self.instrument
             .process(&mut state.instrument, offs, &mut []);
-        state.sounding.retain(|note| note.off > frame);
+        state.sounding.retain(|note| !stops(note));
     }
 
-    /// Adds the frames from `frame` on to `out`. It cuts them where notes
-    /// start and stop, so that each event falls on the first frame of a run.
-    pub(crate) fn add(
-        &self,
-        state: &mut TrackState<D::State>,
-        mut frame: u128,
-        mut out: &mut [Frame],
-    ) {
+    /// Adds the frames from `start` on to `out`: first those of the notes,
+    /// then those of the frozen audio.
+    ///
+    /// When `start` does not follow the last one rendered, as at the end of a
+    /// loop, it first releases the notes that sound: their note-offs lie on
+    /// frames that may never come, and their pitches may start again.
+    pub fn add(&self, state: &mut TrackState<D::State>, start: u64, out: &mut [Frame]) {
+        self.add_notes(state, start, out);
+        if let Some(Frozen {
+            audio,
+            levels,
+            heard: true,
+        }) = &self.frozen
+        {
+            audio.add(*levels, start, out);
+        }
+    }
+
+    /// Cuts `out` where notes start and stop, so that each event falls on the
+    /// first frame of a run.
+    fn add_notes(&self, state: &mut TrackState<D::State>, start: u64, mut out: &mut [Frame]) {
+        let mut frame = u128::from(start);
+        if frame != state.next {
+            self.release(state);
+        }
         let mut notes = &self.notes[self.notes.partition_point(|note| note.on < frame)..];
         while !out.is_empty() {
             // The note-offs come first, so that a note may start where
             // another of its pitch stops.
-            self.stop_notes(state, frame);
+            self.stop_notes(state, |note| note.off <= frame);
             let (starting, later) = notes.split_at(notes.partition_point(|note| note.on <= frame));
             notes = later;
             state.sounding.extend_from_slice(starting);
@@ -87,10 +149,16 @@ impl<D: Device> Track<D> {
             out = rest;
             frame += count as u128;
         }
+        state.next = frame;
     }
 }
 
 impl Note {
+    /// The key that the notes of a track are in the order of.
+    fn start(&self) -> (u128, u8) {
+        (self.on, self.pitch)
+    }
+
     fn on_event(&self) -> DeviceEvent {
         DeviceEvent::NoteOn {
             pitch: self.pitch,
@@ -139,17 +207,23 @@ mod tests {
     }
 
     fn track() -> Track<Recorder> {
-        let notes = [(0, 100, 60), (100, 250, 60), (100, 900, 64), (400, 500, 60)];
+        track_of(&[(0, 100, 60), (100, 250, 60), (100, 900, 64), (400, 500, 60)])
+    }
+
+    /// A track with notes of `on`, `off` and `pitch`.
+    fn track_of(notes: &[(u128, u128, u8)]) -> Track<Recorder> {
         Track {
             instrument: Recorder,
             notes: notes
-                .map(|(on, off, pitch)| Note {
+                .iter()
+                .map(|&(on, off, pitch)| Note {
                     on,
                     off,
                     pitch,
                     velocity: 90,
                 })
-                .to_vec(),
+                .collect(),
+            frozen: None,
         }
     }
 
@@ -174,7 +248,7 @@ mod tests {
             let mut state = track.new_state();
             for start in (0..1000).step_by(block) {
                 let mut out = vec![[0.0; 2]; block.min(1000 - start)];
-                track.add(&mut state, start as u128, &mut out);
+                track.add(&mut state, start as u64, &mut out);
             }
             let expected = [
                 (0, on(60, 100)),
@@ -191,16 +265,15 @@ mod tests {
         }
     }
 
-    /// A release sends the note-off of each note that sounds, once, and
-    /// playback can then go on from another frame.
+    /// A frame that does not follow the last one rendered sends the note-off
+    /// of each note that sounds, once, before the notes that start there.
     #[test]
-    fn a_release_stops_the_notes_that_sound() {
+    fn a_jump_releases_the_notes_that_sound() {
         let track = track();
         let mut state = track.new_state();
         track.add(&mut state, 0, &mut [[0.0; 2]; 200]);
         state.instrument.events.clear();
-        track.release(&mut state);
-        track.release(&mut state);
+        track.add(&mut state, 700, &mut []);
         track.add(&mut state, 50, &mut [[0.0; 2]; 60]);
         assert_eq!(
             state.instrument.events,
@@ -224,6 +297,51 @@ mod tests {
         assert_eq!(
             state.instrument.events,
             [(100, on(60, 100)), (200, off(60))]
+        );
+    }
+
+    /// A new version of the track releases each note that sounds and that it
+    /// does not have on the same frames, once. The others go on up to their
+    /// note-offs, whatever their velocity is now.
+    #[test]
+    fn a_new_version_releases_the_notes_it_does_not_have() {
+        let before = track_of(&[
+            (0, 500, 60),
+            (0, 500, 61),
+            (0, 500, 62),
+            (10, 500, 63),
+            (10, 500, 64),
+            (10, 500, 65),
+        ]);
+        // 60, 63 and 65 stay. 61 moved, 62 is shorter and 64 is gone, though
+        // it starts again later.
+        let mut after = track_of(&[
+            (0, 500, 60),
+            (0, 300, 62),
+            (9, 500, 61),
+            (10, 500, 63),
+            (10, 500, 65),
+            (250, 500, 64),
+        ]);
+        after.notes[0].velocity = 1;
+        let mut state = before.new_state();
+        before.add(&mut state, 0, &mut [[0.0; 2]; 200]);
+        state.instrument.events.clear();
+        after.release_missing(&mut state);
+        after.release_missing(&mut state);
+        after.add(&mut state, 200, &mut [[0.0; 2]; 400]);
+        assert_eq!(
+            state.instrument.events,
+            [
+                (200, off(61)),
+                (200, off(62)),
+                (200, off(64)),
+                (250, on(64, 250)),
+                (500, off(60)),
+                (500, off(63)),
+                (500, off(65)),
+                (500, off(64)),
+            ]
         );
     }
 }

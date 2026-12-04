@@ -216,6 +216,7 @@ pub fn request(path: &Path, request: &Request) -> io::Result<Response> {
 mod tests {
     use super::*;
     use crate::proposal::Proposals;
+    use crate::proposal::tests::Right;
     use crate::protocol::Status;
     use pathos_core::Document;
 
@@ -263,10 +264,10 @@ mod tests {
             futures::executor::block_on(async {
                 while let Some(call) = listener.next().await {
                     let stop = call.request == Request::Proposal { id: u64::MAX };
-                    let response = proposals.handle(&document, call.request.clone());
+                    let response = proposals.handle(&document, &Right, call.request.clone());
                     call.reply(response);
                     if proposals.pending(&document) > 0 {
-                        proposals.apply(&mut document).unwrap();
+                        proposals.apply(&mut document, &Right).unwrap();
                     }
                     if stop {
                         break;

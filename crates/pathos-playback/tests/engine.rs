@@ -10,17 +10,18 @@
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use pathos_core::{Command, Edit, History, PPQ};
+use pathos_core::{Command, Edit, History, PPQ, Project};
 use pathos_playback::engine::{Engine, Snapshot, Transport};
 use pathos_playback::handoff::{Publisher, handoff};
-use pathos_render::{Frame, Score, render};
+use pathos_playback::state::States;
+use pathos_render::{Assets, Frame, Score};
 use proptest::prelude::*;
 
 const RATE: NonZeroU32 = NonZeroU32::new(8000).unwrap();
 const CHANNELS: usize = 2;
 
 /// One clip of a bar with a note of `pitch` on each beat.
-fn project(pitch: u64) -> pathos_core::Project {
+fn project(pitch: u64) -> Project {
     let mut history = History::default();
     let mut commands = vec![
         Command::AddTrack,
@@ -48,6 +49,21 @@ fn engine() -> (Publisher<Snapshot>, Arc<Transport>, Engine) {
     let transport = Arc::new(Transport::default());
     let engine = Engine::new(player, transport.clone());
     (publisher, transport, engine)
+}
+
+/// The score of a project without assets.
+fn new_score(project: &Project, rate: NonZeroU32) -> Score {
+    Score::new(project, rate, &Assets::new()).unwrap()
+}
+
+/// The frames of a project without assets.
+fn render(project: &Project, rate: NonZeroU32, frames: usize) -> Vec<Frame> {
+    new_score(project, rate).first(frames)
+}
+
+/// A snapshot of `score` with new states.
+fn snapshot(score: Score) -> Snapshot {
+    Snapshot::new(score, &mut States::default())
 }
 
 /// Fills `frames` frames of `channels` samples in blocks of `block` frames.
@@ -79,11 +95,25 @@ fn bits(frames: &[Frame]) -> Vec<u32> {
         .collect()
 }
 
+/// Checks that the frames of `tail` are those of `unreleased` faded out over
+/// the 40 frames of 5 ms.
+fn assert_fade(tail: &[Frame], unreleased: &[Frame]) {
+    assert_eq!(tail.len(), 40);
+    for (index, (frame, unreleased)) in tail.iter().zip(unreleased).enumerate() {
+        let faded = unreleased[0] * (40 - index) as f32 / 40.0;
+        assert!(
+            (frame[0] - faded).abs() < 1e-6,
+            "frame {index}: {} is not {faded}",
+            frame[0]
+        );
+    }
+}
+
 #[test]
 fn playback_from_the_start_is_the_reference_render() {
     let project = project(60);
     let (publisher, transport, mut engine) = engine();
-    publisher.publish(Score::new(&project, RATE).into());
+    publisher.publish(snapshot(new_score(&project, RATE)));
     transport.play();
     let frames = 2 * RATE.get() as usize;
     // 5000 frames is longer than the engine renders at once.
@@ -111,7 +141,7 @@ fn nothing_sounds_before_a_score_or_while_stopped() {
     );
     assert_eq!(transport.position(), 0);
 
-    publisher.publish(Score::new(&project(60), RATE).into());
+    publisher.publish(snapshot(new_score(&project(60), RATE)));
     transport.stop();
     assert!(
         play(&mut engine, 1000, 100)
@@ -126,7 +156,7 @@ fn nothing_sounds_before_a_score_or_while_stopped() {
 fn playback_continues_from_a_seek() {
     let project = project(60);
     let (publisher, transport, mut engine) = engine();
-    publisher.publish(Score::new(&project, RATE).into());
+    publisher.publish(snapshot(new_score(&project, RATE)));
     transport.play();
     play(&mut engine, 300, 100);
     transport.seek(3000);
@@ -136,20 +166,24 @@ fn playback_continues_from_a_seek() {
     assert_eq!(transport.position(), 5000);
 }
 
-/// An edit is heard from the next block, on reset devices, as after a seek:
-/// the note that sounds stops, and the new one at its place does not sound
-/// until its next note-on.
+/// An edit is heard from the next block (ADR 39): the note that sounds and
+/// that the edit removed fades out over 5 ms, which is 40 frames, and the new
+/// one at its place, which started before, does not sound until its next
+/// note-on.
 #[test]
 fn an_edit_is_heard_from_the_next_block() {
     let (publisher, transport, mut engine) = engine();
-    publisher.publish(Score::new(&project(60), RATE).into());
+    let mut states = States::default();
+    publisher.publish(Snapshot::new(new_score(&project(60), RATE), &mut states));
     transport.play();
     let before = play(&mut engine, 1000, 100);
-    publisher.publish(Score::new(&project(72), RATE).into());
+    publisher.publish(Snapshot::new(new_score(&project(72), RATE), &mut states));
     publisher.collect();
     let after = play(&mut engine, 5000, 100);
-    assert_eq!(bits(&before), bits(&render(&project(60), RATE, 1000)));
-    assert_eq!(after[..3000], [[0.0; 2]; 3000]);
+    let unreleased = render(&project(60), RATE, 1040);
+    assert_eq!(bits(&before), bits(&unreleased[..1000]));
+    assert_fade(&after[..40], &unreleased[1000..]);
+    assert_eq!(after[40..3000], [[0.0; 2]; 2960]);
     assert_eq!(
         bits(&after[3000..]),
         bits(&render(&project(72), RATE, 6000)[4000..])
@@ -169,7 +203,7 @@ fn a_device_gets_both_channels_whatever_its_channels() {
     // A block of 5000 frames is longer than the engine renders at once.
     for (channels, block) in [(1, 100), (1, 5000), (4, 100), (4, 5000)] {
         let (publisher, transport, mut engine) = engine();
-        publisher.publish(Score::new(&project, RATE).into());
+        publisher.publish(snapshot(new_score(&project, RATE)));
         transport.play();
         let played = play_on(&mut engine, 6000, block, channels);
         let expected: Vec<f32> = whole
@@ -191,7 +225,7 @@ fn a_device_gets_both_channels_whatever_its_channels() {
 /// Plays `score` from frame `from` for `frames` frames in blocks of `block`.
 fn play_score(score: Score, from: u64, frames: usize, block: usize) -> Vec<Frame> {
     let (publisher, transport, mut engine) = engine();
-    publisher.publish(score.into());
+    publisher.publish(snapshot(score));
     transport.seek(from);
     transport.play();
     play(&mut engine, frames, block)
@@ -204,7 +238,7 @@ fn play_score(score: Score, from: u64, frames: usize, block: usize) -> Vec<Frame
 fn a_loop_repeats_its_frames() {
     let project = project(60);
     // Beats 1 and 2: at 120 BPM and 8000 Hz, frames 4000 up to 12000.
-    let score = || Score::new(&project, RATE).looped(PPQ..3 * PPQ);
+    let score = || new_score(&project, RATE).looped(PPQ..3 * PPQ);
     assert_eq!(score().looped_frames(), Some(4000..12_000));
     let whole = render(&project, RATE, 13_000);
     let mut expected = whole[..12_000].to_vec();
@@ -230,7 +264,7 @@ fn playback_after_a_loop_runs_on_and_the_playhead_returns_within_it() {
     let project = project(60);
     let whole = render(&project, RATE, 20_000);
     let played = play_score(
-        Score::new(&project, RATE).looped(PPQ..3 * PPQ),
+        new_score(&project, RATE).looped(PPQ..3 * PPQ),
         12_000,
         8000,
         100,
@@ -238,7 +272,7 @@ fn playback_after_a_loop_runs_on_and_the_playhead_returns_within_it() {
     assert_eq!(bits(&played), bits(&whole[12_000..20_000]));
 
     let (publisher, transport, mut engine) = engine();
-    publisher.publish(Score::new(&project, RATE).looped(PPQ..3 * PPQ).into());
+    publisher.publish(snapshot(new_score(&project, RATE).looped(PPQ..3 * PPQ)));
     transport.seek(11_000);
     transport.play();
     play(&mut engine, 1500, 1500);
@@ -249,12 +283,12 @@ fn playback_after_a_loop_runs_on_and_the_playhead_returns_within_it() {
 #[test]
 fn an_empty_range_does_not_loop() {
     assert_eq!(
-        Score::new(&project(60), RATE)
+        new_score(&project(60), RATE)
             .looped(PPQ..PPQ)
             .looped_frames(),
         None
     );
-    assert_eq!(Score::new(&project(60), RATE).looped_frames(), None);
+    assert_eq!(new_score(&project(60), RATE).looped_frames(), None);
 }
 
 /// The loudest sample of each channel of `frames`.
@@ -274,7 +308,7 @@ fn the_meter_reports_the_peak_of_each_channel_since_it_was_read() {
         .0;
     let whole = render(&project, RATE, 6000);
     let (publisher, transport, mut engine) = engine();
-    publisher.publish(Score::new(&project, RATE).into());
+    publisher.publish(snapshot(new_score(&project, RATE)));
     assert_eq!(transport.take_peaks(), [0.0; 2], "before playback");
     transport.play();
     play(&mut engine, 3000, 100);
@@ -295,7 +329,7 @@ fn the_meter_reports_the_peak_of_each_channel_since_it_was_read() {
 fn the_meter_leaves_out_the_metronome() {
     let project = History::default().present().clone();
     let (publisher, transport, mut engine) = engine();
-    publisher.publish(Score::new(&project, RATE).with_metronome().into());
+    publisher.publish(snapshot(new_score(&project, RATE).with_metronome()));
     transport.play();
     let played = play(&mut engine, 1000, 100);
     assert!(peaks(&played)[0] > 0.0, "a click sounds");
@@ -306,7 +340,7 @@ fn the_meter_leaves_out_the_metronome() {
 #[test]
 fn zero_channels_is_silent_and_does_not_advance() {
     let (publisher, transport, mut engine) = engine();
-    publisher.publish(Score::new(&project(60), RATE).into());
+    publisher.publish(snapshot(new_score(&project(60), RATE)));
     transport.play();
     play(&mut engine, 100, 100);
     let _ = transport.take_peaks();
@@ -347,7 +381,7 @@ fn a_very_short_loop_wraps_many_times_within_one_block() {
         history.edit(Edit::Apply(command)).unwrap();
     }
     let project = history.present().clone();
-    let score = Score::new(&project, RATE).looped(10..11);
+    let score = new_score(&project, RATE).looped(10..11);
     let looped = score.looped_frames().unwrap();
     let length = (looped.end - looped.start) as usize;
     assert!(
@@ -372,7 +406,7 @@ fn a_very_short_loop_wraps_many_times_within_one_block() {
     expected.truncate(frames);
 
     let (publisher, transport, mut engine) = engine();
-    publisher.publish(score.into());
+    publisher.publish(snapshot(score));
     transport.seek(looped.start - prefix as u64);
     transport.play();
     let played = play(&mut engine, frames, frames);
@@ -388,7 +422,7 @@ fn a_very_short_loop_wraps_many_times_within_one_block() {
 fn a_note_across_the_end_of_a_loop_rings_on_over_its_start() {
     // The notes sound on frames 0 to 2000 and 4000 to 6000.
     let project = project(60);
-    let score = || Score::new(&project, RATE).looped(PPQ / 4..PPQ + PPQ / 4);
+    let score = || new_score(&project, RATE).looped(PPQ / 4..PPQ + PPQ / 4);
     assert_eq!(score().looped_frames(), Some(1000..5000));
     let whole = render(&project, RATE, 6000);
     for block in [1, 64, 441, 5000] {
@@ -397,14 +431,7 @@ fn a_note_across_the_end_of_a_loop_rings_on_over_its_start() {
         // The fade lasts 5 ms, which is 40 frames.
         for tail in [5000, 9000] {
             let (tail, rest) = played[tail..].split_at(40);
-            for (index, (frame, unreleased)) in tail.iter().zip(&whole[5000..]).enumerate() {
-                let faded = unreleased[0] * (40 - index) as f32 / 40.0;
-                assert!(
-                    (frame[0] - faded).abs() < 1e-6,
-                    "block {block}, frame {index}: {} is not {faded}",
-                    frame[0]
-                );
-            }
+            assert_fade(tail, &whole[5000..]);
             assert_eq!(rest[..460], [[0.0; 2]; 460], "block {block}");
         }
         assert_eq!(bits(&played[8000..9000]), bits(&whole[4000..5000]));
@@ -424,9 +451,9 @@ proptest! {
         stopped in any::<bool>(),
     ) {
         let project = project(60);
-        let score = Score::new(&project, RATE);
+        let score = new_score(&project, RATE);
         let (publisher, transport, mut engine) = engine();
-        publisher.publish(score.clone().into());
+        publisher.publish(snapshot(score.clone()));
         transport.play();
         play(&mut engine, before, block);
         if stopped {
@@ -453,7 +480,7 @@ fn trailing_samples_short_of_a_frame_are_zeroed() {
     let project = project(60);
     let whole = render(&project, RATE, 20);
     let (publisher, transport, mut engine) = engine();
-    publisher.publish(Score::new(&project, RATE).into());
+    publisher.publish(snapshot(new_score(&project, RATE)));
     transport.play();
 
     // 5 stereo frames + 1 trailing sample.
@@ -520,11 +547,11 @@ fn the_meter_measures_peaks_across_a_loop_boundary() {
         history.edit(Edit::Apply(command)).unwrap();
     }
     let project = history.present().clone();
-    let score = Score::new(&project, RATE).looped(PPQ..3 * PPQ);
+    let score = new_score(&project, RATE).looped(PPQ..3 * PPQ);
     assert_eq!(score.looped_frames(), Some(4000..12_000));
 
     let (publisher, transport, mut engine) = engine();
-    publisher.publish(score.into());
+    publisher.publish(snapshot(score));
     transport.seek(10_000);
     transport.play();
     // Single block crossing the loop end (10000..12000 then 4000..5000).

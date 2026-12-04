@@ -40,8 +40,8 @@ developer's.
 
 This replaces the part of ADR 7 that runs REAPER in CI. CI keeps testing the
 conversion without REAPER (ADR 33). A pull request that changes
-`crates/pathos-core`, `crates/pathos-dsp`, `crates/pathos-render` or
-`crates/pathos-reaper` runs
+`crates/pathos-core`, `crates/pathos-dsp`, `crates/pathos-assets`,
+`crates/pathos-render`, `crates/pathos-folder` or `crates/pathos-reaper` runs
 `nix develop .#reaper -c cargo test -p pathos-reaper -- --ignored` before it is
 opened, and states the result in its description.
 

@@ -1,0 +1,17 @@
+[package]
+name = "pathos-folder"
+description = "The assets and plugin states that the edits of a pathos project refer to, in the folder beside it (ADR 40, ADR 41)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+pathos-assets = { path = "../pathos-assets", version = "0.1.0" }
+pathos-core = { path = "../pathos-core", version = "0.1.0" }
+pathos-render = { path = "../pathos-render", version = "0.1.0" }
+
+[lints]
+workspace = true
