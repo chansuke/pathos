@@ -187,6 +187,7 @@ fn transport(tempo: &[Tempo], frame: u64) -> Transport {
         beats: beats as f64 / (quarter * ppq) as f64,
         seconds: frame as f64 / RATE as f64,
         tempo: 60_000_000.0 / tempo.us_per_quarter as f64,
+        playing: true,
     }
 }
 

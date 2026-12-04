@@ -58,7 +58,8 @@ fn expected(song: Transport) -> [u64; WORDS] {
     let fixed = |position: f64| (position * 2f64.powi(31)).round() as u64;
     let beats = fixed(song.beats);
     let bar = beats / (4 << 31);
-    let flags = HAS_TEMPO | HAS_BEATS | HAS_SECONDS | HAS_TIME_SIGNATURE | IS_PLAYING;
+    let playing = if song.playing { IS_PLAYING } else { 0 };
+    let flags = HAS_TEMPO | HAS_BEATS | HAS_SECONDS | HAS_TIME_SIGNATURE | playing;
     let (seconds, tempo) = (fixed(song.seconds), song.tempo.to_bits());
     let bar_start = bar * (4 << 31);
     [
@@ -85,12 +86,14 @@ fn each_offline_block_has_the_song_at_its_first_frame() {
     let (offline, _) = host.offline(48_000, LONGEST as u32, soon()).unwrap();
     let offline = RefCell::new(offline);
     let cancel = Cancel::new().unwrap();
-    let song =
-        (position(), position(), 1.0..1000.0).prop_map(|(beats, seconds, tempo)| Transport {
+    let song = (position(), position(), 1.0..1000.0, any::<bool>()).prop_map(
+        |(beats, seconds, tempo, playing)| Transport {
             beats,
             seconds,
             tempo,
-        });
+            playing,
+        },
+    );
     let render = |(song, frames)| {
         let mut out = vec![[9.0; 2]; frames];
         let mut offline = offline.borrow_mut();
@@ -114,6 +117,7 @@ fn a_song_that_is_not_valid_is_not_sent_and_the_next_block_can_follow() {
         beats: 5.0,
         seconds: 2.5,
         tempo: 120.0,
+        playing: true,
     };
     for bad in [
         Transport {

@@ -49,6 +49,7 @@ const START: Transport = Transport {
     beats: 0.0,
     seconds: 0.0,
     tempo: 120.0,
+    playing: true,
 };
 
 /// Those that another test loads.

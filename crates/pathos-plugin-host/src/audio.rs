@@ -200,21 +200,22 @@ fn process(
 }
 
 /// What CLAP calls the transport, which was checked, at the first frame of a
-/// block. The bar follows from the position that the plugin gets, since that
+/// call. The bar follows from the position that the plugin gets, since that
 /// can be rounded up to the next bar.
 fn song(transport: Transport) -> TransportEvent {
     let beats = BeatTime::from_float(transport.beats);
     // A valid position is less than 2 to the power of 32, so the bar fits.
     let bar = beats.to_int() / i64::from(BEATS_IN_BAR);
+    let mut flags = TransportFlags::from_iter([
+        TransportFlags::HAS_TEMPO,
+        TransportFlags::HAS_BEATS_TIMELINE,
+        TransportFlags::HAS_SECONDS_TIMELINE,
+        TransportFlags::HAS_TIME_SIGNATURE,
+    ]);
+    flags.set(TransportFlags::IS_PLAYING, transport.playing);
     TransportEvent {
         header: EventHeader::new_core(0, EventFlags::empty()),
-        flags: TransportFlags::from_iter([
-            TransportFlags::HAS_TEMPO,
-            TransportFlags::HAS_BEATS_TIMELINE,
-            TransportFlags::HAS_SECONDS_TIMELINE,
-            TransportFlags::HAS_TIME_SIGNATURE,
-            TransportFlags::IS_PLAYING,
-        ]),
+        flags,
         song_pos_beats: beats,
         song_pos_seconds: SecondsTime::from_float(transport.seconds),
         tempo: transport.tempo,
@@ -289,6 +290,9 @@ fn push_events(
                     buffer.push(&ParamValueEvent::new(time, id, all, value));
                 }
             }
+            // A song is given to the call of the plugin's process that it
+            // starts, not as an event.
+            EventKind::Song(_) => {}
         }
     }
 }

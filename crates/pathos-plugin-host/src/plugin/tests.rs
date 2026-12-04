@@ -123,6 +123,7 @@ fn the_audio_thread_neither_allocates_nor_frees_with_many_ports() {
             beats: 1.5,
             seconds: 0.75,
             tempo: 120.0,
+            playing: true,
         };
         for (frames, song) in [(1, None), (MAX, None), (17, Some(song)), (MAX, Some(song))] {
             let (taken, out) = test.process_in_song(on(), song, frames);

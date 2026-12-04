@@ -62,6 +62,7 @@ fn heard(blocks: &[Block]) -> Vec<(u64, bool, u8, f64)> {
                 (frame, false, key, 0.0)
             }
             EventKind::Parameter { .. } => panic!("a parameter"),
+            EventKind::Song(_) => panic!("a song inside a block"),
         });
     }
     heard
@@ -107,6 +108,7 @@ fn expected_transport(project: &Project, frame: u64) -> Transport {
         beats: last.tick as f64 / 960.0 + (now - start).max(0.0) / quarter,
         seconds: now,
         tempo: 60.0 / quarter,
+        playing: true,
     }
 }
 

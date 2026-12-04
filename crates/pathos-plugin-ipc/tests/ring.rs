@@ -184,6 +184,7 @@ fn a_transport_arrives_with_its_own_block() {
                 beats: number,
                 seconds: number,
                 tempo: number,
+                playing: true,
             })
         };
         let host = thread::spawn(move || {

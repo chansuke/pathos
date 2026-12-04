@@ -350,13 +350,13 @@ impl<R: Deref<Target = Ring>> Receiver<R> {
         if !are_valid(events, length) {
             return Err(Broken);
         }
-        let transport = (flags & TRANSPORT != 0).then(|| {
+        let transport = if flags & TRANSPORT != 0 {
             let words = array::from_fn(|word| slot.transport[word].load(Ordering::Relaxed));
-            Transport::from_words(words)
-        });
-        if transport.is_some_and(|transport| !transport.is_valid()) {
-            return Err(Broken);
-        }
+            let transport = Transport::from_words(words).filter(Transport::is_valid);
+            Some(transport.ok_or(Broken)?)
+        } else {
+            None
+        };
         Ok(Some(Received {
             slot,
             next: &mut self.next,
@@ -664,13 +664,18 @@ mod tests {
 
     #[test]
     fn the_host_refuses_every_value_that_is_out_of_range() {
-        let cases: [fn(&Slot); 6] = [
+        let cases: [fn(&Slot); 8] = [
             |slot| slot.sent.0.store(9, Ordering::Relaxed),
             |slot| slot.flags.store(FLAGS + 1, Ordering::Relaxed),
             |slot| slot.frames.store(0, Ordering::Relaxed),
             |slot| slot.frames.store(5, Ordering::Relaxed),
             |slot| slot.event_count.store(u32::MAX, Ordering::Relaxed),
             |slot| slot.events[0][0].store(u64::MAX, Ordering::Relaxed),
+            // A note with a word that only a song uses.
+            |slot| slot.events[0][3].store(1, Ordering::Relaxed),
+            // A song at frame 0 that plays, with the note's words: its tempo
+            // is 0.
+            |slot| slot.events[0][0].store(4 << 32 | 1 << 40, Ordering::Relaxed),
         ];
         for (case, corrupt) in cases.into_iter().enumerate() {
             let ring = ring();
@@ -692,6 +697,7 @@ mod tests {
         beats: 1.5,
         seconds: 0.75,
         tempo: 120.0,
+        playing: true,
     };
 
     #[test]
@@ -703,6 +709,7 @@ mod tests {
             // Each slot has some blocks with a transport and some without.
             let transport = (block % 3 != 0).then_some(Transport {
                 beats: block as f64,
+                playing: block % 4 < 2,
                 ..SONG
             });
             let before = Before {
@@ -722,8 +729,10 @@ mod tests {
         let sent = sender.send(1, &[], Some(bad), Before::default());
         assert_eq!(sent, Err(NotSent::Invalid));
 
-        let words = [-1.0, f64::NAN, 0.0].map(f64::to_bits);
-        for (place, word) in words.into_iter().enumerate() {
+        let [beats, seconds, tempo] = [-1.0, f64::NAN, 0.0].map(f64::to_bits);
+        // Neither playing nor stopped.
+        let playing = 2;
+        for (place, word) in [beats, seconds, tempo, playing].into_iter().enumerate() {
             let ring = ring();
             let mut host = Receiver::new(ring.clone(), 1);
             let mut sender = Sender::new(ring.clone());
