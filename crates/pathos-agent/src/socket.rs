@@ -3,6 +3,7 @@
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::Shutdown;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -195,12 +196,14 @@ fn write_line(writer: &mut impl Write, response: &Response) -> io::Result<()> {
 }
 
 /// Sends `request` to the window listening on `path` and waits for its
-/// response.
+/// response. It sends nothing more, so a window that ends the connection
+/// without a response is an error rather than a wait.
 pub fn request(path: &Path, request: &Request) -> io::Result<Response> {
     let mut stream = UnixStream::connect(path)?;
     let mut line = serde_json::to_string(request).map_err(io::Error::other)?;
     line.push('\n');
     stream.write_all(line.as_bytes())?;
+    stream.shutdown(Shutdown::Write)?;
     let mut response = String::new();
     BufReader::new(stream).read_line(&mut response)?;
     if response.is_empty() {
@@ -313,6 +316,7 @@ mod tests {
         // A line that is not a request is answered without the window.
         let mut stream = UnixStream::connect(&path).unwrap();
         stream.write_all(b"{\"request\":\"nothing\"}\n").unwrap();
+        stream.shutdown(Shutdown::Write).unwrap();
         let mut line = String::new();
         BufReader::new(&stream).read_line(&mut line).unwrap();
         assert!(line.starts_with(r#"{"response":"error","message":"not a request"#));

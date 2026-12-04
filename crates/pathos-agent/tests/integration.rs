@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
+use std::net::Shutdown;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -237,36 +238,41 @@ fn multiple_sequential_requests_work_on_one_socket_connection() {
     let listener = Listener::bind(&path).unwrap();
     let window = spawn_window(listener, Document::default());
 
+    // The requests go out together and the connection ends after them, so
+    // a window that does not answer ends the responses early.
     let mut stream = UnixStream::connect(&path).unwrap();
-    let mut reader = BufReader::new(stream.try_clone().unwrap());
-    let mut send = |req: &Request| -> Response {
-        let mut line = serde_json::to_string(req).unwrap();
-        line.push('\n');
-        stream.write_all(line.as_bytes()).unwrap();
-        stream.flush().unwrap();
-        let mut reply = String::new();
-        reader.read_line(&mut reply).unwrap();
-        serde_json::from_str(&reply).unwrap()
-    };
-
-    assert!(matches!(send(&Request::Project), Response::Project(_)));
-    assert_eq!(
-        send(&Request::Propose {
+    for req in [
+        Request::Project,
+        Request::Propose {
             summary: "add track".into(),
             commands: vec!["add-track".into()],
             anchor: None,
-        }),
-        Response::Proposed { id: 0 }
-    );
+        },
+        Request::Proposal { id: 0 },
+        Request::Proposal { id: u64::MAX },
+    ] {
+        let mut line = serde_json::to_string(&req).unwrap();
+        line.push('\n');
+        stream.write_all(line.as_bytes()).unwrap();
+    }
+    stream.shutdown(Shutdown::Write).unwrap();
+    let responses: Vec<Response> = BufReader::new(stream)
+        .lines()
+        .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+        .collect();
+
+    assert_eq!(responses.len(), 4);
+    assert!(matches!(responses[0], Response::Project(_)));
+    assert_eq!(responses[1], Response::Proposed { id: 0 });
     assert_eq!(
-        send(&Request::Proposal { id: 0 }),
+        responses[2],
         Response::Proposal {
             id: 0,
             status: Status::Pending
         }
     );
     assert_eq!(
-        send(&Request::Proposal { id: u64::MAX }),
+        responses[3],
         Response::error(format!("no proposal {}", u64::MAX))
     );
     window.join().unwrap();
@@ -320,7 +326,8 @@ fn client_disconnect_and_closed_listener_channel_are_handled_cleanly() {
     let mut stream = UnixStream::connect(&closed_path).unwrap();
     let mut reader = BufReader::new(stream.try_clone().unwrap());
 
-    // Synchronize on one round-trip so the per-connection thread is active.
+    // The first request is answered and then the listener is dropped, while
+    // the per-connection thread is active.
     let handle = thread::spawn(move || {
         futures::executor::block_on(async {
             let call = closed_listener.next().await.unwrap();
@@ -332,6 +339,12 @@ fn client_disconnect_and_closed_listener_channel_are_handled_cleanly() {
     });
     stream.write_all(b"{\"request\":\"file\"}\n").unwrap();
     stream.flush().unwrap();
+    handle.join().unwrap();
+
+    // Now the listener's channel is closed; another line ends the connection
+    // after the first response.
+    stream.write_all(b"{\"request\":\"project\"}\n").unwrap();
+    stream.flush().unwrap();
     let mut first = String::new();
     reader.read_line(&mut first).unwrap();
     assert_eq!(
@@ -340,11 +353,6 @@ fn client_disconnect_and_closed_listener_channel_are_handled_cleanly() {
             text: String::new()
         }
     );
-    handle.join().unwrap();
-
-    // Now the listener's channel is closed; sending another line sees EOF.
-    let _ = stream.write_all(b"{\"request\":\"project\"}\n");
-    let _ = stream.flush();
     let mut second = String::new();
     let bytes = reader.read_line(&mut second).unwrap();
     assert_eq!(bytes, 0);
