@@ -25,7 +25,7 @@ use crate::channel::{Channel, ChannelError};
 use crate::memory::SharedRing;
 use crate::message::{Activation, BadMessage, Mode, Parameter, PluginInfo, Reply, Request};
 use crate::process::{Inherited, Process};
-use crate::ring::{Before, Exchanged, MAX_FRAMES, NotSent, Player, Sender, Taken};
+use crate::ring::{Before, Link, MAX_FRAMES, NotSent, Played, Player, Sender, Taken};
 use crate::wait::{Cancel, Deadline, Sleeper, Waker, pipe, wait};
 
 /// The name of the host's program.
@@ -622,15 +622,6 @@ struct Ends {
     max_frames: usize,
 }
 
-/// What the audio thread heard in a call of [`Playback::exchange`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Played {
-    /// The host runs, as far as the audio thread knows.
-    Exchanged(Exchanged),
-    /// The host has ended, so this is silence and no block was sent.
-    Ended,
-}
-
 /// The audio thread's end. Drop it on another thread, since that can unmap
 /// the memory.
 pub struct Playback {
@@ -655,7 +646,13 @@ impl Playback {
     /// Exchanges one block, as [`Player::exchange`] says, and wakes the host
     /// with one system call that does not wait. After the host has ended, it
     /// only fills `out` with silence.
-    pub fn exchange(&mut self, events: &[Event], seek: bool, out: &mut [Frame]) -> Played {
+    pub fn exchange(
+        &mut self,
+        events: &[Event],
+        song: Option<Transport>,
+        seek: bool,
+        out: &mut [Frame],
+    ) -> Played {
         if self.ended.load(Ordering::Acquire) {
             out.fill([0.0; 2]);
             return Played::Ended;
@@ -664,13 +661,27 @@ impl Playback {
         // one that is too long for the ring is.
         let exchanged = self
             .player
-            .exchange_at_most(self.max_frames, events, seek, out);
+            .exchange_at_most(self.max_frames, events, song, seek, out);
         if exchanged.sent.is_ok() {
             self.waker.wake();
         }
         Played::Exchanged(exchanged)
     }
+}
 
+impl Link for Playback {
+    fn exchange(
+        &mut self,
+        events: &[Event],
+        song: Option<Transport>,
+        seek: bool,
+        out: &mut [Frame],
+    ) -> Played {
+        Playback::exchange(self, events, song, seek, out)
+    }
+}
+
+impl Playback {
     /// Waits until the block that was last sent is done, on a thread that may
     /// wait, such as in a test or a measurement. Returns `false` at the
     /// deadline, when the host has ended, and when no block is due.
@@ -1086,7 +1097,7 @@ mod tests {
 
         let (_host, ends, _wakes) = start(Mode::Playback);
         let mut playback = Playback::new(ends);
-        playback.exchange(&[], false, &mut out);
+        playback.exchange(&[], None, false, &mut out);
         assert!(!playback.wait_until_ready(passed()).unwrap());
         assert!(is_left(&playback.done), "playback");
     }
@@ -1225,9 +1236,9 @@ mod tests {
             Played::Exchanged(exchanged) => exchanged.sent,
             Played::Ended => Err(NotSent::Broken),
         };
-        let long = playback.exchange(&[], false, &mut [[0.0; 2]; 5]);
+        let long = playback.exchange(&[], None, false, &mut [[0.0; 2]; 5]);
         assert_eq!(sent(long), Err(NotSent::Invalid));
-        let whole = playback.exchange(&[], false, &mut [[0.0; 2]; 4]);
+        let whole = playback.exchange(&[], None, false, &mut [[0.0; 2]; 4]);
         assert_eq!(sent(whole), Ok(()));
         assert!(
             !playback
@@ -1236,7 +1247,7 @@ mod tests {
         );
         host.stop();
         assert_eq!(
-            playback.exchange(&[], false, &mut [[0.0; 2]; 4]),
+            playback.exchange(&[], None, false, &mut [[0.0; 2]; 4]),
             Played::Ended
         );
     }

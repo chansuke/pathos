@@ -10,9 +10,9 @@ use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
 use std::path::Path;
 use std::time::Duration;
 
-use pathos_plugin_ipc::app::{Host, HostProgram, OfflineError, Played};
+use pathos_plugin_ipc::app::{Host, HostProgram, OfflineError};
 use pathos_plugin_ipc::block::{Event, EventKind, Frame, Transport};
-use pathos_plugin_ipc::ring::Taken;
+use pathos_plugin_ipc::ring::{Played, Taken};
 use pathos_plugin_ipc::wait::{Cancel, Deadline};
 use pathos_test_plugin::song::{WORDS, heard};
 use pathos_test_plugin::{FAULT, FAULT_FAILED, FAULT_FRAME, ID, PROCESS_CALLS, SONG};
@@ -170,10 +170,10 @@ fn playback_still_says_nothing_about_the_song() {
     let mut host = load();
     let (mut playback, _) = host.playback(48_000, LONGEST as u32, soon()).unwrap();
     let mut out = [[9.0; 2]; SHORTEST];
-    playback.exchange(&[], false, &mut out);
+    playback.exchange(&[], None, false, &mut out);
     for _ in 0..3 {
         assert!(playback.wait_until_ready(soon()).unwrap());
-        match playback.exchange(&[], false, &mut out) {
+        match playback.exchange(&[], None, false, &mut out) {
             Played::Exchanged(exchanged) => assert_eq!(exchanged.taken, Taken::Sound),
             Played::Ended => panic!("the host has ended"),
         }

@@ -14,10 +14,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use pathos_plugin_ipc::app::{
-    Host, HostError, HostProgram, Offline, OfflineError, Playback, Played, Status,
+    Host, HostError, HostProgram, Offline, OfflineError, Playback, Status,
 };
 use pathos_plugin_ipc::block::{Event, EventKind, Frame, Transport};
-use pathos_plugin_ipc::ring::Taken;
+use pathos_plugin_ipc::ring::{Played, Taken};
 use pathos_plugin_ipc::wait::{Cancel, Deadline};
 use pathos_test_plugin::ports::{
     BECOMES_INPUTS, BECOMES_INPUTS_LATER, EFFECT, HANGS_ON_LOAD, INPUTS, LAYOUTS, MAIN_LATER,
@@ -123,7 +123,7 @@ fn render(offline: &mut Offline, events: &[Event], out: &mut [Frame]) -> Result<
 fn exchange(playback: &mut Playback, events: &[Event], frames: usize) -> (Taken, Vec<Frame>) {
     playback.wait_until_ready(soon()).unwrap();
     let mut out = vec![[9.0; 2]; frames];
-    match playback.exchange(events, false, &mut out) {
+    match playback.exchange(events, None, false, &mut out) {
         Played::Exchanged(exchanged) => (exchanged.taken, out),
         Played::Ended => panic!("the host has ended"),
     }

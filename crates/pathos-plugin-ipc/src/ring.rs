@@ -27,7 +27,7 @@ pub const SLOTS: usize = if cfg!(loom) { 2 } else { 4 };
 /// The largest number of frames of a block.
 pub const MAX_FRAMES: usize = if cfg!(loom) { 1 } else { 8192 };
 /// The largest number of events of a block.
-pub const MAX_EVENTS: usize = if cfg!(loom) { 1 } else { 1024 };
+pub const MAX_EVENTS: usize = if cfg!(loom) { 2 } else { 1024 };
 
 const STOP_NOTES: u32 = 1;
 const RESET: u32 = 2;
@@ -429,6 +429,30 @@ pub struct Exchanged {
     pub sent: Result<(), NotSent>,
 }
 
+/// What the audio thread heard in a call of [`Link::exchange`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Played {
+    /// The host runs, as far as the audio thread knows.
+    Exchanged(Exchanged),
+    /// The host has ended, so this is silence and no block was sent.
+    Ended,
+}
+
+/// The audio thread's end of an exchange with a plugin, which a test can
+/// answer with a ring in memory.
+pub trait Link: Send {
+    /// Fills `out` with the result of the block before this one, or with
+    /// silence, and sends a block of as many frames with `events`, as
+    /// [`Player::exchange`] says. `song` is the song at its first frame.
+    fn exchange(
+        &mut self,
+        events: &[Event],
+        song: Option<Transport>,
+        seek: bool,
+        out: &mut [Frame],
+    ) -> Played;
+}
+
 /// The app's end for playback. Each call sends one block and gives the result
 /// of the block that the call before it sent, so the delay is one block.
 pub struct Player<R> {
@@ -447,13 +471,19 @@ impl<R: Deref<Target = Ring>> Player<R> {
     }
 
     /// Fills `out` with the result of the block before this one, or with
-    /// silence, and sends a block of as many frames with `events`. Every
-    /// block has the same length. `seek` says that this block does not
-    /// follow the one before it: the plugin is reset before it, and the
-    /// result that is due is dropped. It does not wait, allocate, free or
-    /// panic.
-    pub fn exchange(&mut self, events: &[Event], seek: bool, out: &mut [Frame]) -> Exchanged {
-        self.exchange_at_most(MAX_FRAMES, events, seek, out)
+    /// silence, and sends a block of as many frames with `events` and
+    /// `song` at its first frame. Every block has the same length. `seek`
+    /// says that this block does not follow the one before it: the plugin
+    /// is reset before it, and the result that is due is dropped. It does
+    /// not wait, allocate, free or panic.
+    pub fn exchange(
+        &mut self,
+        events: &[Event],
+        song: Option<Transport>,
+        seek: bool,
+        out: &mut [Frame],
+    ) -> Exchanged {
+        self.exchange_at_most(MAX_FRAMES, events, song, seek, out)
     }
 
     /// Like [`exchange`](Self::exchange), but a block of more than
@@ -462,6 +492,7 @@ impl<R: Deref<Target = Ring>> Player<R> {
         &mut self,
         max_frames: usize,
         events: &[Event],
+        song: Option<Transport>,
         seek: bool,
         out: &mut [Frame],
     ) -> Exchanged {
@@ -476,7 +507,7 @@ impl<R: Deref<Target = Ring>> Player<R> {
         let sent = if out.len() > max_frames {
             Err(NotSent::Invalid)
         } else {
-            self.sender.send(out.len(), events, None, self.before)
+            self.sender.send(out.len(), events, song, self.before)
         };
         let sent = match sent {
             Ok(sent) => {
@@ -491,7 +522,21 @@ impl<R: Deref<Target = Ring>> Player<R> {
         };
         Exchanged { taken, sent }
     }
+}
 
+impl<R: Deref<Target = Ring> + Send> Link for Player<R> {
+    fn exchange(
+        &mut self,
+        events: &[Event],
+        song: Option<Transport>,
+        seek: bool,
+        out: &mut [Frame],
+    ) -> Played {
+        Played::Exchanged(Player::exchange(self, events, song, seek, out))
+    }
+}
+
+impl<R: Deref<Target = Ring>> Player<R> {
     /// Whether the next call has a result to take, if it is done by then.
     #[cfg(not(loom))]
     pub(crate) fn is_due(&self) -> bool {
@@ -546,13 +591,16 @@ mod tests {
         let mut host = Receiver::new(ring.clone(), 4);
         let mut player = Player::new(ring);
         let mut out = [[9.0; 2]; 4];
-        let first = player.exchange(&[ON], false, &mut out);
+        let first = player.exchange(&[ON], None, false, &mut out);
         assert_eq!((first.taken, first.sent), (Taken::Nothing, Ok(())));
         assert_eq!(out, [[0.0; 2]; 4]);
         assert_eq!(host.receive().unwrap().unwrap().events(), [ON]);
         answer(&mut host, 0.5);
         assert!(host.receive().unwrap().is_none());
-        assert_eq!(player.exchange(&[], false, &mut out).taken, Taken::Sound);
+        assert_eq!(
+            player.exchange(&[], None, false, &mut out).taken,
+            Taken::Sound
+        );
         assert_eq!(out, [[0.5; 2]; 4]);
     }
 
@@ -562,11 +610,17 @@ mod tests {
         let mut host = Receiver::new(ring.clone(), 4);
         let mut player = Player::new(ring);
         let mut out = [[0.0; 2]; 4];
-        player.exchange(&[], false, &mut out);
-        assert_eq!(player.exchange(&[], false, &mut out).taken, Taken::Late);
+        player.exchange(&[], None, false, &mut out);
+        assert_eq!(
+            player.exchange(&[], None, false, &mut out).taken,
+            Taken::Late
+        );
         answer(&mut host, 0.1);
         answer(&mut host, 0.2);
-        assert_eq!(player.exchange(&[], false, &mut out).taken, Taken::Sound);
+        assert_eq!(
+            player.exchange(&[], None, false, &mut out).taken,
+            Taken::Sound
+        );
         assert_eq!(out, [[0.2; 2]; 4]);
     }
 
@@ -577,18 +631,18 @@ mod tests {
         let mut player = Player::new(ring);
         let mut out = [[0.0; 2]; 4];
         for _ in 0..SLOTS {
-            assert_eq!(player.exchange(&[ON], false, &mut out).sent, Ok(()));
+            assert_eq!(player.exchange(&[ON], None, false, &mut out).sent, Ok(()));
         }
         for _ in 0..2 {
-            let full = player.exchange(&[], false, &mut out);
+            let full = player.exchange(&[], None, false, &mut out);
             assert_eq!(full.sent, Err(NotSent::Full));
         }
         for _ in 0..SLOTS {
             assert_eq!(answer(&mut host, 0.0), Before::default());
         }
-        let next = player.exchange(&[], false, &mut out);
+        let next = player.exchange(&[], None, false, &mut out);
         assert_eq!((next.taken, next.sent), (Taken::Nothing, Ok(())));
-        player.exchange(&[], false, &mut out);
+        player.exchange(&[], None, false, &mut out);
         assert!(answer(&mut host, 0.0).stop_notes);
         assert_eq!(answer(&mut host, 0.0), Before::default());
     }
@@ -611,12 +665,18 @@ mod tests {
         let mut host = Receiver::new(ring.clone(), 4);
         let mut player = Player::new(ring);
         let mut out = [[0.0; 2]; 4];
-        player.exchange(&[], false, &mut out);
+        player.exchange(&[], None, false, &mut out);
         assert!(!answer(&mut host, 0.5).reset);
-        assert_eq!(player.exchange(&[], true, &mut out).taken, Taken::Nothing);
+        assert_eq!(
+            player.exchange(&[], None, true, &mut out).taken,
+            Taken::Nothing
+        );
         assert_eq!(out, [[0.0; 2]; 4]);
         assert!(answer(&mut host, 0.7).reset);
-        assert_eq!(player.exchange(&[], false, &mut out).taken, Taken::Sound);
+        assert_eq!(
+            player.exchange(&[], None, false, &mut out).taken,
+            Taken::Sound
+        );
         assert!(!answer(&mut host, 0.0).reset);
     }
 
@@ -748,13 +808,34 @@ mod tests {
         }
     }
 
-    /// Playback sends none yet.
+    /// The app's playback gives none yet.
     #[test]
-    fn a_player_sends_no_transport() {
+    fn a_link_sends_the_song_that_it_is_given() {
         let ring = ring();
         let mut host = Receiver::new(ring.clone(), 1);
-        Player::new(ring).exchange(&[], false, &mut [[0.0; 2]]);
-        assert_eq!(host.receive().unwrap().unwrap().transport(), None);
+        let mut player: Box<dyn Link> = Box::new(Player::new(ring));
+        for song in [
+            Some(SONG),
+            None,
+            Some(Transport {
+                playing: false,
+                ..SONG
+            }),
+        ] {
+            let played = player.exchange(&[], song, false, &mut [[0.0; 2]]);
+            let Played::Exchanged(exchanged) = played else {
+                panic!("{played:?}");
+            };
+            assert_eq!(exchanged.sent, Ok(()));
+            assert_eq!(host.receive().unwrap().unwrap().transport(), song);
+            answer(&mut host, 0.0);
+        }
+        let bad = Transport { tempo: 0.0, ..SONG };
+        let played = player.exchange(&[], Some(bad), false, &mut [[0.0; 2]]);
+        let Played::Exchanged(exchanged) = played else {
+            panic!("{played:?}");
+        };
+        assert_eq!(exchanged.sent, Err(NotSent::Invalid));
     }
 
     #[test]
