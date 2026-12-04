@@ -328,10 +328,24 @@ apply_harness!(
     Command::RemoveTempo { tick: kani::any() }
 );
 
-apply_harness!(
+/// Declares a harness that applies `$command` to a project with one tempo
+/// change, one clip and `$notes` notes, solved with CaDiCaL.
+/// With MiniSat these harnesses took 250 s to 348 s locally, and
+/// `add_note_to_1_note` ran past its 10 minutes in CI. CaDiCaL took 105 s to
+/// 229 s locally, with at most 9.8 GB in use.
+macro_rules! note_harness {
+    ($name:ident, notes = $notes:literal, $command:expr) => {
+        #[kani::proof]
+        #[kani::unwind(4)]
+        #[kani::solver(cadical)]
+        fn $name() {
+            check_apply::<1, 1, $notes, 0>($command);
+        }
+    };
+}
+
+note_harness!(
     add_note_to_0_notes,
-    tempo = 1,
-    clips = 1,
     notes = 0,
     Command::AddNote {
         id: kani::any(),
@@ -341,10 +355,8 @@ apply_harness!(
         velocity: kani::any(),
     }
 );
-apply_harness!(
+note_harness!(
     add_note_to_1_note,
-    tempo = 1,
-    clips = 1,
     notes = 1,
     Command::AddNote {
         id: kani::any(),
@@ -354,10 +366,8 @@ apply_harness!(
         velocity: kani::any(),
     }
 );
-apply_harness!(
+note_harness!(
     add_note_to_2_notes,
-    tempo = 1,
-    clips = 1,
     notes = 2,
     Command::AddNote {
         id: kani::any(),
@@ -368,10 +378,8 @@ apply_harness!(
     }
 );
 
-apply_harness!(
+note_harness!(
     remove_note_of_1,
-    tempo = 1,
-    clips = 1,
     notes = 1,
     Command::RemoveNote {
         id: kani::any(),
@@ -379,10 +387,8 @@ apply_harness!(
         pitch: kani::any(),
     }
 );
-apply_harness!(
+note_harness!(
     remove_note_of_2,
-    tempo = 1,
-    clips = 1,
     notes = 2,
     Command::RemoveNote {
         id: kani::any(),
