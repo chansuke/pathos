@@ -23,10 +23,12 @@ use pathos_dsp::{Tone, Triangle};
 pub use crate::audio::{
     Assets, Audio, AudioCache, AudioError, AudioProblem, Samples, at_rate, find,
 };
+pub use crate::song::{Song, SongClock};
 use crate::track::{Frozen, Note};
 pub use crate::track::{Track, TrackState};
 
 mod audio;
+mod song;
 mod track;
 pub mod wav;
 
