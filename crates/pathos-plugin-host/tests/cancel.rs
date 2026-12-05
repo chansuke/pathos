@@ -11,6 +11,8 @@ mod watched;
 
 use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
 use std::path::PathBuf;
+use std::sync::mpsc;
+use std::thread;
 use std::time::Duration;
 
 use pathos_plugin_ipc::app::{Host, HostError, Status};
@@ -19,8 +21,10 @@ use pathos_test_plugin::ports::HANGS_ON_LOAD;
 
 use crate::watched::Watched;
 
+const LIMIT: Duration = Duration::from_secs(15);
+
 fn soon() -> Deadline {
-    Deadline::after(Duration::from_secs(15))
+    Deadline::after(LIMIT)
 }
 
 fn cancelled_by_a_hang(name: &str) -> (Watched, Cancel) {
@@ -36,11 +40,19 @@ fn check<T>(result: Result<T, HostError>) {
     }
 }
 
+/// The start runs on another thread, so that the test ends at its deadline
+/// even if the start never looks at the deadline.
 #[test]
 fn a_cancel_ends_a_host_that_hangs_at_its_start() {
     let (watched, cancel) = cancelled_by_a_hang("start");
     let program = watched.program("");
-    check(Host::start_cancellable(program, cancel, soon()));
+    let (ends, ended) = mpsc::channel();
+    thread::spawn(move || {
+        let started = Host::start_cancellable(program, cancel, soon());
+        ends.send(started.map(|_| ()))
+    });
+    let started = ended.recv_timeout(LIMIT).expect("the start did not end");
+    check(started);
     watched.check_that_all_ended();
 }
 

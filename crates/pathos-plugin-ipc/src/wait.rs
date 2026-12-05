@@ -158,6 +158,7 @@ impl AsFd for Cancel {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
     use std::thread;
 
     use super::*;
@@ -182,12 +183,15 @@ mod tests {
         assert_eq!(readable([sleeper.as_fd()], Duration::ZERO), None);
     }
 
+    /// A sleep waits without a deadline, so the test gives up on it at its
+    /// own deadline instead.
     #[test]
     fn a_waker_wakes_a_thread_that_sleeps() {
         let (sleeper, waker) = pipe().unwrap();
-        let sleeps = thread::spawn(move || sleeper.sleep().unwrap());
+        let (wakes, woke) = mpsc::channel();
+        thread::spawn(move || wakes.send(sleeper.sleep().unwrap()));
         waker.wake();
-        assert!(sleeps.join().unwrap());
+        assert_eq!(woke.recv_timeout(LONG), Ok(true));
     }
 
     #[test]
@@ -197,6 +201,7 @@ mod tests {
         for _ in 0..200_000 {
             waker.wake();
         }
+        assert_eq!(readable([sleeper.as_fd()], Duration::ZERO), Some(0));
         assert!(sleeper.sleep().unwrap());
         assert_eq!(readable([sleeper.as_fd()], Duration::ZERO), Some(0));
     }

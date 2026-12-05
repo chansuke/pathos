@@ -121,17 +121,26 @@ fn render(offline: &mut Offline, events: &[Event], out: &mut [Frame]) -> Result<
 
 /// Exchanges a block once the block before it is done.
 fn exchange(playback: &mut Playback, events: &[Event], frames: usize) -> (Taken, Vec<Frame>) {
-    playback.wait_until_ready(soon()).unwrap();
+    assert!(playback.wait_until_ready(soon()).unwrap(), "not done");
+    send(playback, events, frames)
+}
+
+/// Exchanges a block at once, when no block is due or the one that is due
+/// is done.
+fn send(playback: &mut Playback, events: &[Event], frames: usize) -> (Taken, Vec<Frame>) {
     let mut out = vec![[9.0; 2]; frames];
     match playback.exchange(events, None, false, &mut out) {
-        Played::Exchanged(exchanged) => (exchanged.taken, out),
+        Played::Exchanged(exchanged) => {
+            assert_eq!(exchanged.sent, Ok(()));
+            (exchanged.taken, out)
+        }
         Played::Ended => panic!("the host has ended"),
     }
 }
 
 /// Checks the note from its start, in three blocks.
 fn check_playback(playback: &mut Playback, id: &str, frames: usize) {
-    exchange(playback, &[on()], frames);
+    send(playback, &[on()], frames);
     for block in 0..3 {
         let (taken, out) = exchange(playback, &[], frames);
         assert_eq!(taken, Taken::Sound, "{id}");
@@ -228,7 +237,7 @@ fn a_change_of_the_ports_in_a_call_fails_its_whole_block() {
         frame,
         kind: EventKind::Song(START),
     };
-    exchange(&mut playback, &[on(), song(200), song(400)], 512);
+    send(&mut playback, &[on(), song(200), song(400)], 512);
     let (taken, out) = exchange(&mut playback, &[], 512);
     assert_eq!(taken, Taken::Failed);
     assert_eq!(out, vec![[0.0; 2]; 512]);
@@ -337,7 +346,7 @@ fn ports_that_change_in_playback_are_read_again_at_a_restart() {
         for id in [MONO_MAIN, INPUTS, MOST_PORTS] {
             let mut host = load(OUTPUTS);
             let (mut playback, _) = host.playback(RATE, 64, soon()).unwrap();
-            exchange(&mut playback, &[change(parameter, id)], 64);
+            send(&mut playback, &[change(parameter, id)], 64);
             assert!(playback.wait_until_ready(soon()).unwrap());
             wait_for_restart(&mut host).unwrap();
             check_playback(&mut playback, id, 64);
@@ -349,7 +358,7 @@ fn ports_that_change_in_playback_are_read_again_at_a_restart() {
 fn ports_that_are_not_supported_after_a_restart_end_the_host() {
     let mut host = load(OUTPUTS);
     let (mut playback, _) = host.playback(RATE, 64, soon()).unwrap();
-    exchange(&mut playback, &[change(PORTS, SURROUND)], 64);
+    send(&mut playback, &[change(PORTS, SURROUND)], 64);
     check_that_it_ends(&mut host);
 }
 

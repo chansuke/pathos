@@ -75,10 +75,26 @@ workflow pins the Kani version; Dependabot does not update it. It checks the
 harnesses one at a time, stops any harness after ten minutes with the unstable
 `--harness-timeout`, and reports the peak memory in use.
 
-The harnesses use MiniSat, chosen by measurement. On `split_clip_of_1` in CI,
+Most harnesses use MiniSat, chosen by measurement. On `split_clip_of_1` in CI,
 CaDiCaL, Kani's default, took 877 s and 16 GB, all the memory of the runner,
 and was killed in an earlier run; Kissat took 194 s and 2.9 GB; MiniSat took
 26 s and 2.3 GB. Z3 failed to run the harness.
+
+The harnesses that add or remove a note use CaDiCaL, as `delete_clip_with_1_note`
+does. Once commands could set plugins, `add_note_to_1_note` ran past its ten
+minutes in CI with MiniSat. Measured locally, two runs each, one at a time:
+
+| Harness | MiniSat | CaDiCaL | Peak memory with CaDiCaL |
+|---|---|---|---|
+| `add_note_to_0_notes` | 288 s, 283 s | 125 s, 121 s | 6.4 GB |
+| `add_note_to_1_note` | 306 s, 323 s | 229 s, 221 s | 9.8 GB |
+| `add_note_to_2_notes` | 348 s, 341 s | 214 s, 217 s | 9.8 GB |
+| `remove_note_of_1` | 250 s, 240 s | 120 s, 120 s | 8.4 GB |
+| `remove_note_of_2` | 314 s, 311 s | 110 s, 105 s | 5.7 GB |
+
+Other work on the machine changed the times between runs, so the table shows
+no exact gain. The peak of 9.8 GB leaves little of the 16 GB of a CI runner,
+so the CI report of peak memory must be read when these harnesses change.
 
 ### Consequences
 
