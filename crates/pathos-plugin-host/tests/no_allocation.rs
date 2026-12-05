@@ -101,9 +101,13 @@ fn exchanging_blocks_neither_allocates_nor_frees() {
         (&[], true),
         (&too_many, false),
     ] {
-        playback.wait_until_ready(soon()).unwrap();
-        if let Played::Exchanged(exchanged) = exchange(&mut playback, events, seek) {
-            heard |= exchanged.taken == Taken::Sound;
+        let Played::Exchanged(exchanged) = exchange(&mut playback, events, seek) else {
+            panic!("the host has ended");
+        };
+        heard |= exchanged.taken == Taken::Sound;
+        // The next exchange takes the result of a block that was sent.
+        if exchanged.sent.is_ok() {
+            assert!(playback.wait_until_ready(soon()).unwrap(), "not done");
         }
     }
     assert!(heard, "a result was taken");
