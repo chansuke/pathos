@@ -90,6 +90,13 @@ pub const HANG: u32 = 14;
 /// sound comes later by the latency.
 pub const DRONE_START: u32 = 15;
 pub const DRONE_END: u32 = 16;
+/// The bytes that a save writes after the plugin's own, all zero.
+pub const STATE_EXTRA: u32 = 17;
+/// Those bytes are written in parts of at most this many bytes, or of
+/// [`STATE_PART_LENGTH`] if it is 0.
+pub const STATE_PART: u32 = 18;
+/// If it is 1, a save goes on after a write fails, and says that it saved.
+pub const STATE_IGNORES_ERRORS: u32 = 19;
 
 pub const DEFAULT_GAIN: f64 = 0.5;
 pub const MAX_LATENCY: u32 = 4096;
@@ -117,6 +124,9 @@ pub const FAULT_PORTS: f64 = 7.0;
 pub const HANG_IN_FLUSH: f64 = 1.0;
 pub const HANG_IN_ACTIVATION: f64 = 2.0;
 
+/// The longest part of the extra bytes of a state.
+pub const STATE_PART_LENGTH: usize = 1 << 16;
+
 /// What the left channel gets for a drone; the right one gets minus half.
 pub const DRONE: f32 = 0.125;
 
@@ -135,7 +145,7 @@ pub fn sample(age: u64, rate: u32, key: u8, velocity: f64, gain: f64) -> f32 {
 
 /// Each parameter: its identifier, name, largest value and whether the host
 /// cannot set it. The smallest value is always 0.
-const PARAMETERS: [(u32, &str, f64, bool); 16] = [
+const PARAMETERS: [(u32, &str, f64, bool); 19] = [
     (GAIN, "Gain", 1.0, false),
     (LATENCY, "Latency", MAX_LATENCY as f64, false),
     (FAULT, "Fault", FAULT_PORTS, false),
@@ -152,6 +162,9 @@ const PARAMETERS: [(u32, &str, f64, bool); 16] = [
     (HANG, "Hang", HANG_IN_ACTIVATION, false),
     (DRONE_START, "Drone start", u32::MAX as f64, false),
     (DRONE_END, "Drone end", u32::MAX as f64, false),
+    (STATE_EXTRA, "State extra", u32::MAX as f64, false),
+    (STATE_PART, "State part", STATE_PART_LENGTH as f64, false),
+    (STATE_IGNORES_ERRORS, "State ignores errors", 1.0, false),
 ];
 
 pub struct TestPlugin;
@@ -173,6 +186,9 @@ pub struct Shared<'a> {
     hang_activation: AtomicBool,
     drone_start: AtomicU32,
     drone_end: AtomicU32,
+    state_extra: AtomicU32,
+    state_part: AtomicU32,
+    state_ignores_errors: AtomicBool,
     /// The layout that the main thread changes to.
     next_layout: AtomicU32,
     /// Whether the next `on_main_thread` changes the layout.
@@ -222,6 +238,11 @@ impl Shared<'_> {
                 .store(value == HANG_IN_ACTIVATION, Ordering::Relaxed),
             DRONE_START => self.drone_start.store(value as u32, Ordering::Relaxed),
             DRONE_END => self.drone_end.store(value as u32, Ordering::Relaxed),
+            STATE_EXTRA => self.state_extra.store(value as u32, Ordering::Relaxed),
+            STATE_PART => self.state_part.store(value as u32, Ordering::Relaxed),
+            STATE_IGNORES_ERRORS => self
+                .state_ignores_errors
+                .store(value == 1.0, Ordering::Relaxed),
             FAULT => return Some(value),
             _ => {}
         }
@@ -410,6 +431,9 @@ fn new_shared(host: HostSharedHandle<'_>, layout: usize) -> Shared<'_> {
         hang_activation: AtomicBool::new(false),
         drone_start: AtomicU32::new(0),
         drone_end: AtomicU32::new(0),
+        state_extra: AtomicU32::new(0),
+        state_part: AtomicU32::new(0),
+        state_ignores_errors: AtomicBool::new(false),
         next_layout: AtomicU32::new(layout as u32),
         change_now: AtomicBool::new(false),
         changed: AtomicBool::new(false),
@@ -676,13 +700,36 @@ impl PluginRenderImpl for MainThread<'_> {
     }
 }
 
-impl PluginStateImpl for MainThread<'_> {
-    fn save(&self, output: &mut OutputStream) -> Result<(), PluginError> {
+impl MainThread<'_> {
+    /// Writes the state, and then the extra zeros in parts.
+    fn write_state(&self, output: &mut OutputStream) -> std::io::Result<()> {
         output.write_all(&self.shared.gain().to_le_bytes())?;
         let latency = self.shared.latency.load(Ordering::Relaxed);
         output.write_all(&latency.to_le_bytes())?;
         let layout = self.shared.next_layout.load(Ordering::Relaxed);
         output.write_all(&layout.to_le_bytes())?;
+        static ZEROS: [u8; STATE_PART_LENGTH] = [0; STATE_PART_LENGTH];
+        let part = match self.shared.state_part.load(Ordering::Relaxed) as usize {
+            0 => STATE_PART_LENGTH,
+            part => part.min(STATE_PART_LENGTH),
+        };
+        let mut extra = self.shared.state_extra.load(Ordering::Relaxed) as usize;
+        let ignores_errors = self.shared.state_ignores_errors.load(Ordering::Relaxed);
+        while extra > 0 {
+            let length = part.min(extra);
+            match output.write_all(&ZEROS[..length]) {
+                Err(_) if ignores_errors => {}
+                written => written?,
+            }
+            extra -= length;
+        }
+        Ok(())
+    }
+}
+
+impl PluginStateImpl for MainThread<'_> {
+    fn save(&self, output: &mut OutputStream) -> Result<(), PluginError> {
+        self.write_state(output)?;
         let mut saves = self
             .shared
             .saves
@@ -751,6 +798,11 @@ impl PluginMainThreadParams for MainThread<'_> {
             FAULT_FRAME => Some(count(&shared.fault_frame)),
             DRONE_START => Some(count(&shared.drone_start)),
             DRONE_END => Some(count(&shared.drone_end)),
+            STATE_EXTRA => Some(count(&shared.state_extra)),
+            STATE_PART => Some(count(&shared.state_part)),
+            STATE_IGNORES_ERRORS => Some(f64::from(u8::from(
+                shared.state_ignores_errors.load(Ordering::Relaxed),
+            ))),
             CALLBACKS => Some(count(&shared.callbacks)),
             OFFLINE => Some(count(&shared.offline)),
             FLUSHES => Some(count(&shared.flushes)),

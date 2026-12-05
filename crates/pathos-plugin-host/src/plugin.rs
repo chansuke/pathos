@@ -18,9 +18,10 @@ use clack_extensions::state::PluginState;
 use clack_host::plugin::features::INSTRUMENT;
 use clack_host::prelude::*;
 use pathos_plugin_ipc::message::{
-    Activation, MAX_BODY, MAX_ITEMS, MAX_TEXT, Mode, Parameter, PluginInfo, Reply,
+    Activation, MAX_ITEMS, MAX_TEXT, Mode, Parameter, PluginInfo, Reply,
 };
 use pathos_plugin_ipc::ring::MAX_FRAMES;
+use pathos_plugin_ipc::state::LimitedState;
 use pathos_plugin_ipc::wait::Waker;
 
 use crate::audio::{AudioThread, Exchange, Form, Stopped};
@@ -273,13 +274,12 @@ impl Plugin {
 
     pub fn save_state(&mut self) -> Result<Vec<u8>, Failure> {
         let state: PluginState = self.extension().ok_or("the plugin has no state")?;
-        let mut saved = Vec::new();
-        state
-            .save(&self.instance.plugin_handle(), &mut saved)
-            .map_err(|_| "the plugin could not save its state")?;
-        if saved.len() > MAX_BODY {
-            return Err("the state of the plugin is too large".to_owned());
-        }
+        // A failed write fails the state, even if the plugin then says that
+        // it saved it.
+        let mut saved = LimitedState::new();
+        let result = state.save(&self.instance.plugin_handle(), &mut saved);
+        let saved = saved.finish().map_err(|failure| failure.to_string())?;
+        result.map_err(|_| "the plugin could not save its state")?;
         Ok(saved)
     }
 
