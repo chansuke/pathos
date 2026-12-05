@@ -32,6 +32,7 @@ const START: Transport = Transport {
     beats: 0.0,
     seconds: 0.0,
     tempo: 120.0,
+    playing: true,
 };
 
 /// Long enough for a busy machine. Only a failure waits for all of it.

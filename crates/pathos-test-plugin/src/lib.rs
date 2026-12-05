@@ -97,6 +97,8 @@ pub const STATE_EXTRA: u32 = 17;
 pub const STATE_PART: u32 = 18;
 /// If it is 1, a save goes on after a write fails, and says that it saved.
 pub const STATE_IGNORES_ERRORS: u32 = 19;
+/// How often the host called the plugin's process. It cannot be set.
+pub const PROCESS_CALLS: u32 = 20;
 
 pub const DEFAULT_GAIN: f64 = 0.5;
 pub const MAX_LATENCY: u32 = 4096;
@@ -145,7 +147,7 @@ pub fn sample(age: u64, rate: u32, key: u8, velocity: f64, gain: f64) -> f32 {
 
 /// Each parameter: its identifier, name, largest value and whether the host
 /// cannot set it. The smallest value is always 0.
-const PARAMETERS: [(u32, &str, f64, bool); 19] = [
+const PARAMETERS: [(u32, &str, f64, bool); 20] = [
     (GAIN, "Gain", 1.0, false),
     (LATENCY, "Latency", MAX_LATENCY as f64, false),
     (FAULT, "Fault", FAULT_PORTS, false),
@@ -165,6 +167,7 @@ const PARAMETERS: [(u32, &str, f64, bool); 19] = [
     (STATE_EXTRA, "State extra", u32::MAX as f64, false),
     (STATE_PART, "State part", STATE_PART_LENGTH as f64, false),
     (STATE_IGNORES_ERRORS, "State ignores errors", 1.0, false),
+    (PROCESS_CALLS, "Process calls", u32::MAX as f64, true),
 ];
 
 pub struct TestPlugin;
@@ -174,6 +177,7 @@ pub struct Shared<'a> {
     gain: AtomicU64,
     latency: AtomicU32,
     callbacks: AtomicU32,
+    process_calls: AtomicU32,
     offline: AtomicU32,
     flushes: AtomicU32,
     parameter_count: AtomicU32,
@@ -421,6 +425,7 @@ fn new_shared(host: HostSharedHandle<'_>, layout: usize) -> Shared<'_> {
         gain: AtomicU64::new(DEFAULT_GAIN.to_bits()),
         latency: AtomicU32::new(0),
         callbacks: AtomicU32::new(0),
+        process_calls: AtomicU32::new(0),
         offline: AtomicU32::new(0),
         flushes: AtomicU32::new(0),
         parameter_count: AtomicU32::new(PARAMETERS.len() as u32),
@@ -570,6 +575,7 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, MainThread<'a>> for Processor<'a> 
         events: Events,
     ) -> Result<ProcessStatus, PluginError> {
         println!("a plugin prints while it processes");
+        self.shared.process_calls.fetch_add(1, Ordering::Relaxed);
         let frames = audio.frames_count() as usize;
         let main = self.layout.main();
         let mut add = ports::check(&mut audio, self.layout);
@@ -804,6 +810,7 @@ impl PluginMainThreadParams for MainThread<'_> {
                 shared.state_ignores_errors.load(Ordering::Relaxed),
             ))),
             CALLBACKS => Some(count(&shared.callbacks)),
+            PROCESS_CALLS => Some(count(&shared.process_calls)),
             OFFLINE => Some(count(&shared.offline)),
             FLUSHES => Some(count(&shared.flushes)),
             PARAMETER_COUNT => Some(count(&shared.parameter_count)),

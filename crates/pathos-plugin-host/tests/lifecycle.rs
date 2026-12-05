@@ -47,7 +47,7 @@ fn hang_the_main_thread(host: &mut Host) {
             value: FAULT_HANG_MAIN,
         },
     };
-    playback.exchange(&[fault], false, &mut [[0.0; 2]; 64]);
+    playback.exchange(&[fault], None, false, &mut [[0.0; 2]; 64]);
     assert!(playback.wait_until_ready(soon()).unwrap());
     // Once a request gets no answer, the main thread hangs.
     let short = || Deadline::after(Duration::from_millis(200));
@@ -97,7 +97,7 @@ fn the_app_that_is_killed() {
             value: FAULT_HANG_MAIN,
         },
     };
-    playback.exchange(&[fault], false, &mut [[0.0; 2]; 64]);
+    playback.exchange(&[fault], None, false, &mut [[0.0; 2]; 64]);
     assert!(playback.wait_until_ready(soon()).unwrap());
     loop {
         thread::park();

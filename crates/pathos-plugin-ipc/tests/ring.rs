@@ -66,15 +66,39 @@ fn named(block: u32) -> Event {
     }
 }
 
+/// The song of a block, also named by its number.
+fn song(block: u32) -> Transport {
+    let number = f64::from(block);
+    Transport {
+        beats: number,
+        seconds: number,
+        tempo: number,
+        playing: block % 2 == 1,
+    }
+}
+
+/// The events of a block: its song, and then its name.
+fn request(block: u32) -> [Event; 2] {
+    let song = Event {
+        frame: 0,
+        kind: EventKind::Song(song(block)),
+    };
+    [song, named(block)]
+}
+
 /// Does the next block with its own name as the samples. Returns the name
-/// and what came before its events.
+/// and what came before its events. The block has its song as its transport
+/// and its events.
 fn answer(host: &mut Receiver<Shared>) -> Option<(u32, Before)> {
     let block = host.receive().unwrap()?;
     let before = block.before();
-    let EventKind::Parameter { id, value } = block.events()[0].kind else {
+    let Some(EventKind::Parameter { id, value }) = block.events().last().map(|event| event.kind)
+    else {
         panic!("another event than the one that was sent");
     };
     assert_eq!(value, f64::from(id), "a torn request");
+    assert_eq!(block.events(), request(id), "a torn or stale song");
+    assert_eq!(block.transport(), Some(song(id)));
     block.finish(Some([&[id as f32], &[-(id as f32)]]));
     Some((id, before))
 }
@@ -82,7 +106,7 @@ fn answer(host: &mut Receiver<Shared>) -> Option<(u32, Before)> {
 /// The host does every block it is sent, even when the byte that announced
 /// one was lost; loom reports a deadlock otherwise. Requests are whole and in
 /// order, and what the app plays is the block that is due. The third block
-/// uses the slot of the first again.
+/// uses the slot of the first again, with a song of its own.
 #[test]
 fn every_block_is_done_and_only_the_one_that_is_due_is_played() {
     loom::model(|| {
@@ -108,7 +132,7 @@ fn every_block_is_done_and_only_the_one_that_is_due_is_played() {
         let mut lost = false;
         for block in 1..=SLOTS as u32 + 1 {
             let mut out = [[9.0; 2]];
-            let result = player.exchange(&[named(block)], false, &mut out);
+            let result = player.exchange(&request(block), Some(song(block)), false, &mut out);
             match (result.taken, previous) {
                 (Taken::Sound, Some(due)) => {
                     assert_eq!(out, [[due as f32, -(due as f32)]], "another block");
@@ -143,6 +167,9 @@ fn every_block_is_done_and_only_the_one_that_is_due_is_played() {
 }
 
 /// A result from before a seek is not played, and the reset reaches the host.
+/// The block of the seek finds the ring full unless the host has done the
+/// first block. Then the next block that is sent resets the plugin, and it
+/// stops the notes, since those of the lost block are lost.
 #[test]
 fn a_seek_resets_the_plugin_and_drops_the_result() {
     loom::model(|| {
@@ -154,68 +181,100 @@ fn a_seek_resets_the_plugin_and_drops_the_result() {
             (host, done)
         });
         let mut out = [[9.0; 2]];
-        player.exchange(&[named(1)], false, &mut out);
-        let seek = player.exchange(&[named(2)], true, &mut out);
-        assert_eq!((seek.taken, seek.sent), (Taken::Nothing, Ok(())));
+        for block in 1..=SLOTS as u32 {
+            player.exchange(&request(block), Some(song(block)), false, &mut out);
+        }
+        let seek = SLOTS as u32 + 1;
+        let sought = player.exchange(&request(seek), Some(song(seek)), true, &mut out);
+        assert_eq!(sought.taken, Taken::Nothing);
         assert_eq!(out, [[0.0; 2]]);
         let (mut host, mut done) = host.join().unwrap();
-        while let Some(block) = answer(&mut host) {
-            done.push(block);
-        }
+        let mut answer_all = |host: &mut Receiver<Shared>| {
+            while let Some(block) = answer(host) {
+                done.push(block);
+            }
+        };
+        answer_all(&mut host);
+        let next = seek + 1;
+        let after = player.exchange(&request(next), Some(song(next)), false, &mut out);
+        assert_eq!(after.sent, Ok(()));
+        answer_all(&mut host);
+        let mut expected: Vec<_> = (1..=SLOTS as u32)
+            .map(|block| (block, Before::default()))
+            .collect();
         let reset = Before {
             stop_notes: false,
             reset: true,
         };
-        assert_eq!(done, [(1, Before::default()), (2, reset)]);
+        match sought.sent {
+            Ok(()) => expected.extend([(seek, reset), (next, Before::default())]),
+            Err(NotSent::Full) => expected.push((
+                next,
+                Before {
+                    stop_notes: true,
+                    ..reset
+                },
+            )),
+            Err(error) => panic!("{error:?}"),
+        }
+        assert_eq!(done, expected);
     });
 }
 
-/// A transport arrives whole with its own block, also in a slot that held
-/// another one, and a block without one does not get an old one.
+/// A transport and a song arrive whole with their own block, also in a slot
+/// that held another one, and a block without them does not get old ones.
 #[test]
 fn a_transport_arrives_with_its_own_block() {
     loom::model(|| {
         let ring = ring();
         let mut sender = Sender::new(ring.clone());
-        // Blocks 1 and 3 use one slot. Block 2 has no transport.
-        let song = |block: u32| {
-            let number = f64::from(block);
-            (block != 2).then_some(Transport {
-                beats: number,
-                seconds: number,
-                tempo: number,
-            })
+        // Blocks 1 and 3 use one slot. Block 1 has a song in its events,
+        // and block 2 has neither a song nor a transport.
+        let transport = |block: u32| (block != 2).then_some(song(block));
+        let events = |block: u32| -> Vec<Event> {
+            if block == 1 {
+                request(block).to_vec()
+            } else {
+                vec![named(block)]
+            }
         };
         let host = thread::spawn(move || {
             let mut host = Receiver::new(ring, 1);
             for _ in 0..2 {
-                do_with_song(&mut host, song);
+                do_with_song(&mut host, transport, events);
             }
             host
         });
         for block in 1..=SLOTS as u32 {
-            let sent = sender.send(1, &[named(block)], song(block), Before::default());
+            let sent = sender.send(1, &events(block), transport(block), Before::default());
             sent.unwrap();
         }
         let last = SLOTS as u32 + 1;
-        let sent = sender.send(1, &[named(last)], song(last), Before::default());
+        let sent = sender.send(1, &events(last), transport(last), Before::default());
         let mut host = host.join().unwrap();
         if let Err(error) = sent {
             assert_eq!(error, NotSent::Full);
         }
-        while do_with_song(&mut host, song) {}
+        while do_with_song(&mut host, transport, events) {}
     });
 }
 
-/// Does the next block, if there is one, and checks its transport.
-fn do_with_song(host: &mut Receiver<Shared>, song: impl Fn(u32) -> Option<Transport>) -> bool {
+/// Does the next block, if there is one, and checks its transport and its
+/// events.
+fn do_with_song(
+    host: &mut Receiver<Shared>,
+    transport: impl Fn(u32) -> Option<Transport>,
+    events: impl Fn(u32) -> Vec<Event>,
+) -> bool {
     let Some(block) = host.receive().unwrap() else {
         return false;
     };
-    let EventKind::Parameter { id, .. } = block.events()[0].kind else {
+    let Some(EventKind::Parameter { id, .. }) = block.events().last().map(|event| event.kind)
+    else {
         panic!("another event than the one that was sent");
     };
-    assert_eq!(block.transport(), song(id), "block {id}");
+    assert_eq!(block.transport(), transport(id), "block {id}");
+    assert_eq!(block.events(), events(id), "block {id}");
     block.finish(Some([&[0.0], &[0.0]]));
     true
 }

@@ -13,11 +13,11 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use pathos_plugin_ipc::app::{
-    HANG, Host, HostError, HostProgram, Offline, OfflineError, Playback, Played, Status,
+    HANG, Host, HostError, HostProgram, Offline, OfflineError, Playback, Status,
 };
 use pathos_plugin_ipc::block::{Event, EventKind, Frame, Transport};
 use pathos_plugin_ipc::message::VERSION;
-use pathos_plugin_ipc::ring::{NotSent, SLOTS, Taken};
+use pathos_plugin_ipc::ring::{NotSent, Played, SLOTS, Taken};
 use pathos_plugin_ipc::wait::{Cancel, Deadline};
 use pathos_test_plugin::ports::{
     EFFECT, LAYOUTS, MONO_MAIN, NO_FLAG, OUTPUTS, REAL_TIME_ONLY, REFUSES_OFFLINE,
@@ -37,6 +37,7 @@ const START: Transport = Transport {
     beats: 0.0,
     seconds: 0.0,
     tempo: 120.0,
+    playing: true,
 };
 
 /// Long enough for a busy machine. Only a failure waits for all of it.
@@ -126,14 +127,14 @@ fn freeze(host: &mut Host, rate: u32, block: usize) -> (Offline, u32) {
 fn exchange(playback: &mut Playback, events: &[Event]) -> (Played, Vec<Frame>) {
     assert!(playback.wait_until_ready(soon()).unwrap(), "not done");
     let mut out = vec![[9.0; 2]; BLOCK];
-    (playback.exchange(events, false, &mut out), out)
+    (playback.exchange(events, None, false, &mut out), out)
 }
 
 /// Sends the first block, before which there is none to wait for, and
 /// returns the silence that it gives.
 fn send_first(playback: &mut Playback, events: &[Event]) -> Vec<Frame> {
     let mut out = vec![[9.0; 2]; BLOCK];
-    match playback.exchange(events, false, &mut out) {
+    match playback.exchange(events, None, false, &mut out) {
         Played::Exchanged(exchanged) => {
             assert_eq!((exchanged.taken, exchanged.sent), (Taken::Nothing, Ok(())));
         }
@@ -287,7 +288,7 @@ fn a_seek_resets_the_plugin_and_drops_the_block_that_is_due() {
     send_first(&mut playback, &[on(0, 1, 60)]);
     assert!(playback.wait_until_ready(soon()).unwrap());
     let mut out = [[9.0; 2]; BLOCK];
-    let played = playback.exchange(&[], true, &mut out);
+    let played = playback.exchange(&[], None, true, &mut out);
     assert_eq!((taken(played), out), (Taken::Nothing, [[0.0; 2]; BLOCK]));
     let (played, out) = exchange(&mut playback, &[]);
     assert_eq!(taken(played), Taken::Sound);
@@ -375,7 +376,7 @@ fn the_state_and_the_parameters_survive_a_restart() {
     assert_eq!(value(&mut host, GAIN), 0.25);
     assert_eq!(host.save_state(soon()).unwrap(), state);
     let mut out = [[9.0; 2]; BLOCK];
-    let played = playback.exchange(&[on(0, 1, 60)], false, &mut out);
+    let played = playback.exchange(&[on(0, 1, 60)], None, false, &mut out);
     assert_eq!((played, out), (Played::Ended, [[0.0; 2]; BLOCK]));
 }
 
@@ -415,7 +416,7 @@ fn a_host_that_is_killed_leaves_silence_and_a_new_one_sounds() {
     kill_child(host.process_id().unwrap());
     let mut out = [[9.0; 2]; BLOCK];
     for _ in 0..2 * SLOTS {
-        playback.exchange(&[], false, &mut out);
+        playback.exchange(&[], None, false, &mut out);
     }
     assert_eq!(out, [[0.0; 2]; BLOCK]);
     match wait_for_end(&mut host) {
@@ -423,7 +424,7 @@ fn a_host_that_is_killed_leaves_silence_and_a_new_one_sounds() {
         status => panic!("{status}"),
     }
     assert_eq!(host.process_id(), None);
-    assert_eq!(playback.exchange(&[], false, &mut out), Played::Ended);
+    assert_eq!(playback.exchange(&[], None, false, &mut out), Played::Ended);
 
     host.restart(soon()).unwrap();
     let (mut playback, _) = host.playback(RATE, BLOCK as u32, soon()).unwrap();
@@ -450,7 +451,7 @@ fn a_hang_gives_silence_and_the_host_is_ended() {
     send_first(&mut playback, &[set(FAULT, FAULT_HANG)]);
     let mut out = [[9.0; 2]; BLOCK];
     for sent in 1..2 * SLOTS {
-        let Played::Exchanged(exchanged) = playback.exchange(&[], false, &mut out) else {
+        let Played::Exchanged(exchanged) = playback.exchange(&[], None, false, &mut out) else {
             panic!("the host has ended");
         };
         assert_ne!(exchanged.taken, Taken::Sound);
@@ -474,7 +475,7 @@ fn a_late_block_is_silence_and_no_block_is_played_out_of_place() {
     assert_eq!(out[0], expected(0, RATE, 60));
     let mut out = [[9.0; 2]; BLOCK];
     for _ in 0..2 {
-        let played = playback.exchange(&[], false, &mut out);
+        let played = playback.exchange(&[], None, false, &mut out);
         assert_eq!((taken(played), out), (Taken::Late, [[0.0; 2]; BLOCK]));
     }
     // Saving the state lets the late block go on.
@@ -492,9 +493,9 @@ fn a_full_ring_loses_no_note_off() {
     exchange(&mut playback, &[set(FAULT, FAULT_LATE)]);
     let mut out = [[9.0; 2]; BLOCK];
     for _ in 1..SLOTS {
-        playback.exchange(&[], false, &mut out);
+        playback.exchange(&[], None, false, &mut out);
     }
-    let Played::Exchanged(lost) = playback.exchange(&[off(0, 1, 60)], false, &mut out) else {
+    let Played::Exchanged(lost) = playback.exchange(&[off(0, 1, 60)], None, false, &mut out) else {
         panic!("the host has ended");
     };
     assert_eq!(lost.sent, Err(NotSent::Full));
@@ -503,7 +504,7 @@ fn a_full_ring_loses_no_note_off() {
     // stops the note before anything else.
     let sent = std::iter::repeat_with(|| {
         host.latency(soon()).unwrap();
-        playback.exchange(&[], false, &mut out)
+        playback.exchange(&[], None, false, &mut out)
     })
     .take(100_000)
     .any(|played| matches!(played, Played::Exchanged(exchanged) if exchanged.sent.is_ok()));
