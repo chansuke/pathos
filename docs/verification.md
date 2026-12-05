@@ -9,11 +9,11 @@ lists the items below that the change triggers.
 |---|---|
 | `scripts/verify quick [--staged]` | `cargo fmt`, `cargo clippy`, `cargo deny`, the tests of every crate but the core, and `scripts/check-escape-hatches.sh` on the lines added since `origin/main` (or staged lines with `--staged`); the pre-commit hook runs `scripts/verify quick --staged` |
 | `scripts/verify` | `quick`, then `lake -d spec build`, the audit of `spec/theorems.txt` and `spec/definitions.txt`, `cargo test -p pathos-core` (which defaults to `PROPTEST_CASES=2000` locally; CI's Spec workflow runs with `PROPTEST_CASES=10000`), the check that new proptest seeds are committed, the loom tests and the ADR index |
-| `scripts/verify mutants` | `cargo mutants` on the lines of `crates/pathos-core`, `crates/pathos-dsp`, `crates/pathos-assets`, `crates/pathos-folder`, `crates/pathos-agent`, `src/editor.rs`, `crates/pathos-measure` and `crates/pathos-render` changed since the merge-base with `origin/main`, as CI does for a pull request (weekly CI mutates `pathos-core`, `pathos-agent` and `src/editor.rs` in full; CI splits the mutants into shards with `--shard`; ADR 13) |
+| `scripts/verify mutants` | `cargo mutants` on the lines of `crates/pathos-core`, `crates/pathos-dsp`, `crates/pathos-assets`, `crates/pathos-folder`, `crates/pathos-agent`, `src/editor.rs`, `crates/pathos-measure`, `crates/pathos-render`, `crates/pathos-plugin-ipc` and `crates/pathos-plugins` changed since the merge-base with `origin/main`, as CI does for a pull request (weekly CI mutates `pathos-core`, `pathos-agent` and `src/editor.rs` in full; CI splits the mutants into shards with `--shard`; ADR 13) |
 | `scripts/verify tla` | TLC on each specification in `tla/` (ADR 17) |
 | `scripts/verify kani [--harness NAME]` | the Kani harnesses of the core, or one of them, plus the cover-property check (`scripts/check-kani-covers.sh`, ADR 11); run it outside `nix develop` |
 | `scripts/verify reaper` | the comparison with REAPER (ADR 33, ADR 34), on Linux |
-| `scripts/verify full` | the default, then `tla`, `mutants` and `nix build` |
+| `scripts/verify full` | the default, then `tla`, `mutants` and `nix build` with `scripts/check-package.sh` |
 
 `--base REV` compares with another revision than `origin/main`.
 
@@ -90,9 +90,42 @@ a lint or a CI step now catches the mistake on its own.
   `state.rs` keeps `tla/SnapshotHandoff.tla` in step; run `scripts/verify tla`.
 - Basis: ADR 17, ADR 18, ADR 25, ADR 38, ADR 39, ADR 41.
 
+### The exchange with the plugin host stays within its specification
+
+- Paths: `crates/pathos-plugin-ipc/*`, `crates/pathos-plugin-host/*`, `tla/*`
+- Check: A change to `ring.rs` keeps `tla/PluginBlocks.tla` in step; run
+  `scripts/verify tla`. The app's audio thread does not wait, allocate or free
+  in `Playback::exchange` (`crates/pathos-plugin-host/tests/no_allocation.rs`).
+  Every value read from the shared memory or the control channel is checked
+  before it is used. A change to the layout of the memory or to a message
+  changes `VERSION`. A call into the plugin is on the thread that the CLAP
+  headers name.
+- Basis: ADR 17, ADR 41.
+
+### A new input of a plugin joins what the track plays
+
+- Paths: `crates/pathos-plugins/src/freeze/*`, `crates/pathos-plugin-ipc/src/block.rs`, `crates/pathos-plugin-host/src/*`
+- Check: A freeze stays as long as the model's `Project.played` is the same,
+  and a result is put into the project only if `Played` is. So whatever else
+  can change what a plugin plays, such as a meter, an audio input or a file
+  that the project names, must be in `Project.played` in `spec/` first, and
+  then in `Played` and its tests. Otherwise an old freeze stays although the
+  track would sound different. No test can know of an input that is new.
+- Basis: ADR 41.
+
+### Both programs of a package are in one folder
+
+- Paths: `flake.nix`, `Cargo.toml`, `crates/pathos-plugin-host/Cargo.toml`, `crates/pathos-plugin-ipc/src/app.rs`, `scripts/check-package.sh`
+- Check: The window starts the `pathos-plugin-host` in its own folder. CI
+  checks this with `scripts/check-package.sh`, but only in the Nix package on
+  Linux, and loads no plugin there. Run each package that changed on its own
+  platform, such as on a Mac, and freeze a track with a plugin from outside
+  the Nix store.
+- Basis: ADR 41.
+
 ### The window is looked at
 
-- Paths: `src/main.rs`, `src/agent.rs`, `src/layout.rs`, `src/theme.rs`
+- Paths: `src/main.rs`, `src/agent.rs`, `src/plugin_panel.rs`, `src/layout.rs`, `src/theme.rs`
 - Check: No test draws the window. Run `cargo run` inside `nix develop` and
   look at what the change draws, at the default size and a small one.
-- Basis: ADR 26 to ADR 29.
+- Basis: ADR 26 to ADR 29, ADR 41.

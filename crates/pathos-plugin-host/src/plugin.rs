@@ -1,0 +1,419 @@
+//! The plugin, on the host's main thread.
+//!
+//! This host takes instruments only: a main output with one or two channels
+//! and an input for notes in CLAP's form or MIDI. A single channel is played
+//! on both sides. Audio inputs are silent, and other outputs are not played.
+
+use std::ffi::CString;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use clack_extensions::audio_ports::PluginAudioPorts;
+use clack_extensions::latency::PluginLatency;
+use clack_extensions::note_ports::{NoteDialect, NotePortInfoBuffer, PluginNotePorts};
+use clack_extensions::params::{ParamInfoBuffer, PluginParams};
+use clack_extensions::render::{PluginRender, RenderMode};
+use clack_extensions::state::PluginState;
+use clack_host::plugin::features::INSTRUMENT;
+use clack_host::prelude::*;
+use pathos_plugin_ipc::message::{
+    Activation, MAX_BODY, MAX_ITEMS, MAX_TEXT, Mode, Parameter, PluginInfo, Reply,
+};
+use pathos_plugin_ipc::ring::MAX_FRAMES;
+use pathos_plugin_ipc::wait::Waker;
+
+use crate::audio::{AudioThread, Exchange, Form, Stopped};
+use crate::callbacks::{Asked, Callbacks, MainThread, Shared, take};
+use crate::parameters;
+use crate::ports::Layout;
+
+/// How often a plugin may ask for a restart while it is activated, before the
+/// host goes on with what it has.
+const RESTARTS_AT_ONCE: usize = 4;
+
+/// How often the host activates a plugin that changes its audio ports during
+/// the activation, before it gives up.
+const ACTIVATIONS_AT_ONCE: usize = 4;
+
+/// A failure, for the user.
+pub type Failure = String;
+
+fn open(file: &Path) -> Result<PluginEntry, Failure> {
+    if !file.exists() {
+        return Err(format!("{} does not exist", file.display()));
+    }
+    // SAFETY: none can be given, since this runs native code that nobody has
+    // checked. That is why it runs in this process, apart from the app.
+    unsafe { PluginEntry::load(file) }
+        .map_err(|error| format!("{} is not a CLAP plugin: {error}", file.display()))
+}
+
+/// The text in at most the length that a message can hold.
+fn text(bytes: &[u8]) -> String {
+    let mut text = String::from_utf8_lossy(bytes).into_owned();
+    text.truncate(text.floor_char_boundary(MAX_TEXT));
+    text
+}
+
+pub fn failed(reason: &str) -> Reply {
+    Reply::Failed(text(reason.as_bytes()))
+}
+
+/// Lists the plugins in one file. One without an identifier, or with one that
+/// cannot be sent, cannot be loaded and is left out.
+pub fn list(file: &Path) -> Result<Vec<PluginInfo>, Failure> {
+    let entry = open(file)?;
+    let factory = entry
+        .get_plugin_factory()
+        .ok_or_else(|| format!("{} has no plugins", file.display()))?;
+    let plugins = factory.plugin_descriptors().filter_map(|descriptor| {
+        let id = descriptor.id()?.to_str().ok()?;
+        (!id.is_empty() && id.len() <= MAX_TEXT).then(|| PluginInfo {
+            id: id.to_owned(),
+            name: text(descriptor.name().unwrap_or_default().to_bytes()),
+            instrument: descriptor.features().any(|feature| feature == INSTRUMENT),
+        })
+    });
+    Ok(plugins.take(MAX_ITEMS).collect())
+}
+
+/// A plugin that is active, and the form that it had before.
+type Activated = (StoppedPluginAudioProcessor<Callbacks>, Form);
+
+struct Active {
+    thread: AudioThread,
+    activation: Activation,
+}
+
+pub struct Plugin {
+    instance: PluginInstance<Callbacks>,
+    asked: Arc<Asked>,
+    active: Option<Active>,
+    /// Wakes the audio thread.
+    waker: Waker,
+}
+
+impl Plugin {
+    pub fn load(file: &Path, id: &str, asked: Arc<Asked>, waker: Waker) -> Result<Self, Failure> {
+        let entry = open(file)?;
+        let name = CString::new(id).map_err(|_| "the identifier holds a zero".to_owned())?;
+        let info = HostInfo::new(
+            "pathos",
+            "pathos",
+            env!("CARGO_PKG_REPOSITORY"),
+            env!("CARGO_PKG_VERSION"),
+        )
+        .map_err(|error| error.to_string())?;
+        let for_main = asked.clone();
+        let for_shared = asked.clone();
+        let instance = PluginInstance::new(
+            move |_| Shared(for_shared),
+            move |_| MainThread {
+                asked: for_main,
+                activating: false.into(),
+            },
+            &entry,
+            &name,
+            &info,
+        )
+        .map_err(|error| format!("cannot load the plugin {id}: {error}"))?;
+        let mut plugin = Self {
+            instance,
+            asked,
+            active: None,
+            waker,
+        };
+        plugin.form()?;
+        Ok(plugin)
+    }
+
+    fn extension<E>(&self) -> Option<E>
+    where
+        E: clack_host::extensions::Extension<
+                ExtensionSide = clack_host::extensions::PluginExtensionSide,
+            >,
+    {
+        self.instance.plugin_shared_handle().get_extension()
+    }
+
+    /// What the plugin takes and gives, or why this host cannot use it. CLAP
+    /// lets a host read this only while the plugin is inactive.
+    fn form(&mut self) -> Result<Form, Failure> {
+        let params = self.extension();
+        let notes: Option<PluginNotePorts> = self.extension();
+        let audio: Option<PluginAudioPorts> = self.extension();
+        let handle = self.instance.plugin_handle();
+        let audio = audio.ok_or("the plugin has no audio output")?;
+        let ports = Layout::read(&audio, &handle)?;
+        let dialects = notes
+            .filter(|notes| notes.count(&handle, true) > 0)
+            .and_then(|notes| {
+                let mut buffer = NotePortInfoBuffer::new();
+                let port = notes.get(&handle, 0, true, &mut buffer)?;
+                Some(port.supported_dialects)
+            })
+            .ok_or("the plugin takes no notes, so it is not an instrument")?;
+        let dialect = [NoteDialect::Clap, NoteDialect::Midi]
+            .into_iter()
+            .find(|dialect| dialects.supports(*dialect))
+            .ok_or("the plugin takes notes neither in CLAP's form nor as MIDI")?;
+        Ok(Form {
+            dialect,
+            ports,
+            params,
+        })
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active.is_some()
+    }
+
+    /// Activates the plugin and starts its audio thread. Returns its latency.
+    pub fn activate(&mut self, activation: Activation, exchange: Exchange) -> Result<u32, Failure> {
+        if activation.rate == 0 || !(1..=MAX_FRAMES).contains(&(activation.max_frames as usize)) {
+            return Err("the rate or block size is not valid".to_owned());
+        }
+        if activation.mode == Mode::Offline
+            && let Some(render) = self.extension::<PluginRender>()
+        {
+            let handle = self.instance.plugin_handle();
+            if render.has_realtime_requirement(&handle) {
+                return Err("the plugin works only in real time, so it cannot be frozen".to_owned());
+            }
+            // It would go on as for playback, and can leave out sound that is
+            // not ready in real time.
+            if render.set(&handle, RenderMode::Offline).is_err() {
+                return Err(
+                    "the plugin refuses to render offline, so it cannot be frozen".to_owned(),
+                );
+            }
+        }
+        let mut activated = self.activate_instance(activation)?;
+        // What the plugin asks for at once is done before the first block,
+        // so that the latency that the app gets is the final one.
+        for _ in 0..RESTARTS_AT_ONCE {
+            self.call_back();
+            if !self.needs_restart() {
+                break;
+            }
+            self.instance.deactivate(activated.0);
+            activated = self.activate_instance(activation)?;
+        }
+        self.start_thread(activated, exchange, activation)?;
+        Ok(self.latency())
+    }
+
+    /// Whether the plugin asked for a restart, or said that its ports have
+    /// changed. Only the next reading of the ports ends the latter.
+    fn needs_restart(&self) -> bool {
+        take(&self.asked.restart) | self.ports_changed()
+    }
+
+    fn ports_changed(&self) -> bool {
+        self.asked.ports_changed.load(Ordering::Acquire)
+    }
+
+    /// Reads the form of the plugin and activates it, again if its ports
+    /// changed meanwhile, so that the form that this returns is the final one.
+    fn activate_instance(&mut self, activation: Activation) -> Result<Activated, Failure> {
+        for _ in 0..ACTIVATIONS_AT_ONCE {
+            take(&self.asked.ports_changed);
+            let form = self.form()?;
+            let processor = self.activate_once(activation)?;
+            if !self.ports_changed() {
+                return Ok((processor, form));
+            }
+            self.instance.deactivate(processor);
+        }
+        Err("the plugin changes its audio ports each time that it is activated".to_owned())
+    }
+
+    fn activate_once(
+        &mut self,
+        activation: Activation,
+    ) -> Result<StoppedPluginAudioProcessor<Callbacks>, Failure> {
+        let set_activating = |instance: &PluginInstance<Callbacks>, activating| {
+            instance.access_handler(|main: &MainThread| main.activating.set(activating));
+        };
+        set_activating(&self.instance, true);
+        let configuration = PluginAudioConfiguration {
+            sample_rate: f64::from(activation.rate),
+            min_frames_count: 1,
+            max_frames_count: activation.max_frames,
+        };
+        let processor = self.instance.activate(|_, _| (), configuration);
+        set_activating(&self.instance, false);
+        processor.map_err(|error| format!("cannot activate the plugin: {error}"))
+    }
+
+    fn start_thread(
+        &mut self,
+        (processor, form): Activated,
+        exchange: Exchange,
+        activation: Activation,
+    ) -> Result<(), Failure> {
+        let max_frames = activation.max_frames as usize;
+        let thread = AudioThread::start(processor, exchange, form, max_frames, self.asked.clone())
+            .map_err(|error| format!("cannot start the audio thread: {error}"))?;
+        self.active = Some(Active { thread, activation });
+        Ok(())
+    }
+
+    /// The latency, which CLAP lets a host read only while the plugin is
+    /// active.
+    pub fn latency(&mut self) -> u32 {
+        match self.extension::<PluginLatency>() {
+            Some(latency) if self.instance.is_active() => {
+                latency.get(&self.instance.plugin_handle())
+            }
+            _ => 0,
+        }
+    }
+
+    pub fn save_state(&mut self) -> Result<Vec<u8>, Failure> {
+        let state: PluginState = self.extension().ok_or("the plugin has no state")?;
+        let mut saved = Vec::new();
+        state
+            .save(&self.instance.plugin_handle(), &mut saved)
+            .map_err(|_| "the plugin could not save its state")?;
+        if saved.len() > MAX_BODY {
+            return Err("the state of the plugin is too large".to_owned());
+        }
+        Ok(saved)
+    }
+
+    pub fn load_state(&mut self, saved: &[u8]) -> Result<(), Failure> {
+        let state: PluginState = self.extension().ok_or("the plugin has no state")?;
+        state
+            .load(&self.instance.plugin_handle(), &mut &*saved)
+            .map_err(|_| "the plugin could not load the state".to_owned())
+    }
+
+    /// Sets all of the parameters in one flush, or none. CLAP lets the main
+    /// thread flush them only while the plugin is inactive. It also says that
+    /// a host should not save and restore them for a plugin without the state
+    /// extension, which the values of a project would do.
+    pub fn set_parameters(&mut self, values: &[(u32, f64)]) -> Result<(), Failure> {
+        self.extension::<PluginState>().ok_or(
+            "the plugin cannot save its state, so CLAP does not let a host restore its parameters",
+        )?;
+        let params: PluginParams = self.extension().ok_or("the plugin has no parameters")?;
+        let mut plugin = self
+            .instance
+            .inactive_plugin_handle()
+            .ok_or("the plugin is active, so only a block can set them")?;
+        let events = parameters::events(&params, &plugin, values)?;
+        params.flush(&mut plugin, &events.as_input(), &mut OutputEvents::void());
+        Ok(())
+    }
+
+    pub fn parameters(&mut self) -> Vec<Parameter> {
+        let Some(params) = self.extension::<PluginParams>() else {
+            return Vec::new();
+        };
+        let handle = self.instance.plugin_handle();
+        let count = params.count(&handle).min(MAX_ITEMS as u32);
+        let parameters = (0..count).filter_map(|index| {
+            let mut buffer = ParamInfoBuffer::new();
+            let info = params.get_info(&handle, index, &mut buffer)?;
+            Some(Parameter {
+                id: info.id.get(),
+                name: text(info.name),
+                min: info.min_value,
+                max: info.max_value,
+                default: info.default_value,
+                value: params.get_value(&handle, info.id)?,
+            })
+        });
+        parameters.collect()
+    }
+
+    /// Calls `on_main_thread` if the plugin asked for it.
+    fn call_back(&mut self) {
+        if take(&self.asked.callback) {
+            self.instance.call_on_main_thread_callback();
+        }
+    }
+
+    /// Does what the plugin has asked for, and returns the news for the app.
+    /// A restart waits while the plugin renders offline: it would lose the
+    /// notes that sound, and the latency cannot change without it. A change
+    /// of the ports then is a failure, since the blocks fail from there on.
+    pub fn serve(&mut self) -> Result<Vec<Reply>, Failure> {
+        let mut news = Vec::new();
+        self.call_back();
+        match &self.active {
+            Some(active) if active.activation.mode == Mode::Playback => {
+                if self.needs_restart() {
+                    news.push(Reply::Restarted(self.restart()?));
+                }
+            }
+            Some(_) if self.ports_changed() => {
+                return Err(
+                    "the plugin changed its audio ports while it rendered offline".to_owned(),
+                );
+            }
+            Some(_) => {}
+            // An inactive plugin is activated anew anyway.
+            None => {
+                take(&self.asked.restart);
+            }
+        }
+        if self.active.is_some() {
+            // The audio thread flushes the parameters of an active plugin.
+            self.waker.wake();
+        } else if take(&self.asked.flush)
+            && let Some(params) = self.extension::<PluginParams>()
+            && let Some(mut handle) = self.instance.inactive_plugin_handle()
+        {
+            let mut output = OutputEvents::void();
+            params.flush(&mut handle, &InputEvents::empty(), &mut output);
+        }
+        if take(&self.asked.parameters_changed) {
+            news.push(Reply::ParametersChanged);
+        }
+        if take(&self.asked.state_changed) {
+            news.push(Reply::StateChanged);
+        }
+        Ok(news)
+    }
+
+    /// Deactivates the plugin and activates it again. The blocks that arrive
+    /// meanwhile wait in the ring.
+    fn restart(&mut self) -> Result<u32, Failure> {
+        let Some((exchange, activation)) = self.deactivate()? else {
+            return Ok(0);
+        };
+        let activated = self.activate_instance(activation)?;
+        self.start_thread(activated, exchange, activation)?;
+        Ok(self.latency())
+    }
+
+    fn deactivate(&mut self) -> Result<Option<(Exchange, Activation)>, Failure> {
+        let Some(Active { thread, activation }) = self.active.take() else {
+            return Ok(None);
+        };
+        let Some(Stopped {
+            processor,
+            mut exchange,
+        }) = thread.stop(&self.waker)
+        else {
+            return Err("the audio thread panicked".to_owned());
+        };
+        self.instance.deactivate(processor);
+        // Deactivating ends the notes, so none of them has to be stopped.
+        exchange.keys = 0;
+        Ok(Some((exchange, activation)))
+    }
+}
+
+impl Drop for Plugin {
+    /// CLAP requires that a plugin is deactivated before it is destroyed.
+    fn drop(&mut self) {
+        let _ = self.deactivate();
+    }
+}
+
+#[cfg(test)]
+mod tests;

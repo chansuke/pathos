@@ -53,6 +53,168 @@ the host dies, the app keeps playing the other tracks and can start the host
 again. A plugin's own window is opened by the host process as a window of its
 own, not inside the window that gpui draws.
 
+Each plugin has a host process of its own, so a crash costs one track. The app
+talks to it over a socket that the host inherits, since plugins print to the
+standard output. The messages have a version and a largest length, and neither
+process trusts what the other sends. The app ends a host that breaks the
+protocol, does not answer in time, or leaves a block of playback waiting for
+two seconds. The app can also cancel every wait for a host's messages, also
+while the host starts or its plugin hangs, and between messages that keep
+arriving. This kills the host with its process group, as a timeout does, but
+it is reported as a cancel. A host ends at once when the app does, even while
+its plugin hangs. The app finds the host's program in the folder of its own.
+The app can list the plugins of a file. Each says whether it has CLAP's
+`instrument` feature, and one without a list of features does not. Whether a
+plugin can be loaded does not depend on its features.
+
+The shared memory has no name that another process could open, its size cannot
+change, and each host gets new memory, so an old host cannot reach that of a
+new one. It holds a ring of four slots, all of it atomics, and each slot has
+two sequence numbers: the app sets one when the block is ready for the host,
+and the host sets the other when the result is ready. A result is used only if
+the second number is exactly that of the block, so it is never played as
+another block. `tla/PluginBlocks.tla` specifies the ring. After each block that
+it sends, the app wakes the host with one write to a pipe that does not wait.
+The write is lost only when the pipe is full of bytes that the host has not
+read, and the host looks for blocks after it has read, so it still sees the
+block.
+
+Every block carries its notes and parameter changes at exact frames:
+
+* In playback, each call of the audio thread sends one block and plays the
+  result of the block that the call before it sent, so the delay is one block.
+  All blocks have the same length. A result that is not ready is silence and
+  is never played later.
+* A block is not sent when the ring is full or the block is not valid. Its
+  notes and parameter changes are then lost, the app is told, and it sends the
+  parameters again. The next block that is sent first tells the host to stop
+  every key that had a note-on since the notes were last stopped, so no note
+  hangs. Notes that should have gone on are cut short.
+* A seek drops the result that is due and resets the plugin before the next
+  block that is sent.
+* A block that the plugin fails to process, or that holds a sample that is not
+  finite, is silence and is reported.
+
+Freezing prepares a host of its own in this order. The host loads the plugin
+and then its state, if there is one. It sets the parameters that changed after
+the state. If the plugin has CLAP's render extension, the host tells it that
+it renders offline. Then it activates the plugin and reads its latency. The
+plugin is reset before frame 0. A plugin that works only in real time, or that
+refuses to render offline, is not frozen, since it could leave out sound that
+it does not have in time.
+
+The parameters are set in one flush on the main thread, since CLAP allows this
+only while the plugin is inactive. In the first block they would be too late:
+a change of latency takes effect only at an activation. Before the flush, the
+host reads the range and the flags of every parameter. It sends the plugin
+nothing if one value is not finite or outside its range, the range is not
+valid, or the plugin does not have the parameter or says that it is read-only,
+which CLAP does not let a host change. A request has at most 16384 values, and
+a plugin with more than a million parameters is refused. The host does not
+compare the values afterwards, since a plugin can round them.
+
+CLAP says that a host should not save and restore the values of a plugin
+without its state extension. The values of a project would do that, so the
+host refuses them for such a plugin, and the freeze fails with that reason.
+They are never left out, since the plugin would then play something else than
+the project says. Without stored values, such a plugin can be frozen.
+
+Freezing sends one block at a time and waits for each, up to a deadline and
+unless it is cancelled. It gives every frame or an error, and after an error
+it gives nothing more. Each block has the song at its first frame: the
+position in beats and in seconds, and the tempo, which holds for the whole
+block. A beat is a quarter note. The plugin hears that the song plays, and it
+gets the start and the number of the bar, in 4/4 until a project has another
+meter. CLAP holds a position as a signed 64-bit number with 31 bits after the
+binary point, so a position is at least 0 and less than 2^32. The tempo is
+finite and more than 0. Both sides check these values. Playback does not send
+the song yet. This adds only data to the request and no step, so
+`tla/PluginBlocks.tla` needs no change. A restart that the plugin asks for
+during playback is done between blocks, and the app is told the new latency;
+during a freeze it is put off.
+
+`pathos-plugins` finds the installed plugins and freezes tracks, and only the
+window uses it. Plugin code runs only after the user has clicked a button that
+searches or freezes: opening a project or the panel, or accepting a proposal
+of an agent, starts nothing, and an agent cannot start a freeze. One search or
+freeze runs at a time, on a thread of its own.
+
+A search looks in the folders of `CLAP_PATH`, then in the user's and then in
+the system's CLAP folder. The CLAP headers name these folders, but their order
+is our choice, so that a user can replace a plugin of the system. The search
+follows links, takes each file once, and stops after 20,000 entries or 4096
+plugin files. On macOS, a folder that ends in `.clap` is one plugin. A new
+host lists each file, with 30 seconds for each, so a file that crashes or
+hangs is a problem that the window shows, and the search goes on. The result
+lasts for the session. A freeze searches once if it does not know the plugin
+or its file is gone. Of the files with the plugin, the first is used, and the
+window shows it and the number of copies. If it fails, no other one is tried,
+since that could sound different.
+
+A freeze checks everything that needs no plugin before it runs one: the
+parameters are finite, the state is in the folder with the right hash, and the
+last note ends within ten minutes. Its notes come from the schedule of the
+model for the track alone, unmuted and soloed, so the mixer is not in the
+audio. It renders from frame 0 at 48 kHz in stereo, in blocks of at most 512
+frames and 1024 events. A block ends at each tempo change. The notes and the
+song are at their own frames, and as many frames are dropped from the start as
+the latency of the plugin, which is at most ten seconds. The freeze ends when
+the last note-off and the last sample above -120 dBFS are both five seconds
+old. Then the quiet frames at the end are removed, but at least one stays. At
+the latest, it ends 30 seconds after the last note and after ten minutes in
+all. If the plugin was not quiet for five seconds by then, the sound is cut
+there without a fade, and the window says so and where. A sound that comes
+back after five quiet seconds is lost. The end does not depend on any other
+track, and a sample that is not finite fails the freeze wherever it is, also
+in the frames that are dropped.
+
+The host has 120 seconds for each request and 60 for each block. There is no
+limit on the whole render, since a plugin can be slow. The user can cancel a
+freeze at any time. Only a step on the disk or a conversion still ends. Until
+then, no other search or freeze starts. Closing the window, or opening another
+project, also cancels it.
+
+The thread stores the asset, reads it again and checks it. Then it converts it
+to the rate of the audio device, if there is one, so that playback needs no
+conversion on the thread of the window. A freeze of which the samples before
+and after the conversion would take more than 1 GB fails. Only then can the
+window make the edit. It does not if:
+
+* the job was cancelled, also because another project was opened, even the
+  same one again;
+* the project has another folder now, which does not have the asset;
+* what the track plays is not exactly what was rendered. This is the value
+  that the model compares, so an edit that was undone, or one to the mixer,
+  keeps the result; or
+* the edit would remove steps of redo that came up while the freeze ran.
+
+The same asset again is no edit. An asset that is not used stays in the
+folder, as every asset does. A plugin can play something else each time, so
+freezing again can change the sound, while a stored freeze stays the same.
+
+This is an early preview and not ready for real productions. Opening a project
+still checks every freeze of its whole history and converts its audio on the
+thread of the window. Three minutes of frozen audio take 69 MB, also for each
+freeze that was replaced, so a project with many of them takes long to open
+and much space. A change of its own has to solve this. The window shows no
+windows of plugins and no parameters yet, so a plugin plays its state, if the
+project names one, and otherwise its default sound.
+
+At first, the host takes only instruments: a main output that is stereo or
+mono, and notes in CLAP's form or as MIDI. The main output is the one with
+CLAP's flag for it, or else the first. A mono output plays on both sides. The
+plugin gets a buffer for every port that it describes: its audio inputs are
+silent, and its other outputs are not played. A plugin can have at most 256
+inputs, 256 outputs, 64 channels in a port, and 64 MiB of samples in all
+ports at the largest block. Other plugins are refused with the reason.
+
+The host reads the ports before each activation, while the plugin is
+inactive. CLAP lets a plugin change them only then. If it says that they
+changed while it was being activated, the host activates it again, and
+refuses it after four times. If it says so while it is active, its blocks
+fail until the host has restarted it in playback, and a freeze fails. The
+host ends if it cannot use the ports after a restart.
+
 The formats come in this order:
 
 1. CLAP, because it is a C interface under the MIT license, the same on Linux
@@ -129,8 +291,9 @@ a plugin can sound without them and pathos cannot know whether it does. The
 measurements (ADR 36) have the same list for the master. As each track is
 measured alone and unmuted, they also say for every track whether its plugin
 is not frozen. A song lasts at least as long as its frozen audio, so that they
-include what rings on after the last clip. A track header in the window shows
-`NOT FROZEN` on a reported track.
+include what rings on after the last clip. A track header in the window says
+whether the plugin of its track is frozen, and `NOT FROZEN` stands out on a
+reported track.
 
 ### Consequences
 
@@ -146,6 +309,10 @@ include what rings on after the last clip. A track header in the window shows
 * Bad, because an agent can measure a plugin track only after it is frozen,
   and freezing a long track takes as long as rendering it.
 * Bad, because frozen audio that is cut can click.
+* Bad, because a plugin that loads its sounds after its state can miss the
+  first notes of a freeze, since the host does not know when it is ready.
+* Bad, because every freeze stays in the folder and in what is checked when a
+  project is opened.
 * Bad, because three formats are three hosts to write and keep working.
 * Bad, because a project with a plugin that is not frozen sounds different,
   or not at all, on a machine without that plugin.
@@ -168,10 +335,35 @@ include what rings on after the last clip. A track header in the window shows
   of their audio, within the limits of ADR 33.
 * `tests/no_allocation.rs` covers edits that add, change and remove frozen
   tracks during playback.
-* `tests/architecture.rs` allows the crates that bind plugin formats only as
-  dependencies of `pathos-plugin-host`.
-* `tests/no_allocation.rs` covers the audio thread while it exchanges blocks
-  with the host.
+* `tests/architecture.rs` and `deny.toml` allow the crates that bind plugin
+  formats only as dependencies of `pathos-plugin-host` and of the plugin that
+  its tests load, which is never shipped.
+* CI checks `tla/PluginBlocks.tla` with TLC: the app never takes a result that
+  is being written, plays a block out of place, waits for the host or loses a
+  note-off for good, and a host that has not stopped does every block. The
+  loom tests of `pathos-plugin-ipc` check the ring on weak memory, also that
+  a block gets its own song position or none.
+* With the real host process, tests cancel a host that hangs at its start and
+  one whose plugin hangs as it is loaded, and expect that no process is left.
+  They check that a refused parameter leaves the plugin unchanged, that a
+  latency that is set applies from the first frame, and every field of the
+  song that the plugin gets.
+* `crates/pathos-plugin-host/tests/no_allocation.rs` covers the audio thread
+  while it exchanges blocks with the host.
+* A property test makes random edits and finds that what the app compares
+  changes exactly when the core removes a freeze, except for `set-plugin` and
+  `freeze-track`, which change the freeze themselves.
+* With the real host process, a property test freezes random notes, tempos,
+  states, parameters, latencies and block sizes. It compares every frame with
+  the formula of the test plugin, and changes of the mixer change none. Tests
+  cover each limit on the end, and samples that are not finite anywhere. They
+  also cover a crash and a hang in each step, a cancel in each step and while
+  the blocks of a fast plugin keep arriving, an asset that is damaged after it
+  was stored, a folder that cannot be written, a result that no longer fits,
+  and a window that goes while the plugin hangs. After each, they find that no
+  process is left.
+* CI checks that the Nix package on Linux has both programs in one folder,
+  that the host starts and that the plugin of the tests is not shipped.
 * Locally, as for ADR 34, REAPER loads the same plugin with the same state
   from a converted project, and the two renders are compared by measurements,
   to check the host's timing of events and its compensation of delay.
@@ -202,4 +394,8 @@ include what rings on after the last clip. A track header in the window shows
 * The VST3 license: <https://steinbergmedia.github.io/vst3_dev_portal/pages/VST+3+Licensing/VST3+License>
 * The CLAP host library in Rust: <https://github.com/prokopyl/clack>
 * Not yet checked: that REAPER loads CLAP plugins from a converted project on
-  Linux, and that plugin windows open as separate windows under Wayland.
+  Linux, and that plugin windows open as separate windows under Wayland. A
+  freeze was made only with the test plugin and with Surge XT from the Nix
+  store. Plugins from outside the Nix store, which can need libraries of
+  another system, plugins with a license, a signed app and bundles on macOS,
+  and whether five seconds at -120 dBFS suit real sounds are not checked.

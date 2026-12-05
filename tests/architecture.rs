@@ -25,6 +25,22 @@ const CRATES: &[(&str, &[&str])] = &[
     ),
     ("pathos-measure", &["pathos-core", "pathos-render"]),
     ("pathos-playback", &["pathos-core", "pathos-render"]),
+    ("pathos-plugin-ipc", &[]),
+    ("pathos-plugin-host", &["pathos-plugin-ipc"]),
+    // It starts processes, so only the window may use it, and no agent can
+    // (ADR 41). The tests with the real host are in pathos-plugin-host.
+    (
+        "pathos-plugins",
+        &[
+            "pathos-assets",
+            "pathos-core",
+            "pathos-folder",
+            "pathos-plugin-ipc",
+            "pathos-render",
+        ],
+    ),
+    // Only the tests of pathos-plugin-host use it, so it is never shipped.
+    ("pathos-test-plugin", &[]),
     ("pathos-reaper", &["pathos-core", "pathos-render"]),
     // Only `pathos-mcp` uses the folder, and passes what it reads in. The
     // window passes its check in.
@@ -40,8 +56,21 @@ const CRATES: &[(&str, &[&str])] = &[
             "pathos-core",
             "pathos-folder",
             "pathos-playback",
+            "pathos-plugins",
             "pathos-render",
         ],
+    ),
+];
+
+/// The crates that may depend on each crate that binds a plugin format, also
+/// in their tests. Only pathos-plugin-host loads plugins, in a process of its
+/// own (ADR 41), and only the test plugin is one.
+const PLUGIN_FORMATS: &[(&str, &[&str])] = &[
+    ("clack-host", &["pathos-plugin-host"]),
+    ("clack-plugin", &["pathos-test-plugin"]),
+    (
+        "clack-extensions",
+        &["pathos-plugin-host", "pathos-test-plugin"],
     ),
 ];
 
@@ -54,16 +83,16 @@ const LAYERS: &[&[&str]] = &[
     &["editor", "theme"],
     &["controller"],
     // The views that gpui draws.
-    &["agent"],
+    &["agent", "plugin_panel"],
 ];
 
 /// The modules that draw with gpui. The others are plain Rust, so their
 /// tests need no window.
-const VIEWS: &[&str] = &["agent", "theme"];
+const VIEWS: &[&str] = &["agent", "plugin_panel", "theme"];
 
 /// Uses of `main.rs` from a module that are allowed: the window's view,
 /// whose `Context` a view of a part of the window draws in.
-const ROOT_ITEMS: &[(&str, &str)] = &[("agent", "Pathos")];
+const ROOT_ITEMS: &[(&str, &str)] = &[("agent", "Pathos"), ("plugin_panel", "Pathos")];
 
 #[test]
 fn crates_depend_only_on_the_crates_below_them() {
@@ -95,10 +124,17 @@ fn crates_depend_only_on_the_crates_below_them() {
             continue;
         };
         for dependency in package["dependencies"].as_array().into_iter().flatten() {
+            let to = dependency["name"].as_str().unwrap_or_default();
+            let users = PLUGIN_FORMATS.iter().find(|(format, _)| *format == to);
+            if users.is_some_and(|(_, users)| !users.contains(&name)) {
+                problems.push(format!(
+                    "{name} depends on {to}, which binds a plugin format. Only pathos-plugin-host loads plugins (ADR 41): \
+                     put the code there, and reach it through pathos-plugin-ipc"
+                ));
+            }
             if dependency["kind"].as_str() == Some("dev") {
                 continue;
             }
-            let to = dependency["name"].as_str().unwrap_or_default();
             if name == "pathos-core" {
                 problems.push(format!(
                     "pathos-core depends on {to}. pathos-core stays dependency-free so that the Lean model is its whole \
