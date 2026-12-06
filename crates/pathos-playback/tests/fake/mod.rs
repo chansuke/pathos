@@ -4,6 +4,10 @@
 //! is in the song and which keys sound, some frames late.
 
 #![allow(dead_code, reason = "each test binary uses a part of it")]
+#![expect(
+    clippy::unwrap_used,
+    reason = "helpers outside #[test] functions fail the test by panicking"
+)]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -22,12 +26,18 @@ pub struct Got {
 
 pub type Log = Arc<Mutex<Vec<Got>>>;
 
+/// The modes of a fake.
+pub const ANSWERS: usize = 0;
+pub const SILENT: usize = 1;
+pub const ENDED: usize = 2;
+
 /// The link to a host in memory.
 pub struct Fake {
     player: Player<Arc<Ring>>,
     host: Receiver<Arc<Ring>>,
     plugin: Plugin,
     log: Option<Log>,
+    mode: Option<Arc<AtomicUsize>>,
 }
 
 impl Fake {
@@ -36,13 +46,14 @@ impl Fake {
     /// logs each block to `log`.
     pub fn new(rate: u32, block: usize, latency: Arc<AtomicUsize>, log: Option<Log>) -> Self {
         let ring: Arc<Ring> = Arc::from(Ring::on_heap());
+        let delay = vec![[0.0; 2]; latency.load(Ordering::Relaxed)];
         Self {
             player: Player::new(ring.clone()),
             host: Receiver::new(ring, block),
             plugin: Plugin {
                 rate: f64::from(rate),
                 latency,
-                delay: Vec::new(),
+                delay,
                 at: 0,
                 playing: false,
                 frame: 0,
@@ -51,6 +62,17 @@ impl Fake {
                 right: vec![0.0; block],
             },
             log,
+            mode: None,
+        }
+    }
+
+    /// The fake follows `mode` from now on: it answers each block in time
+    /// with [`ANSWERS`], answers none with [`SILENT`], or says that the host
+    /// ended with [`ENDED`].
+    pub fn with_mode(self, mode: Arc<AtomicUsize>) -> Self {
+        Self {
+            mode: Some(mode),
+            ..self
         }
     }
 }
@@ -144,8 +166,18 @@ impl Link for Fake {
         seek: bool,
         out: &mut [Frame],
     ) -> Played {
+        let mode = self
+            .mode
+            .as_ref()
+            .map_or(ANSWERS, |mode| mode.load(Ordering::Relaxed));
+        if mode == ENDED {
+            out.fill([0.0; 2]);
+            return Played::Ended;
+        }
         let exchanged = self.player.exchange(events, song, seek, out);
-        if let Ok(Some(block)) = self.host.receive() {
+        if mode == ANSWERS
+            && let Ok(Some(block)) = self.host.receive()
+        {
             let (frames, before, transport) = (block.frames(), block.before(), block.transport());
             if let Some(log) = &self.log {
                 log.lock().unwrap().push(Got {

@@ -6,8 +6,8 @@
 
 use std::num::NonZeroU32;
 use std::ops::Range;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 use pathos_core::{MAX_PITCH, MAX_VELOCITY};
 use pathos_plugin_ipc::block::{Event, EventKind, Frame, Transport};
@@ -17,6 +17,7 @@ use pathos_render::{
 };
 
 use crate::path::{advance, same_path};
+use crate::state::StateCell;
 
 /// The sample rate of a host and the length of each of its blocks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -154,6 +155,9 @@ impl LiveState {
             };
             self.read = self.out.len();
         }
+        // The notes that sound and that a new version of the track does not
+        // have stop at the start of the next block.
+        live.track.release_missing(&mut self.notes);
         for frame in out {
             if self.read == self.out.len() {
                 self.exchange(live, score);
@@ -187,6 +191,9 @@ impl LiveState {
         let song = transport(score.song_at(self.next), lead_in == 0);
         let lead_in = lead_in as usize;
         let mut frame = lead_in;
+        // The events of the list that are in the block. The first may stop
+        // notes that an edit removed before the block.
+        let mut listed = 0;
         while frame < self.out.len() {
             if frame > 0 {
                 let song = transport(score.song_at(self.next), true);
@@ -200,7 +207,6 @@ impl LiveState {
             if let Some(change) = score.next_tempo(self.next) {
                 count = count.min(change - self.next);
             }
-            let listed = self.notes.instrument().events().len();
             let run = &mut self.scratch[..count as usize];
             live.track.add(&mut self.notes, self.next, run);
             for index in listed..self.notes.instrument().events().len() {
@@ -208,6 +214,7 @@ impl LiveState {
                 let kind = self.convert(event);
                 self.push(lead_in + at, kind);
             }
+            listed = self.notes.instrument().events().len();
             frame += count as usize;
             self.next = advance(self.next, looped.as_ref(), count);
         }
@@ -284,6 +291,86 @@ fn transport(song: Song, playing: bool) -> Transport {
     }
 }
 
+/// The live states of the tracks of one project, for the UI thread, and the
+/// latency of each plugin. A new state is kept alive only until a snapshot
+/// takes it. From then on, as with [`States`](crate::state::States), only
+/// the snapshots keep it, so the UI thread frees it with the last of them.
+pub struct LiveEnds<T = LiveState> {
+    tracks: Vec<Option<End<T>>>,
+}
+
+struct End<T> {
+    /// The run of the plugin that the state is for.
+    run: u64,
+    latency: u32,
+    state: Shared<T>,
+}
+
+enum Shared<T> {
+    /// Not in a snapshot yet.
+    New(Arc<StateCell<T>>),
+    Known(Weak<StateCell<T>>),
+}
+
+impl<T> Default for LiveEnds<T> {
+    fn default() -> Self {
+        Self { tracks: Vec::new() }
+    }
+}
+
+impl<T> LiveEnds<T> {
+    /// Gives `track` the state of a new `run` of its plugin, which has
+    /// `latency`. The next snapshot has it instead of the state before.
+    pub fn put(&mut self, track: usize, run: u64, latency: u32, state: T) {
+        if self.tracks.len() <= track {
+            self.tracks.resize_with(track + 1, || None);
+        }
+        let state = Shared::New(Arc::new(StateCell::new(state)));
+        self.tracks[track] = Some(End {
+            run,
+            latency,
+            state,
+        });
+    }
+
+    /// The plugin of `track` has `latency` now, if it is still in `run`.
+    pub fn set_latency(&mut self, track: usize, run: u64, latency: u32) {
+        if let Some(Some(end)) = self.tracks.get_mut(track)
+            && end.run == run
+        {
+            end.latency = latency;
+        }
+    }
+
+    /// The next snapshot has no live state for `track`.
+    pub fn remove(&mut self, track: usize) {
+        if let Some(end) = self.tracks.get_mut(track) {
+            *end = None;
+        }
+    }
+
+    /// Forgets the states of the tracks after the first `count`, as
+    /// [`States::keep`](crate::state::States::keep) does.
+    pub fn keep(&mut self, count: usize) {
+        self.tracks.truncate(count);
+    }
+
+    /// For each of `count` tracks, the state that the living snapshots have
+    /// or the one put last, and the latency of its plugin.
+    pub fn of(&mut self, count: usize) -> Vec<Option<(Arc<StateCell<T>>, u32)>> {
+        (0..count)
+            .map(|track| {
+                let end = self.tracks.get_mut(track)?.as_mut()?;
+                let state = match &end.state {
+                    Shared::New(state) => state.clone(),
+                    Shared::Known(state) => state.upgrade()?,
+                };
+                end.state = Shared::Known(Arc::downgrade(&state));
+                Some((state, end.latency))
+            })
+            .collect()
+    }
+}
 #[cfg(all(test, not(loom)))]
 mod tests {
     use std::num::NonZeroU32;

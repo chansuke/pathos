@@ -85,7 +85,9 @@ FreeStates(s) ==
         /\ left' = left \ last
 
 (* An edit removes the track `t`. Another track may take its place before  *)
-(* the UI makes a snapshot, so the UI forgets its state.                   *)
+(* the UI makes a snapshot, so the UI forgets its state. A new run of the  *)
+(* live plugin of a track that stays is this step too: the next snapshot   *)
+(* has a new state for the track.                                          *)
 Leave(t) ==
     /\ ~building
     /\ known[t] # {}

@@ -7,15 +7,21 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::num::NonZeroU32;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use pathos_core::{
-    AssetRef, Command, ContentHash, Edit, History, PPQ, PluginFormat, PluginIdentifier,
+    AssetRef, Command, ContentHash, Edit, History, PPQ, PluginFormat, PluginIdentifier, Project,
 };
 use pathos_playback::engine::{Engine, Snapshot, Transport};
 use pathos_playback::handoff::handoff;
+use pathos_playback::live::{Format, LiveEnds, LiveReport, LiveState};
 use pathos_playback::output::{buffer_len, fill_device};
 use pathos_playback::state::States;
 use pathos_render::{Assets, Audio, AudioCache, AudioError, Samples, Score};
+
+use fake::Fake;
+
+mod fake;
 
 thread_local! {
     static COUNTING: Cell<bool> = const { Cell::new(false) };
@@ -426,4 +432,143 @@ fn frozen_tracks_that_come_and_go_neither_allocate_nor_free() {
     assert!(loaded[1].upgrade().is_some(), "the retired snapshot has it");
     publisher.collect();
     assert!(loaded[1].upgrade().is_none());
+}
+
+/// The engine plays live plugins that load, play, loop, seek, pass to a new
+/// snapshot, stop, change their latency, are muted, are late, cannot take a
+/// block that has too many events, and end. Taking a snapshot, filling a
+/// block and stopping do not allocate or free, also on the first block
+/// after a new snapshot.
+#[test]
+fn live_plugins_neither_allocate_nor_free() {
+    let rate = NonZeroU32::new(48_000).unwrap();
+    let block = 512;
+    let identifier = PluginIdentifier::new("synth").unwrap();
+    let mut history = History::default();
+    for track in 0..3 {
+        apply(&mut history, Command::AddTrack);
+        apply(
+            &mut history,
+            Command::AddClip {
+                track,
+                start: 0,
+                length: 8 * PPQ,
+            },
+        );
+    }
+    for track in 1..3 {
+        apply(
+            &mut history,
+            Command::SetPlugin {
+                track,
+                format: PluginFormat::Clap,
+                identifier,
+            },
+        );
+    }
+    // At 48 kHz a tick is 25 frames. Track 1 has four notes of each key in the
+    // first block that it sends, and two tempo changes there make one event
+    // more than the list can hold.
+    for pitch in 0..128 {
+        for note in 0..4 {
+            let start = 2 * note;
+            apply(&mut history, add_note(1, start, pitch, 1));
+        }
+        apply(&mut history, add_note(0, 0, pitch, 4 * PPQ));
+        apply(&mut history, add_note(2, 0, pitch, 4 * PPQ));
+    }
+    for (tick, us_per_quarter) in [(5, 400_000), (7, 300_000)] {
+        let tempo = Command::SetTempo {
+            tick,
+            us_per_quarter,
+        };
+        apply(&mut history, tempo);
+    }
+
+    let (publisher, player) = handoff();
+    let transport = Arc::new(Transport::default());
+    let mut engine = Engine::new(player, transport.clone());
+    let mut states = States::default();
+    let mut ends = LiveEnds::default();
+    let modes: [Arc<AtomicUsize>; 2] = Default::default();
+    let reports: [Arc<LiveReport>; 2] = Default::default();
+    for (track, latency) in [(1, 0), (2, 700)] {
+        let latency_of_plugin = Arc::new(AtomicUsize::new(latency));
+        let mode = modes[track - 1].clone();
+        let link = Fake::new(rate.get(), block, latency_of_plugin, None).with_mode(mode);
+        let report = reports[track - 1].clone();
+        let state = LiveState::new(Box::new(link), Format { rate, block }, report);
+        ends.put(track, 1, latency as u32, state);
+    }
+    let mut out = vec![0.0; 2 * 3000];
+    let mut publish = |project: &Project, ends: &mut LiveEnds, looped| {
+        let mut score = Score::new(project, rate, &Assets::new()).unwrap();
+        if let Some(looped) = looped {
+            score = score.looped(looped);
+        }
+        publisher.publish(Snapshot::with_live(score, &mut states, ends));
+        publisher.collect();
+    };
+    let mut fill = |engine: &mut Engine, what: &str| {
+        let made = allocations(|| {
+            for length in [100, 2048, 1, 3000] {
+                engine.fill(&mut out[..2 * length], 2);
+            }
+        });
+        assert_eq!(made, 0, "{what}");
+    };
+
+    publish(history.present(), &mut ends, None);
+    fill(&mut engine, "stopped");
+    transport.play();
+    fill(&mut engine, "the first blocks and the hold");
+    fill(&mut engine, "too many events, then playing");
+    publish(history.present(), &mut ends, Some(PPQ..PPQ + 40));
+    fill(&mut engine, "a loop of a few blocks");
+    transport.seek(10);
+    fill(&mut engine, "a seek into the loop");
+    apply(
+        &mut history,
+        Command::RemoveNote {
+            id: 2,
+            start: 0,
+            pitch: 60,
+        },
+    );
+    publish(history.present(), &mut ends, Some(PPQ..PPQ + 1));
+    fill(&mut engine, "an edit and a loop of a tick");
+    ends.set_latency(2, 1, 701);
+    let mute = Command::SetTrackMute {
+        track: 1,
+        muted: true,
+    };
+    apply(&mut history, mute);
+    publish(history.present(), &mut ends, None);
+    fill(&mut engine, "a new latency and a muted plugin");
+    modes[1].store(fake::SILENT, Ordering::Relaxed);
+    fill(&mut engine, "a late plugin");
+    modes[1].store(fake::ENDED, Ordering::Relaxed);
+    fill(&mut engine, "a host that ended");
+    transport.stop();
+    fill(&mut engine, "stopped again");
+    let counts = reports
+        .each_ref()
+        .map(|report| (report.unsent(), report.late() > 0, report.has_ended()));
+    // A host that does not answer fills the ring, so its blocks are not sent.
+    assert_eq!(counts, [(1, false, false), (6, true, true)]);
+}
+
+fn apply(history: &mut History, command: Command) {
+    let applied = history.edit(Edit::Apply(command));
+    applied.expect("the model takes the command");
+}
+
+fn add_note(clip: u64, start: u64, pitch: u64, length: u64) -> Command {
+    Command::AddNote {
+        id: clip,
+        start,
+        length,
+        pitch,
+        velocity: 90,
+    }
 }
