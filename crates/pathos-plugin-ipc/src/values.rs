@@ -165,39 +165,22 @@ impl Receiver {
         let used = u64::from(answer == Answer::Used);
         self.shared
             .answered
-            .store(number << 1 | used, Ordering::Release);
+            .store((number << 1) + used, Ordering::Release);
     }
 }
 
+/// The helpers are closures in the tests, since cargo-mutants would mutate
+/// functions of their own.
 #[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
 
-    fn value(id: u32) -> Item {
-        Item::Value {
-            id,
-            value: f64::from(id) - 0.5,
-        }
-    }
-
-    /// Pushes and pops `count` items whose identifiers count up from `first`,
-    /// as many at once as there are slots, and checks that each comes out
-    /// once, whole and in order, and the queue is then empty.
-    fn cross(sender: &mut Sender, receiver: &mut Receiver, count: u32) {
-        let mut next = 0;
-        while next < count {
-            let pushed = (next..count).take_while(|&id| sender.push(value(id)).is_ok());
-            let pushed: Vec<_> = pushed.collect();
-            let popped: Vec<_> = std::iter::from_fn(|| receiver.pop()).collect();
-            let expected: Vec<_> = pushed.iter().map(|&id| value(id)).collect();
-            assert_eq!(popped, expected);
-            next += pushed.len() as u32;
-        }
-        assert_eq!(receiver.pop(), None);
-    }
-
     #[test]
     fn a_full_queue_gives_the_item_back_and_takes_it_once_one_is_read() {
+        let value = |id: u32| Item::Value {
+            id,
+            value: f64::from(id) + 0.5,
+        };
         let (mut sender, mut receiver) = channel();
         assert_eq!(receiver.pop(), None);
         for id in 0..SLOTS as u32 {
@@ -215,11 +198,27 @@ mod tests {
         assert_eq!(receiver.pop(), None);
     }
 
+    /// Items are pushed while they fit and then popped, again and again past
+    /// the end of the counters: each comes out once, whole and in order.
     #[test]
     fn the_counters_wrap() {
+        let value = |id: u32| Item::Value {
+            id,
+            value: f64::from(id) + 0.5,
+        };
+        let count = 3 * SLOTS as u32 + 1;
         for start in [u64::MAX - 1, u64::MAX - SLOTS as u64, 7] {
             let (mut sender, mut receiver) = starting_at(start);
-            cross(&mut sender, &mut receiver, 3 * SLOTS as u32 + 1);
+            let mut next = 0;
+            while next < count {
+                let pushed = (next..count).take_while(|&id| sender.push(value(id)).is_ok());
+                let pushed: Vec<_> = pushed.map(value).collect();
+                assert!(!pushed.is_empty(), "{start}");
+                let popped: Vec<_> = std::iter::from_fn(|| receiver.pop()).collect();
+                assert_eq!(popped, pushed, "{start}");
+                next += pushed.len() as u32;
+            }
+            assert_eq!(receiver.pop(), None);
         }
     }
 
