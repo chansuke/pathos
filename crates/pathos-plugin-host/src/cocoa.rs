@@ -11,7 +11,9 @@
 //! it would keep the main thread until it stops, while the host's loop has
 //! to answer its requests and call its timers between the events. The pipe
 //! that wakes the main loop and the files of the plugin end that wait with
-//! an event of the application (`wake`).
+//! an event of the application (`wake`). Since `run` would also drain an
+//! autorelease pool for each event, each round of the main loop has a pool
+//! of its own (`main_loop::round`).
 
 use std::ffi::c_void;
 use std::ptr::NonNull;

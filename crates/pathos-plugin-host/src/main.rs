@@ -40,7 +40,7 @@ use pathos_plugin_ipc::{output, values};
 use crate::audio::{Exchange, Values};
 use crate::callbacks::Asked;
 use crate::files::{Found, Watching};
-use crate::main_loop::{MainLoop, limit, now};
+use crate::main_loop::{MainLoop, limit, now, round};
 use crate::plugin::{Failure, Plugin, failed};
 use crate::window::Screens;
 
@@ -143,65 +143,80 @@ impl Host {
         Ok((host, receiver))
     }
 
-    /// The main loop. Each round answers what it can, then serves the
-    /// plugin, calls its due timers and tells its files what the last wait
-    /// found, and waits. The wait takes the bytes of a wake-up before this
-    /// looks for work again, so a wake-up that comes after a look ends the
-    /// next wait at once, and none is lost.
+    /// The main loop, which does its rounds until one ends the process.
     fn run(mut self, requests: &mpsc::Receiver<Request>) -> ExitCode {
         self.send(&Reply::Ready);
         let mut found = Found::default();
         let mut answered = 0;
         loop {
-            if let Some(answer) = self.plugin.as_mut().and_then(Plugin::answer) {
-                // The outputs from before the plugin had the values come
-                // first, so the app knows which settings they were made on.
-                self.report();
-                self.send(&answer.map_or_else(|reason| failed(&reason), |()| Reply::Done));
+            if let Some(exit) = round(|| self.round(requests, &mut found, &mut answered)) {
+                return exit;
             }
-            // While the audio thread has not answered a group of values, the
-            // plugin is served but no other request is taken.
-            let next = if self.plugin.as_ref().is_some_and(Plugin::waits) {
-                Err(TryRecvError::Empty)
-            } else {
-                requests.try_recv()
-            };
-            let busy = match next {
-                Ok(Request::Shutdown) => return ExitCode::SUCCESS,
-                Ok(request) => {
-                    match self.answer(request) {
-                        Ok(Some(reply)) => self.send(&reply),
-                        // The answer comes from the audio thread.
-                        Ok(None) => {}
-                        Err(reason) => self.send(&failed(&reason)),
-                    }
-                    answered += 1;
-                    if answered < REQUESTS_AT_ONCE {
-                        continue;
-                    }
-                    true
-                }
-                Err(TryRecvError::Empty) => false,
-                Err(TryRecvError::Disconnected) => return ExitCode::FAILURE,
-            };
-            answered = 0;
-            if !self.serve() {
-                return ExitCode::FAILURE;
-            }
-            let busy = self.serve_window() | busy;
-            let (watching, due) = self.call_timers_and_files(&found);
-            let window = self.plugin.as_ref().and_then(Plugin::window_fd);
-            found = match self
-                .main_loop
-                .wait(&watching, window, limit(busy, due, now()))
-            {
-                Ok(found) => found,
-                Err(error) => {
-                    eprintln!("pathos-plugin-host: {error}");
-                    return ExitCode::FAILURE;
-                }
-            };
         }
+    }
+
+    /// One round of the main loop, which answers what it can, then serves
+    /// the plugin, calls its due timers and tells its files what the last
+    /// wait `found`, and waits. A round that only answered a request, of
+    /// which `answered` counts those in a row, does not wait. The wait takes
+    /// the bytes of a wake-up before the next round looks for work, so a
+    /// wake-up that comes after a look ends the next wait at once, and none
+    /// is lost. Returns how the process ends, if it does.
+    fn round(
+        &mut self,
+        requests: &mpsc::Receiver<Request>,
+        found: &mut Found,
+        answered: &mut usize,
+    ) -> Option<ExitCode> {
+        if let Some(answer) = self.plugin.as_mut().and_then(Plugin::answer) {
+            // The outputs from before the plugin had the values come
+            // first, so the app knows which settings they were made on.
+            self.report();
+            self.send(&answer.map_or_else(|reason| failed(&reason), |()| Reply::Done));
+        }
+        // While the audio thread has not answered a group of values, the
+        // plugin is served but no other request is taken.
+        let next = if self.plugin.as_ref().is_some_and(Plugin::waits) {
+            Err(TryRecvError::Empty)
+        } else {
+            requests.try_recv()
+        };
+        let busy = match next {
+            Ok(Request::Shutdown) => return Some(ExitCode::SUCCESS),
+            Ok(request) => {
+                match self.answer(request) {
+                    Ok(Some(reply)) => self.send(&reply),
+                    // The answer comes from the audio thread.
+                    Ok(None) => {}
+                    Err(reason) => self.send(&failed(&reason)),
+                }
+                *answered += 1;
+                if *answered < REQUESTS_AT_ONCE {
+                    return None;
+                }
+                true
+            }
+            Err(TryRecvError::Empty) => false,
+            Err(TryRecvError::Disconnected) => return Some(ExitCode::FAILURE),
+        };
+        *answered = 0;
+        if !self.serve() {
+            return Some(ExitCode::FAILURE);
+        }
+        let busy = self.serve_window() | busy;
+        let (watching, due) = self.call_timers_and_files(found);
+        let window = self.plugin.as_ref().and_then(Plugin::window_fd);
+        match self
+            .main_loop
+            .wait(&watching, window, limit(busy, due, now()))
+        {
+            Ok(next) => *found = next,
+            Err(error) => {
+                eprintln!("pathos-plugin-host: {error}");
+                return Some(ExitCode::FAILURE);
+            }
+        }
+        None
     }
 
     /// Calls the plugin's timers that are due and tells its files what was

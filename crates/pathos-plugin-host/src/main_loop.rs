@@ -67,6 +67,21 @@ impl MainLoop {
     }
 }
 
+/// Does one round of the main loop's `work`. On macOS, what AppKit, Core
+/// Foundation and the plugin autorelease in it is released at its end: the
+/// host never enters NSApplication's `run`, which would drain a pool for each
+/// event, and nothing else drains one on the main thread.
+#[cfg(target_os = "macos")]
+pub fn round<T>(work: impl FnOnce() -> T) -> T {
+    objc2::rc::autoreleasepool(|_| work())
+}
+
+/// Does one round of the main loop's `work`; only macOS has a pool to drain.
+#[cfg(not(target_os = "macos"))]
+pub fn round<T>(work: impl FnOnce() -> T) -> T {
+    work()
+}
+
 /// How long the main thread may wait before the timer `due` next: none if
 /// there is work, no limit without a timer.
 pub fn limit(busy: bool, due: Option<Instant>, now: Instant) -> Option<Duration> {
@@ -127,6 +142,24 @@ mod tests {
             .unwrap();
         assert!(!found.woken);
         assert!(start.elapsed() >= limit);
+    }
+
+    /// The host never enters NSApplication's `run`, which drains a pool for
+    /// each event, so each round has its own.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn what_a_round_autoreleases_is_released_at_its_end() {
+        use objc2::rc::{Retained, Weak};
+        use objc2::runtime::NSObject;
+
+        let weak = round(|| {
+            let object = NSObject::new();
+            let weak = Weak::from_retained(&object);
+            let _autoreleased = Retained::autorelease_ptr(object);
+            assert!(weak.load().is_some(), "the round's pool keeps it");
+            weak
+        });
+        assert!(weak.load().is_none(), "released at the end of the round");
     }
 
     #[test]
