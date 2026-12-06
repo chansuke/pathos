@@ -46,8 +46,9 @@ jobs:
             # The loom tests run every interleaving of the snapshot hand-off
             # and of the ring of plugin blocks within their bound, and check
             # the invariants of tla/SnapshotHandoff.tla (ADR 18) and of
-            # tla/PluginBlocks.tla (ADR 41). They also check the host's queue
-            # of values from its main thread to its audio thread.
+            # tla/PluginBlocks.tla (ADR 41). They also check the queue of
+            # values that the host sends from its main thread to its audio
+            # thread.
             echo "::group::Test the hand-off and the ring under loom"
             RUSTFLAGS="${RUSTFLAGS:-} --cfg loom" cargo test --locked -p pathos-playback -p pathos-plugin-ipc --release --target-dir target/loom
             echo "::endgroup::"
