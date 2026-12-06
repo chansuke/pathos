@@ -160,7 +160,22 @@ mod x11 {
     }
 
     impl Xvfb {
+        /// Two servers that start at once can choose the same free display,
+        /// and then the one that does not get its lock exits. It is started
+        /// again; any other failure fails the test.
         fn start() -> Self {
+            let mut why = String::new();
+            for _ in 0..5 {
+                match Self::try_start() {
+                    Ok(server) => return server,
+                    Err(reason) if reason.contains("already active") => why = reason,
+                    Err(reason) => panic!("Xvfb did not start: {reason}"),
+                }
+            }
+            panic!("Xvfb did not start: {why}");
+        }
+
+        fn try_start() -> Result<Self, String> {
             // The server writes the number of its display to its standard
             // output once a client can connect.
             let mut process = Command::new("Xvfb")
@@ -168,15 +183,22 @@ mod x11 {
                 .arg("1280x1024x24")
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::null())
+                .stderr(Stdio::piped())
                 .spawn()
                 .expect("Xvfb is in the dev shell (`nix develop`)");
             let output = process.stdout.take().unwrap();
+            let mut errors = process.stderr.take().unwrap();
             let (sends, number) = mpsc::channel();
             std::thread::spawn(move || {
                 let mut line = String::new();
                 let read = BufReader::new(output).read_line(&mut line);
                 let _ = sends.send(read.map(|_| line));
+            });
+            // Read on, so that the server never waits for its pipe.
+            let said = std::thread::spawn(move || {
+                let mut said = String::new();
+                let _ = std::io::Read::read_to_string(&mut errors, &mut said);
+                said
             });
             let mut server = Self {
                 process,
@@ -185,9 +207,13 @@ mod x11 {
             let line = number.recv_timeout(Duration::from_secs(15));
             let number = line.ok().and_then(Result::ok).unwrap_or_default();
             let number = number.trim();
-            assert!(!number.is_empty(), "Xvfb did not start");
+            if number.is_empty() {
+                // Dropping it stops the server, and then its error is whole.
+                drop(server);
+                return Err(said.join().unwrap_or_default());
+            }
             server.name = format!(":{number}");
-            server
+            Ok(server)
         }
     }
 
