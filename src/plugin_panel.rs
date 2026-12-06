@@ -16,6 +16,7 @@ use crate::Pathos;
 use crate::controller::{Choice, Controller, PluginPanel};
 use crate::editor::{SLIDER_WIDTH, Slide, slider_fraction};
 use crate::layout::Rect;
+use crate::live::Window;
 use crate::theme::{
     ACCENT, BACKGROUND, CONTROL, CONTROL_BORDER, GRID, MONO, MUTED, PANEL, SOFT_TEXT, SUBTLE_TEXT,
     key_cap,
@@ -157,6 +158,19 @@ fn live(
             .bg(rgba(ACCENT << 8 | 0x29))
             .border_color(rgba(ACCENT << 8 | 0xb3))
     });
+    // The plugin's own window, which its host process opens.
+    let window = (status == Status::Live).then(|| controller.plugin_window(track));
+    let window_button = window.as_ref().map(|window| match window {
+        Window::Opening | Window::Open => button("Close window", cx, Pathos::close_plugin_window),
+        Window::Closed | Window::Failed(_) => button("Open window", cx, Pathos::open_plugin_window),
+    });
+    let window_line = window.and_then(|window| match window {
+        Window::Opening => Some("Its window opens.".to_owned()),
+        Window::Failed(reason) => Some(format!(
+            "Its window cannot open: {reason}. Its parameters below still work."
+        )),
+        Window::Closed | Window::Open => None,
+    });
     let buttons = div()
         .flex()
         .flex_none()
@@ -165,6 +179,7 @@ fn live(
         .gap_2()
         .children(load)
         .children(allowed.then(|| button("Unload", cx, Pathos::unload_plugin)))
+        .children(window_button)
         .children(
             matches!(
                 controller.live_unkept(track),
@@ -198,6 +213,7 @@ fn live(
         .flex_none()
         .gap_1()
         .child(buttons)
+        .children(window_line.map(line))
         .children(cannot.filter(|_| !allowed).map(line))
         .children(
             errors

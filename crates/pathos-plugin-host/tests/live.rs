@@ -27,9 +27,10 @@ use pathos_plugin_ipc::ring::{Played, Taken};
 use pathos_plugin_ipc::wait::Deadline;
 use pathos_plugins::live::{LiveNews, LiveRun, LiveStart, NO_FOLDER, Said};
 use pathos_test_plugin::ports::NO_STATE;
+use pathos_test_plugin::window::{WINDOW_CLOSES, WINDOW_FLOATING_ONLY};
 use pathos_test_plugin::{
     FAULT, FAULT_CRASH, FAULT_HANG, GAIN, GESTURE, GESTURE_CLEAN, GESTURE_GAIN, GESTURE_MARK, HANG,
-    HANG_IN_ACTIVATION, ID, LATENCY, PROCESS_CALLS, STATE_COUNTS, sample,
+    HANG_IN_ACTIVATION, ID, LATENCY, PROCESS_CALLS, STATE_COUNTS, WINDOW, WINDOW_DESTROYS, sample,
 };
 
 use crate::watched::Watched;
@@ -48,6 +49,9 @@ struct Live {
     path: PathBuf,
     watched: Watched,
     runs: u64,
+    /// Whether its hosts have a Wayland display, which only their plugin's
+    /// window uses.
+    wayland: bool,
 }
 
 impl Live {
@@ -64,6 +68,7 @@ impl Live {
             path,
             watched,
             runs: 0,
+            wayland: false,
         }
     }
 
@@ -125,6 +130,12 @@ impl Live {
         let program = self
             .watched
             .program(env!("CARGO_BIN_EXE_pathos-plugin-host"));
+        // A floating Wayland window of the test plugin needs no display.
+        let program = if self.wayland {
+            program.env("WAYLAND_DISPLAY", "wayland-test")
+        } else {
+            program
+        };
         (start.spawn(program, say).unwrap(), news)
     }
 
@@ -174,6 +185,8 @@ fn describe(said: &Said) -> String {
         }
         Said::NotCaptured { ask, reason } => format!("capture {ask} failed: {reason}"),
         Said::Parameters(listed) => format!("parameters: {listed:?}"),
+        Said::Window(opened) => format!("window: {opened:?}"),
+        Said::WindowClosed => "window closed".to_owned(),
     }
 }
 
@@ -394,6 +407,50 @@ fn a_run_lists_the_parameters_of_its_plugin() {
     run.set(2, vec![(GAIN, 0.25)]);
     done(&news, 1, 2);
     assert_eq!(listed(&run, &news, 1, GAIN), (0.25, false));
+    drop(run);
+    ended(&news);
+    drop(playback);
+    live.close();
+}
+
+/// A run opens its plugin's window and closes it as the window asks, and
+/// says when the plugin closed it. A window that cannot open says why, and
+/// the run goes on. The test plugin's floating Wayland window needs no
+/// display, and its hosts have no X11 display.
+#[test]
+fn a_run_opens_and_closes_its_plugins_window() {
+    let mut live = Live::new("window");
+    let (run, news) = live.start(None, &[]);
+    let (playback, _) = ready(&news, 1);
+    run.open_window("pathos test plugin - Track 1".to_owned());
+    let refused = match said(&news, 1) {
+        Said::Window(Err(reason)) => reason,
+        other => panic!("not refused: {}", describe(&other)),
+    };
+    assert!(refused.contains("no display is named"), "{refused}");
+    drop(run);
+    ended(&news);
+    drop(playback);
+
+    live.wayland = true;
+    let closes = f64::from(WINDOW_FLOATING_ONLY | WINDOW_CLOSES);
+    let (run, news) = live.start(None, &[]);
+    let (playback, _) = ready(&news, 2);
+    run.open_window("pathos test plugin - Track 1".to_owned());
+    assert!(matches!(said(&news, 2), Said::Window(Ok(()))));
+    run.close_window();
+    assert!(matches!(said(&news, 2), Said::WindowClosed));
+    run.set(2, vec![(WINDOW, closes)]);
+    done(&news, 2, 2);
+    run.open_window("pathos test plugin - Track 1".to_owned());
+    assert!(matches!(said(&news, 2), Said::Window(Ok(()))));
+    let closed = said(&news, 2);
+    assert!(
+        matches!(closed, Said::WindowClosed),
+        "{}",
+        describe(&closed)
+    );
+    assert_eq!(listed(&run, &news, 2, WINDOW_DESTROYS), (2.0, true));
     drop(run);
     ended(&news);
     drop(playback);

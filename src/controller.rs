@@ -25,7 +25,7 @@ use pathos_render::{Audio, AudioCache, Score, TrackState};
 use crate::editor::{self, Editor, Input, Key, Slide};
 use crate::file::{self, Saved};
 use crate::layout::Hit;
-use crate::live::Live;
+use crate::live::{Live, Window, window_title};
 use crate::readout;
 
 /// The outcome of the last save, open or freeze, shown until the next
@@ -714,6 +714,36 @@ impl Controller {
         };
         let folder = self.saved.folder();
         self.live.keep_settings(track, folder.as_ref());
+    }
+
+    /// The own window of `track`'s live plugin.
+    pub fn plugin_window(&self, track: u64) -> Window {
+        self.live.window(track)
+    }
+
+    /// Opens the own window of the live plugin of the panel's track, after
+    /// the user's click on `Open window`. Its title names the plugin as the
+    /// last search found it, or by its identifier, and the track.
+    pub fn open_plugin_window(&mut self) {
+        let Some(track) = self.panel().map(|panel| panel.track) else {
+            return;
+        };
+        let project = self.editor.history().present();
+        let Some(plugin) = project.plugin(track) else {
+            return;
+        };
+        let catalog = self.jobs.catalog();
+        let found = catalog.and_then(|it| it.find(plugin.format, &plugin.identifier));
+        let name = found.map_or_else(|| plugin.identifier.to_string(), |it| it.name.clone());
+        self.live.open_window(track, window_title(&name, track));
+    }
+
+    /// Closes the own window of the plugin of the panel's track, after the
+    /// user's click on `Close window`.
+    pub fn close_plugin_window(&mut self) {
+        if let Some(track) = self.panel().map(|panel| panel.track) {
+            self.live.close_window(track);
+        }
     }
 
     /// What the plugin of `track` changed that the project does not have,

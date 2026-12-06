@@ -48,6 +48,24 @@ struct Run {
     listed: Option<Result<Vec<Parameter>, String>>,
     listing: bool,
     stale: bool,
+    window: Window,
+}
+
+/// The plugin's own window, as its run last said.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Window {
+    #[default]
+    Closed,
+    /// The run was asked to open it and has not answered.
+    Opening,
+    Open,
+    /// It could not open, for this reason.
+    Failed(String),
+}
+
+/// The title of the window of `track`'s plugin, which has `name`.
+pub fn window_title(name: &str, track: u64) -> String {
+    format!("{name} - Track {}", track + 1)
 }
 
 /// A click that waits for its turn, and the blocks that its run gets.
@@ -260,6 +278,42 @@ impl Live {
         run.stale = false;
     }
 
+    /// The window of `track`'s plugin, as its run last said.
+    pub fn window(&self, track: u64) -> Window {
+        let run = self.runs.get(&track);
+        run.map_or(Window::Closed, |run| run.window.clone())
+    }
+
+    /// Asks `track`'s plugin to open its own window with `title`, if it
+    /// plays and the window is not open or opening.
+    pub fn open_window(&mut self, track: u64, title: String) {
+        let live = self.status(track) == Status::Live;
+        let Some(run) = self.runs.get_mut(&track).filter(|_| live) else {
+            return;
+        };
+        let Some(thread) = &run.thread else {
+            return;
+        };
+        if matches!(run.window, Window::Opening | Window::Open) {
+            return;
+        }
+        thread.open_window(title);
+        run.window = Window::Opening;
+    }
+
+    /// Closes the window of `track`'s plugin, if it is open or opening.
+    pub fn close_window(&mut self, track: u64) {
+        let Some(run) = self.runs.get_mut(&track) else {
+            return;
+        };
+        if let Some(thread) = &run.thread
+            && matches!(run.window, Window::Opening | Window::Open)
+        {
+            thread.close_window();
+        }
+        run.window = Window::Closed;
+    }
+
     /// Forgets the live states of the tracks after the first `count`.
     pub fn keep(&mut self, count: usize) {
         self.ends.keep(count);
@@ -397,6 +451,17 @@ impl Live {
                     current.listing = false;
                     return false;
                 }
+                Said::Window(opened) => {
+                    current.window = match opened {
+                        Ok(()) => Window::Open,
+                        Err(reason) => Window::Failed(reason),
+                    };
+                    return false;
+                }
+                Said::WindowClosed => {
+                    current.window = Window::Closed;
+                    return false;
+                }
                 // What may have changed a value: not the start of a gesture
                 // or a value inside it, which its end follows.
                 Said::Done { .. }
@@ -476,8 +541,8 @@ impl Live {
                 self.heard(document, track, run, what, now);
                 false
             }
-            // A list of an old run.
-            Said::Parameters(_) => false,
+            // A list or a window of an old run.
+            Said::Parameters(_) | Said::Window(_) | Said::WindowClosed => false,
         }
     }
 
@@ -674,6 +739,7 @@ impl Live {
                         listed: None,
                         listing: false,
                         stale: false,
+                        window: Window::Closed,
                     },
                 );
                 self.starts.push(LiveStart {
@@ -1050,6 +1116,54 @@ mod tests {
         live.sync(|track| Voice::of(&with(&[]), track), None);
         assert_eq!(starts(&mut live), [(0, 2, file(0))]);
         assert_eq!(live.status(0), Status::Loading);
+    }
+
+    /// `Open window` asks the run of a live plugin once, and the panel then
+    /// follows what the run says: open, closed, or why it cannot open. An
+    /// old run's window changes nothing.
+    #[test]
+    fn a_window_is_asked_of_a_live_run_and_follows_what_it_says() {
+        let mut live = Live::default();
+        load(&mut live, &project(&TWO), 0);
+        let title = window_title("synth", 0);
+        assert_eq!(title, "synth - Track 1");
+        live.open_window(0, title.clone());
+        assert_eq!(live.window(0), Window::Closed, "it does not play yet");
+        let start = live.take_starts().remove(0);
+        let program = HostProgram::new("/nonexistent/pathos-plugin-host");
+        live.spawned(0, 1, start.spawn(program, |_| {}), NOW);
+        assert!(live.ready(0, 0, 1, 0, NOW, end));
+
+        live.open_window(0, title.clone());
+        assert_eq!(live.window(0), Window::Opening);
+        let say = |said| LiveNews {
+            document: 0,
+            track: 0,
+            run: 1,
+            said,
+        };
+        assert!(!live.hear(say(Said::Window(Ok(()))), NOW, false, None));
+        assert_eq!(live.window(0), Window::Open);
+        assert!(!live.hear(say(Said::WindowClosed), NOW, false, None));
+        assert_eq!(live.window(0), Window::Closed);
+
+        live.open_window(0, title.clone());
+        let no = "the plugin has no window of its own".to_owned();
+        assert!(!live.hear(say(Said::Window(Err(no.clone()))), NOW, false, None));
+        assert_eq!(live.window(0), Window::Failed(no.clone()));
+        let old = LiveNews {
+            run: 0,
+            ..say(Said::Window(Ok(())))
+        };
+        assert!(!live.hear(old, NOW, false, None));
+        assert_eq!(live.window(0), Window::Failed(no));
+
+        live.open_window(0, title);
+        assert_eq!(live.window(0), Window::Opening, "it can be tried again");
+        live.close_window(0);
+        assert_eq!(live.window(0), Window::Closed);
+        live.unload(0);
+        assert_eq!(live.window(0), Window::Closed);
     }
 
     /// `Load all` starts each unfrozen CLAP plugin that is not loaded and

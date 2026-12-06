@@ -55,6 +55,9 @@ impl Watched {
         let program = HostProgram::new(script)
             .env("HOME", &home)
             .env("CLAP_PATH", home.join("no-plugins"))
+            // No window of a plugin opens on the desktop's display.
+            .env("DISPLAY", "")
+            .env("WAYLAND_DISPLAY", "")
             .env("PATHOS_HOST", host)
             .env("PATHOS_HANGS", HANGS)
             .env("PATHOS_ERRORS", &self.pipe);

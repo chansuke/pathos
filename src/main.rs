@@ -404,6 +404,20 @@ impl Pathos {
         cx.notify();
     }
 
+    /// Opens the own window of the plugin of the panel's track, after a
+    /// click of the user. Its host process opens it.
+    fn open_plugin_window(&mut self, cx: &mut Context<Self>) {
+        self.controller.open_plugin_window();
+        cx.notify();
+    }
+
+    /// Closes the own window of the plugin of the panel's track, after a
+    /// click of the user.
+    fn close_plugin_window(&mut self, cx: &mut Context<Self>) {
+        self.controller.close_plugin_window();
+        cx.notify();
+    }
+
     /// Freezes the track of the plugin panel with the project's settings,
     /// without the changes of its plugin that could not be kept, after a
     /// click of the user.

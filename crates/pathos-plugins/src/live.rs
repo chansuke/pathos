@@ -36,6 +36,9 @@ const SAVE: Duration = Duration::from_secs(10);
 /// How long a plugin that plays may take to list its parameters.
 const LIST: Duration = Duration::from_secs(10);
 
+/// How long a plugin that plays may take to open or close its window.
+const WINDOW: Duration = Duration::from_secs(10);
+
 /// Why a capture stores nothing in a project that was never saved.
 pub const NO_FOLDER: &str = "Save the project to keep these settings";
 
@@ -52,6 +55,9 @@ enum Order {
     },
     /// See [`LiveRun::parameters`].
     Parameters,
+    /// See [`LiveRun::open_window`], with its title, and
+    /// [`LiveRun::close_window`].
+    Window(Option<String>),
 }
 
 /// What a run of a track's plugin starts with.
@@ -115,6 +121,11 @@ pub enum Said {
     /// groups of values sent before the request, or why it could not list
     /// them.
     Parameters(Result<Vec<Parameter>, String>),
+    /// The plugin's window is shown, or why it could not open.
+    Window(Result<(), String>),
+    /// The plugin's window was closed: by the user, by the plugin, or as
+    /// the window asked.
+    WindowClosed,
 }
 
 /// The thread of a run. Dropping it cancels every wait for the host, which
@@ -157,6 +168,18 @@ impl LiveRun {
     /// says [`Said::Parameters`].
     pub fn parameters(&self) {
         self.send(Order::Parameters);
+    }
+
+    /// Opens the plugin's own window with `title`, or shows it again. The
+    /// run says [`Said::Window`], and [`Said::WindowClosed`] once it closes.
+    /// A change in the window reaches the run as any change of the plugin.
+    pub fn open_window(&self, title: String) {
+        self.send(Order::Window(Some(title)));
+    }
+
+    /// Closes the plugin's window. The run says [`Said::WindowClosed`].
+    pub fn close_window(&self) {
+        self.send(Order::Window(None));
     }
 
     fn send(&self, order: Order) {
@@ -298,18 +321,30 @@ fn watch(
                     let listed = host.parameters(Deadline::after(LIST));
                     say(Said::Parameters(listed.map_err(|error| error.to_string())));
                 }
+                // A host that ends meanwhile is found at the next look.
+                Order::Window(Some(title)) => {
+                    let opened = host.open_window(&title, Deadline::after(WINDOW));
+                    say(Said::Window(opened.map_err(|error| error.to_string())));
+                }
+                Order::Window(None) => {
+                    let _ = host.close_window(Deadline::after(WINDOW));
+                    say(Said::WindowClosed);
+                }
             }
         }
     }
 }
 
-/// Says what the host reported by itself: a restart, and each change, made
-/// while the plugin had the settings `number`. Returns whether there was a
-/// change.
+/// Says what the host reported by itself: a restart, a closed window, and
+/// each change, made while the plugin had the settings `number`. Returns
+/// whether there was a change.
 fn tell(host: &mut Host, number: u64, say: &impl Fn(Said)) -> bool {
     let news = host.take_news();
     if let Some(latency) = news.restarted {
         say(Said::Restarted { latency });
+    }
+    if news.window_closed {
+        say(Said::WindowClosed);
     }
     let changed = !news.changes.is_empty();
     for change in news.changes {
