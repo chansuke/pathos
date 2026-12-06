@@ -406,18 +406,11 @@ impl Plugin {
 mod tests {
     use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
 
-    use clack_extensions::gui::HostGuiImpl;
     use pathos_plugin_ipc::wait::{Sleeper, pipe};
-    use pathos_test_plugin::window::API_WAYLAND;
-    use pathos_test_plugin::{ID, MISTAKES, WINDOW_API, WINDOW_DESTROYS, WINDOW_SHOWN};
+    use pathos_test_plugin::{ID, WINDOW_API};
 
     use super::*;
-    use crate::callbacks::{Asked, Shared};
-
-    const WAYLAND: Screens = Screens {
-        x11: None,
-        wayland: true,
-    };
+    use crate::callbacks::Asked;
 
     /// The plugin, and the ends of the pipes that it wakes.
     fn load() -> (Plugin, [Sleeper; 2]) {
@@ -440,17 +433,6 @@ mod tests {
         told
     }
 
-    /// CLAP requires that the window is destroyed before its plugin, and
-    /// the test plugin ends the process otherwise.
-    #[test]
-    fn a_window_is_destroyed_before_its_plugin() {
-        let (mut plugin, _woken) = load();
-        plugin.open_window("a", &WAYLAND).unwrap();
-        assert_eq!(value(&mut plugin, WINDOW_API), API_WAYLAND);
-        assert_eq!(value(&mut plugin, WINDOW_SHOWN), 1.0);
-        drop(plugin);
-    }
-
     #[test]
     fn without_a_display_no_window_is_created() {
         let (mut plugin, _woken) = load();
@@ -460,46 +442,74 @@ mod tests {
         assert!(serve(&mut plugin).is_empty());
     }
 
-    /// A window that the plugin closed is told once, and one that it
-    /// destroyed is destroyed once, by the main thread, whatever it said
-    /// after. A size that is not valid is refused.
-    #[test]
-    fn what_the_plugin_says_of_its_window_is_done_once_after_its_call() {
-        let (mut plugin, _woken) = load();
-        let shared = Shared(plugin.asked.clone());
-        plugin.open_window("a", &WAYLAND).unwrap();
-        assert!(serve(&mut plugin).is_empty());
-        shared.closed(false);
-        assert_eq!(serve(&mut plugin), [Reply::WindowClosed]);
-        assert!(serve(&mut plugin).is_empty());
-        plugin.open_window("a", &WAYLAND).unwrap();
-        assert_eq!(value(&mut plugin, WINDOW_SHOWN), 1.0);
+    /// The window that these tests open floats on Wayland, which only the
+    /// Linux host opens.
+    #[cfg(target_os = "linux")]
+    mod wayland {
+        use clack_extensions::gui::HostGuiImpl;
+        use pathos_test_plugin::window::API_WAYLAND;
+        use pathos_test_plugin::{MISTAKES, WINDOW_DESTROYS, WINDOW_SHOWN};
 
-        shared.closed(true);
-        shared.closed(false);
-        assert_eq!(serve(&mut plugin), [Reply::WindowClosed]);
-        assert_eq!(value(&mut plugin, WINDOW_DESTROYS), 1.0);
-        shared.closed(true);
-        assert!(serve(&mut plugin).is_empty(), "no window is left");
-        plugin.close_window();
-        assert_eq!(value(&mut plugin, WINDOW_DESTROYS), 1.0);
+        use super::*;
+        use crate::callbacks::Shared;
 
-        let size = |width, height| GuiSize { width, height };
-        assert!(shared.request_resize(size(0, 10)).is_err());
-        assert!(
-            shared
-                .request_resize(size(10, window::LARGEST + 1))
-                .is_err()
-        );
-        shared.request_resize(size(10, 20)).unwrap();
-        let asked = plugin.asked.window.size.load(Ordering::Acquire);
-        assert_eq!(GuiSize::unpack_from_u64(asked), size(10, 20));
-        // A new window forgets what was asked of the old one.
-        shared.request_hide().unwrap();
-        plugin.open_window("a", &WAYLAND).unwrap();
-        assert!(serve(&mut plugin).is_empty());
-        assert_eq!(value(&mut plugin, WINDOW_SHOWN), 1.0);
-        assert_eq!(value(&mut plugin, MISTAKES), 0.0);
-        plugin.close_window();
+        const WAYLAND: Screens = Screens {
+            x11: None,
+            wayland: true,
+        };
+
+        /// CLAP requires that the window is destroyed before its plugin, and
+        /// the test plugin ends the process otherwise.
+        #[test]
+        fn a_window_is_destroyed_before_its_plugin() {
+            let (mut plugin, _woken) = load();
+            plugin.open_window("a", &WAYLAND).unwrap();
+            assert_eq!(value(&mut plugin, WINDOW_API), API_WAYLAND);
+            assert_eq!(value(&mut plugin, WINDOW_SHOWN), 1.0);
+            drop(plugin);
+        }
+
+        /// A window that the plugin closed is told once, and one that it
+        /// destroyed is destroyed once, by the main thread, whatever it said
+        /// after. A size that is not valid is refused.
+        #[test]
+        fn what_the_plugin_says_of_its_window_is_done_once_after_its_call() {
+            let (mut plugin, _woken) = load();
+            let shared = Shared(plugin.asked.clone());
+            plugin.open_window("a", &WAYLAND).unwrap();
+            assert!(serve(&mut plugin).is_empty());
+            shared.closed(false);
+            assert_eq!(serve(&mut plugin), [Reply::WindowClosed]);
+            assert!(serve(&mut plugin).is_empty());
+            plugin.open_window("a", &WAYLAND).unwrap();
+            assert_eq!(value(&mut plugin, WINDOW_SHOWN), 1.0);
+
+            shared.closed(true);
+            shared.closed(false);
+            assert_eq!(serve(&mut plugin), [Reply::WindowClosed]);
+            assert_eq!(value(&mut plugin, WINDOW_DESTROYS), 1.0);
+            shared.closed(true);
+            assert!(serve(&mut plugin).is_empty(), "no window is left");
+            plugin.close_window();
+            assert_eq!(value(&mut plugin, WINDOW_DESTROYS), 1.0);
+
+            let size = |width, height| GuiSize { width, height };
+            assert!(shared.request_resize(size(0, 10)).is_err());
+            assert!(
+                shared
+                    .request_resize(size(10, window::LARGEST + 1))
+                    .is_err()
+            );
+            shared.request_resize(size(10, 20)).unwrap();
+            let asked = plugin.asked.window.size.load(Ordering::Acquire);
+            assert_eq!(GuiSize::unpack_from_u64(asked), size(10, 20));
+            // A new window forgets what was asked of the old one.
+            shared.request_hide().unwrap();
+            plugin.open_window("a", &WAYLAND).unwrap();
+            assert!(serve(&mut plugin).is_empty());
+            assert_eq!(value(&mut plugin, WINDOW_SHOWN), 1.0);
+            assert_eq!(value(&mut plugin, MISTAKES), 0.0);
+            plugin.close_window();
+        }
     }
 }
