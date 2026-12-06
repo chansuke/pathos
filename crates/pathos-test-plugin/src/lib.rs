@@ -113,6 +113,9 @@ pub const ACTIVE_FLUSHES: u32 = 21;
 /// `GESTURE_` values. Activated with one set, it asks for a flush, so it
 /// reports before its first block.
 pub const GESTURE: u32 = 22;
+/// If it is 1, each save ends with the number of saves before it, so that
+/// two saves of the same settings differ, as some plugins' do.
+pub const STATE_COUNTS: u32 = 23;
 
 pub const DEFAULT_GAIN: f64 = 0.5;
 pub const MAX_LATENCY: u32 = 4096;
@@ -188,7 +191,7 @@ pub fn sample(age: u64, rate: u32, key: u8, velocity: f64, gain: f64) -> f32 {
 
 /// Each parameter: its identifier, name, largest value and whether the host
 /// cannot set it. The smallest value is always 0.
-const PARAMETERS: [(u32, &str, f64, bool); 22] = [
+const PARAMETERS: [(u32, &str, f64, bool); 23] = [
     (GAIN, "Gain", 1.0, false),
     (LATENCY, "Latency", MAX_LATENCY as f64, false),
     (FAULT, "Fault", FAULT_PORTS, false),
@@ -211,6 +214,7 @@ const PARAMETERS: [(u32, &str, f64, bool); 22] = [
     (PROCESS_CALLS, "Process calls", u32::MAX as f64, true),
     (ACTIVE_FLUSHES, "Active flushes", u32::MAX as f64, true),
     (GESTURE, "Gesture", GESTURE_RESCAN_TEXT, false),
+    (STATE_COUNTS, "State counts", 1.0, false),
 ];
 
 pub struct TestPlugin;
@@ -237,6 +241,9 @@ pub struct Shared<'a> {
     state_extra: AtomicU32,
     state_part: AtomicU32,
     state_ignores_errors: AtomicBool,
+    state_counts: AtomicBool,
+    /// The saves so far.
+    saves_made: AtomicU64,
     /// The layout that the main thread changes to.
     next_layout: AtomicU32,
     /// Whether the next `on_main_thread` changes the layout.
@@ -295,6 +302,7 @@ impl Shared<'_> {
             STATE_IGNORES_ERRORS => self
                 .state_ignores_errors
                 .store(value == 1.0, Ordering::Relaxed),
+            STATE_COUNTS => self.state_counts.store(value == 1.0, Ordering::Relaxed),
             GESTURE => self.gesture.store(value as u32, Ordering::Relaxed),
             FAULT => return Some(value),
             _ => {}
@@ -549,6 +557,8 @@ fn new_shared(host: HostSharedHandle<'_>, layout: usize) -> Shared<'_> {
         state_extra: AtomicU32::new(0),
         state_part: AtomicU32::new(0),
         state_ignores_errors: AtomicBool::new(false),
+        state_counts: AtomicBool::new(false),
+        saves_made: AtomicU64::new(0),
         next_layout: AtomicU32::new(layout as u32),
         change_now: AtomicBool::new(false),
         changed: AtomicBool::new(false),
@@ -832,6 +842,10 @@ impl MainThread<'_> {
         output.write_all(&latency.to_le_bytes())?;
         let layout = self.shared.next_layout.load(Ordering::Relaxed);
         output.write_all(&layout.to_le_bytes())?;
+        let saves = self.shared.saves_made.fetch_add(1, Ordering::Relaxed);
+        if self.shared.state_counts.load(Ordering::Relaxed) {
+            output.write_all(&saves.to_le_bytes())?;
+        }
         static ZEROS: [u8; STATE_PART_LENGTH] = [0; STATE_PART_LENGTH];
         let part = match self.shared.state_part.load(Ordering::Relaxed) as usize {
             0 => STATE_PART_LENGTH,
@@ -926,6 +940,9 @@ impl PluginMainThreadParams for MainThread<'_> {
             STATE_PART => Some(count(&shared.state_part)),
             STATE_IGNORES_ERRORS => Some(f64::from(u8::from(
                 shared.state_ignores_errors.load(Ordering::Relaxed),
+            ))),
+            STATE_COUNTS => Some(f64::from(u8::from(
+                shared.state_counts.load(Ordering::Relaxed),
             ))),
             CALLBACKS => Some(count(&shared.callbacks)),
             PROCESS_CALLS => Some(count(&shared.process_calls)),
