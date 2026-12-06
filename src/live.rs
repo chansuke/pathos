@@ -13,10 +13,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use pathos_assets::AssetFolder;
+use pathos_core::Project;
 use pathos_live::session::{Click, News, NotLoaded, Plan, Session, Status, What};
 use pathos_live::voice::Voice;
 use pathos_playback::live::{Format, LiveEnds, LiveReport, LiveState};
 use pathos_plugins::live::{LiveNews, LiveRun, LiveStart, Said};
+
+/// How long a track says `LATE` after a block of its plugin was late.
+pub const LATE_SHOWN: Duration = Duration::from_secs(2);
 
 /// The last run of a track's plugin.
 struct Run {
@@ -27,6 +31,10 @@ struct Run {
     report: Arc<LiveReport>,
     /// Its thread, until it has ended. Dropping it ends the host.
     thread: Option<LiveRun>,
+    /// The late blocks when they were last counted, and when they last
+    /// grew.
+    late: u64,
+    late_at: Option<Duration>,
 }
 
 /// A click that waits for its turn, and the blocks that its run gets.
@@ -67,6 +75,15 @@ impl Live {
     /// `voice`.
     pub fn click(&self, track: u64, voice: &Voice) -> Click {
         self.session.click(track, voice)
+    }
+
+    /// The user's click on `Load all`: one for each track of `project` with
+    /// an unfrozen CLAP plugin that is not loaded and whose click does not
+    /// wait.
+    pub fn to_load_all(&self, project: &Project) -> Vec<Click> {
+        let mut clicks = self.session.to_load_all(project);
+        clicks.retain(|click| !self.is_queued(click.track()));
+        clicks
     }
 
     /// Puts `clicks` after those that wait. Their runs get blocks of
@@ -313,6 +330,46 @@ impl Live {
         self.session.status(track)
     }
 
+    /// Counts the late blocks of each run at the window's time `now`.
+    pub fn watch(&mut self, now: Duration) {
+        self.now = now;
+        for run in self.runs.values_mut() {
+            let late = run.report.late();
+            if late > run.late {
+                run.late = late;
+                run.late_at = Some(now);
+            }
+        }
+    }
+
+    /// What the header of `track` says of its plugin while the user allows
+    /// it to run. A frozen track plays its frozen audio, so it says nothing
+    /// here while its plugin is live.
+    pub fn label(&self, track: u64, frozen: bool) -> Option<&'static str> {
+        match self.status(track) {
+            Status::Off => None,
+            Status::Failed => Some("FAILED"),
+            Status::Loading => Some("LOADING"),
+            Status::Restarting => Some("RESTARTING"),
+            Status::Retry { .. } => Some("ENDED"),
+            Status::Live if frozen => None,
+            Status::Live if self.was_late(track) => Some("LATE"),
+            Status::Live => Some("LIVE"),
+        }
+    }
+
+    /// Whether a block of `track`'s plugin was late in the last
+    /// [`LATE_SHOWN`].
+    fn was_late(&self, track: u64) -> bool {
+        let at = self.runs.get(&track).and_then(|run| run.late_at);
+        at.is_some_and(|at| self.now.saturating_sub(at) < LATE_SHOWN)
+    }
+
+    /// Whether a track says `LATE`.
+    pub fn shows_late(&self) -> bool {
+        self.runs.keys().any(|&track| self.was_late(track))
+    }
+
     /// Why the last click on `track` started nothing, and why its runs
     /// ended since, the first first.
     pub fn errors(&self, track: u64) -> Vec<String> {
@@ -338,14 +395,19 @@ impl Live {
             Status::Live => {
                 let report = self.runs.get(&track).map(|run| &run.report);
                 let counts = report.map_or([0; 3], |it| [it.late(), it.failed(), it.unsent()]);
-                let names = ["late blocks", "failed blocks", "blocks not sent"];
-                let mut said = "Live".to_owned();
-                for (count, name) in counts.into_iter().zip(names) {
-                    if count > 0 {
-                        said += &format!(" - {count} {name}");
-                    }
+                let names = ["late", "failed", "not sent"];
+                let counted = counts
+                    .into_iter()
+                    .zip(names)
+                    .filter(|(count, _)| *count > 0);
+                let counted: Vec<_> = counted
+                    .map(|(count, name)| format!("{name} {count}"))
+                    .collect();
+                if counted.is_empty() {
+                    "Live".to_owned()
+                } else {
+                    format!("Live - blocks {}", counted.join(", "))
                 }
-                said
             }
         }
     }
@@ -376,6 +438,8 @@ impl Live {
                         format,
                         report: Arc::default(),
                         thread: None,
+                        late: 0,
+                        late_at: None,
                     },
                 );
                 self.starts.push(LiveStart {
@@ -409,9 +473,11 @@ impl Live {
 mod tests {
     use std::num::NonZeroU32;
 
-    use pathos_core::{Document, Edit, PluginFormat, Project};
+    use pathos_core::{Document, Edit, PluginFormat};
     use pathos_plugin_ipc::block::{Event, Frame, Transport};
+    use pathos_plugin_ipc::ring::{Exchanged, Taken};
     use pathos_plugin_ipc::ring::{Link, Played};
+    use pathos_render::{Assets, Score};
 
     use super::*;
 
@@ -599,5 +665,129 @@ mod tests {
         assert_eq!(starts(&mut live), []);
         assert_eq!(live.status(0), Status::Off);
         assert_eq!(PluginFormat::Clap, voice(1).unwrap().format);
+    }
+
+    /// `Load all` starts each unfrozen CLAP plugin that is not loaded and
+    /// does not wait, one after another. One that does not start, or fails,
+    /// gives its turn to the next.
+    #[test]
+    fn load_all_starts_the_plugins_one_after_another() {
+        let project = project(&[
+            "add-track",
+            "set-plugin 0 clap synth",
+            "add-track",
+            "set-plugin 1 au synth",
+            "add-track",
+            "add-track",
+            "set-plugin 3 clap bass",
+            "add-track",
+            "set-plugin 4 clap keys",
+            "add-track",
+            "set-plugin 5 clap drums",
+        ]);
+        let mut live = Live::default();
+        load(&mut live, &project, 0);
+        assert_eq!(starts(&mut live).len(), 1);
+        let clicks = live.to_load_all(&project);
+        assert_eq!(
+            clicks.iter().map(Click::track).collect::<Vec<_>>(),
+            [3, 4, 5]
+        );
+        live.queue(clicks, FORMAT);
+        assert!([3, 4, 5].iter().all(|&track| live.is_queued(track)));
+        assert_eq!(live.describe(3), "Waits to load");
+        assert_eq!(live.to_load_all(&project), []);
+
+        let mut resolve = |click: &Click| match click.track() {
+            4 => Err("its file is gone".to_owned()),
+            _ => found(&project)(click),
+        };
+        live.advance(&mut resolve, None);
+        assert_eq!(starts(&mut live), [], "the first one still loads");
+        assert!(live.ready(0, 0, 1, 0, NOW, end));
+        live.advance(&mut resolve, None);
+        assert_eq!(starts(&mut live), [(3, 2, file(3))]);
+        live.advance(&mut resolve, None);
+        assert_eq!(starts(&mut live), []);
+        assert!(live.heard(0, 3, 2, What::Failed("no ports".into()), NOW));
+        live.advance(&mut resolve, None);
+        assert_eq!(starts(&mut live), [(5, 3, file(5))]);
+        assert_eq!(live.errors(3), ["no ports"]);
+        assert_eq!(live.errors(4), ["its file is gone"]);
+        assert!(!live.is_queued(5));
+        assert_eq!(live.status(4), Status::Off);
+    }
+
+    /// A link whose host never has a block ready in time.
+    struct Late;
+
+    impl Link for Late {
+        fn exchange(
+            &mut self,
+            _: &[Event],
+            _: Option<Transport>,
+            _: bool,
+            _: &mut [Frame],
+        ) -> Played {
+            let taken = Taken::Late;
+            Played::Exchanged(Exchanged {
+                taken,
+                sent: Ok(()),
+            })
+        }
+    }
+
+    /// The header says how the plugin runs, `LATE` for a while after a late
+    /// block, and nothing of a live plugin on a frozen track. The panel has
+    /// the counts and when the plugin starts again.
+    #[test]
+    fn the_header_and_the_panel_say_how_the_plugin_runs() {
+        let project = project(&TWO);
+        let mut live = Live::default();
+        assert_eq!(live.label(0, false), None);
+        assert_eq!(live.describe(0), "Not loaded");
+        load(&mut live, &project, 0);
+        assert_eq!(starts(&mut live).len(), 1);
+        assert_eq!(live.label(0, false), Some("LOADING"));
+        assert_eq!(live.describe(0), "Loading");
+        let mut report = None;
+        let kept = |format, it: Arc<LiveReport>| {
+            report = Some(it.clone());
+            end(format, it)
+        };
+        assert!(live.ready(0, 0, 1, 0, NOW, kept));
+        assert_eq!(live.label(0, false), Some("LIVE"));
+        assert_eq!(live.label(0, true), None);
+        assert_eq!(live.describe(0), "Live");
+
+        // The audio thread finds a block late.
+        let mut state = LiveState::new(Box::new(Late), FORMAT, report.unwrap());
+        let score = Score::new(&project, FORMAT.rate, &Assets::new()).unwrap();
+        let mut out = [[0.0; 2]; 512];
+        state.pull(score.live(0).unwrap(), &score, 0, 0, 0, &mut out);
+        assert_eq!(live.label(0, false), Some("LIVE"), "it was not counted");
+        live.watch(NOW);
+        assert_eq!(live.label(0, false), Some("LATE"));
+        assert_eq!(live.label(0, true), None);
+        assert_eq!(live.describe(0), "Live - blocks late 1");
+        live.watch(NOW + LATE_SHOWN - Duration::from_millis(1));
+        assert_eq!(live.label(0, false), Some("LATE"));
+        live.watch(NOW + LATE_SHOWN);
+        assert_eq!(live.label(0, false), Some("LIVE"));
+        assert_eq!(live.describe(0), "Live - blocks late 1");
+
+        let later = NOW + Duration::from_secs(10);
+        assert!(live.heard(0, 0, 1, What::Restarting, later));
+        assert_eq!(live.label(0, false), Some("RESTARTING"));
+        assert!(live.heard(0, 0, 1, What::Ended("it crashed".into()), later));
+        assert_eq!(live.label(0, true), Some("ENDED"));
+        live.watch(later + Duration::from_millis(100));
+        assert_eq!(live.describe(0), "Plugin ended - starts again in 1 s");
+        live.poll(later + Duration::from_secs(1), None);
+        assert_eq!(starts(&mut live), [(0, 2, file(0))]);
+        assert!(live.heard(0, 0, 2, What::Failed("cannot load".into()), later));
+        assert_eq!(live.label(0, true), Some("FAILED"));
+        assert_eq!(live.describe(0), "Failed");
+        assert_eq!(live.errors(0), ["it crashed", "cannot load"]);
     }
 }

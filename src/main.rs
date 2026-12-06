@@ -338,6 +338,15 @@ impl Pathos {
         self.launch();
     }
 
+    /// Starts every unfrozen CLAP plugin, one after another, after a click
+    /// of the user (ADR 41).
+    fn load_all(&mut self, cx: &mut Context<Self>) {
+        let format = self.live_format();
+        let job = self.controller.load_all(format);
+        self.start(job, cx);
+        self.launch();
+    }
+
     /// Ends the plugin of the panel's track.
     fn unload_plugin(&mut self, cx: &mut Context<Self>) {
         let changed = self.controller.unload();
@@ -889,6 +898,13 @@ impl Render for Pathos {
             if !self.meter.is_empty() {
                 window.request_animation_frame();
             }
+        }
+        let now = self.now();
+        self.controller.watch_live(now);
+        // Keep drawing while a track says LATE or a plugin waits to start
+        // again, which the panel counts down.
+        if self.controller.live_changes() {
+            window.request_animation_frame();
         }
         let project = self.controller.editor.history().present();
         let selected = self.controller.editor.selected();

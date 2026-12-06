@@ -133,6 +133,8 @@ fn live(
     let (said, errors) = controller.describe_live(track);
     let cannot = controller.cannot_load(track, format);
     let allowed = queued || status != Status::Off;
+    // The other tracks too, which the panel does not show.
+    let all = controller.load_all_count();
     let load = match status {
         Status::Off if !queued => Some("Load"),
         Status::Failed => Some("Load again"),
@@ -151,10 +153,15 @@ fn live(
         .gap_2()
         .children(load)
         .children(allowed.then(|| button("Unload", cx, Pathos::unload_plugin)))
+        .children(
+            (all > 0 && format.is_ok())
+                .then(|| button(format!("Load all plugins ({all})"), cx, Pathos::load_all)),
+        )
         .child(line(format!("Live: {said}")));
     let searched = controller.jobs().catalog().is_some();
     let notes = [
         Some("Load runs the code of the installed plugin to play this track live."),
+        (all > 0).then_some("Load all starts the unfrozen CLAP plugins shown now, one by one."),
         (!searched).then_some("Load searches for plugins first."),
         Some("Changes made inside a loaded plugin are not saved."),
     ];

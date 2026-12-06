@@ -344,6 +344,10 @@ impl Controller {
             };
         }
         let plugin = self.editor.history().present().plugin(track);
+        let frozen = plugin.is_some_and(|plugin| plugin.freeze.is_some());
+        if let Some(label) = plugin.and(self.live.label(track, frozen)) {
+            return label.into();
+        }
         match plugin.map(|plugin| plugin.freeze) {
             None => "PLUGIN".into(),
             Some(None) => "NOT FROZEN".into(),
@@ -448,7 +452,17 @@ impl Controller {
         }
         let voice = Voice::of(self.editor.history().present(), track)?;
         let clicks = vec![self.live.click(track, &voice)];
-        let format = format.ok()?;
+        self.queue_loads(clicks, format.ok()?, &what)
+    }
+
+    /// Puts the user's `clicks` in the queue, after a search if none has
+    /// listed the plugins yet, which this gives for the window to start.
+    fn queue_loads(
+        &mut self,
+        clicks: Vec<pathos_live::session::Click>,
+        format: Format,
+        what: &str,
+    ) -> Option<Job> {
         if self.jobs.catalog().is_some() {
             self.notice = None;
             self.live.queue(clicks, format);
@@ -456,9 +470,43 @@ impl Controller {
             return None;
         }
         let job = self.jobs.scan();
-        let job = self.begun(&what, job)?;
+        let job = self.begun(what, job)?;
         self.live.queue(clicks, format);
         Some(job)
+    }
+
+    /// Counts the late blocks of the live plugins at the window's time
+    /// `now`, once a frame.
+    pub fn watch_live(&mut self, now: Duration) {
+        self.live.watch(now);
+    }
+
+    /// Whether the panel changes with time: a plugin that ended starts
+    /// again, or a track says `LATE`.
+    pub fn live_changes(&self) -> bool {
+        self.live.next_retry().is_some() || self.live.shows_late()
+    }
+
+    /// How many plugins a click on `Load all` would start now.
+    pub fn load_all_count(&self) -> usize {
+        let project = self.editor.history().present();
+        self.live.to_load_all(project).len()
+    }
+
+    /// Starts every unfrozen CLAP plugin that is not loaded, one after
+    /// another, after the user's click on `Load all`, as
+    /// [`load`](Self::load) does.
+    pub fn load_all(&mut self, format: Result<Format, String>) -> Option<Job> {
+        let what = "load the plugins";
+        let format = match format {
+            Ok(format) => format,
+            Err(reason) => {
+                self.notice = Some(Notice::Failed(format!("cannot {what}: {reason}")));
+                return None;
+            }
+        };
+        let clicks = self.live.to_load_all(self.editor.history().present());
+        self.queue_loads(clicks, format, what)
     }
 
     /// Ends the plugin of the panel's track, after the user's click on
@@ -816,6 +864,8 @@ mod tests {
     use pathos_folder::{freeze, set_state};
     use pathos_playback::engine::{Engine, Transport};
     use pathos_playback::handoff::{Publisher, handoff};
+    use pathos_playback::live::LiveState;
+    use pathos_plugins::live::Said;
 
     use super::*;
 
@@ -1969,5 +2019,154 @@ mod tests {
             unfrozen.cannot_load(0, &no_device),
             Some("no device".into())
         );
+    }
+
+    const TWO_PLUGINS: [&str; 4] = [
+        "add-track",
+        "set-plugin 0 clap synth",
+        "add-track",
+        "set-plugin 1 clap bass",
+    ];
+
+    const NOW: Duration = Duration::from_secs(1);
+
+    /// Starts track 0's plugin as a click does once a search has found it,
+    /// and returns its start.
+    fn loaded(controller: &mut Controller) -> LiveStart {
+        let project = controller.editor.history().present();
+        let voice = Voice::of(project, 0).unwrap();
+        let click = controller.live.click(0, &voice);
+        controller.live.queue(vec![click], FORMAT);
+        let file = |_: &pathos_live::session::Click| Ok((voice.clone(), "/synth.clap".into()));
+        controller.live.advance(file, None);
+        let mut started = controller.take_live_starts();
+        assert_eq!(started.len(), 1);
+        started.remove(0)
+    }
+
+    fn propose(controller: &mut Controller, command: &str) {
+        let request = Request::Propose {
+            summary: String::new(),
+            commands: vec![command.to_owned()],
+            anchor: None,
+        };
+        let Response::Proposed { .. } = controller.handle_request(request) else {
+            panic!("not proposed");
+        };
+        assert!(controller.apply_proposal());
+    }
+
+    /// Playing, an agent's proposal, undo, redo and opening a project start
+    /// no plugin. A plugin that is gone ends, and coming back does not start
+    /// it. A new voice of a loaded plugin starts it again with that voice,
+    /// and news of another document changes nothing.
+    #[test]
+    fn only_a_click_starts_a_plugin() {
+        let scratch = Scratch::new("only-click");
+        let mut controller = with_panel(&scratch, &TWO_PLUGINS);
+        let mut playback = Playback::new();
+        assert!(!playback.sounds(&mut controller));
+        assert_eq!(controller.load_all_count(), 2);
+        loaded(&mut controller);
+        assert_eq!(controller.load_all_count(), 1);
+        assert_eq!(controller.plugin_label(0), "LOADING");
+        assert_eq!(controller.plugin_label(1), "NOT FROZEN");
+        assert!(!playback.sounds(&mut controller));
+        propose(&mut controller, "set-plugin-parameter 1 3 0");
+        assert!(controller.handle(Input::Key(Key::Undo)));
+        assert!(controller.handle(Input::Key(Key::Redo)));
+        assert!(controller.take_live_starts().is_empty());
+        assert!(is_off(&controller, 1));
+
+        assert!(controller.remove_plugin());
+        assert!(is_off(&controller, 0));
+        assert!(controller.handle(Input::Key(Key::Undo)));
+        assert!(controller.take_live_starts().is_empty());
+        assert!(is_off(&controller, 0));
+
+        let first = loaded(&mut controller);
+        propose(&mut controller, "set-plugin-parameter 0 3 0");
+        let again = controller.take_live_starts();
+        assert_eq!(again.len(), 1);
+        assert_eq!((again[0].track, again[0].run), (0, first.run + 1));
+        let voice = Voice::of(controller.editor.history().present(), 0);
+        assert_eq!(Some(&again[0].voice), voice.as_ref());
+
+        let path = scratch.0.join("song.pathos");
+        controller.replace(document(&TWO_PLUGINS), path);
+        assert!(controller.take_live_starts().is_empty());
+        assert!(is_off(&controller, 0));
+        let said = Said::Failed("old".into());
+        let (document, track, run) = (again[0].document, 0, again[0].run);
+        let old = LiveNews {
+            document,
+            track,
+            run,
+            said,
+        };
+        assert!(!controller.hear_live(old, NOW));
+        let nothing = ("Not loaded".to_owned(), Vec::new());
+        assert_eq!(controller.describe_live(0), nothing);
+        assert!(controller.take_live_starts().is_empty());
+    }
+
+    /// `Load all` starts only the unfrozen CLAP plugins, searches first,
+    /// and starts nothing without an audio device. A freeze leaves a loaded
+    /// plugin, whose track says `FROZEN`.
+    #[test]
+    fn load_all_leaves_frozen_tracks_and_needs_a_device() {
+        let scratch = Scratch::new("load-all");
+        let mut controller = with_panel(&scratch, &["add-track"]);
+        let mut document = frozen();
+        for line in ["add-track", "set-plugin 1 clap bass", "add-track"] {
+            document.edit(line.parse().unwrap()).unwrap();
+        }
+        controller.editor = Editor::new(document);
+        assert_eq!(controller.load_all_count(), 1);
+        let no_device = Err("there is no audio output: gone".to_owned());
+        assert!(controller.load_all(no_device).is_none());
+        let said = "cannot load the plugins: there is no audio output: gone";
+        assert_eq!(controller.status(None), Some((said.into(), true)));
+        assert!(controller.jobs().running().is_none());
+
+        let job = controller.load_all(Ok(FORMAT)).unwrap();
+        let off = pathos_live::session::Status::Off;
+        assert_eq!(controller.live_status(0), (off, false));
+        assert_eq!(controller.live_status(1), (off, true));
+        assert!(!run(&mut controller, job));
+        assert!(controller.take_live_starts().is_empty());
+        let missing = "clap plugin bass was not found by the last search";
+        assert_eq!(controller.describe_live(1).1, [missing]);
+
+        let mut controller = with_panel(&scratch, &FROZEN);
+        let start = loaded(&mut controller);
+        assert_eq!(controller.load_all_count(), 0);
+        let end = |format, report| LiveState::new(Box::new(NoHost), format, report);
+        assert!(
+            controller
+                .live
+                .ready(start.document, 0, start.run, 0, NOW, end)
+        );
+        assert_eq!(controller.plugin_label(0), "LIVE");
+        assert!(controller.put(0, ready(RATE, FreezeEnd::Quiet)));
+        assert_eq!(controller.plugin_label(0), "FROZEN");
+        assert!(controller.take_live_starts().is_empty());
+        let live = pathos_live::session::Status::Live;
+        assert_eq!(controller.live_status(0).0, live);
+    }
+
+    /// A link to a host that has ended.
+    struct NoHost;
+
+    impl pathos_plugin_ipc::ring::Link for NoHost {
+        fn exchange(
+            &mut self,
+            _: &[pathos_plugin_ipc::block::Event],
+            _: Option<pathos_plugin_ipc::block::Transport>,
+            _: bool,
+            _: &mut [pathos_plugin_ipc::block::Frame],
+        ) -> pathos_plugin_ipc::ring::Played {
+            pathos_plugin_ipc::ring::Played::Ended
+        }
     }
 }
