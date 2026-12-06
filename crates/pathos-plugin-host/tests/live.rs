@@ -18,17 +18,18 @@ use std::time::Duration;
 
 use pathos_assets::{AssetFolder, PluginState};
 use pathos_core::{ContentHash, Parameter, PluginFormat, PluginIdentifier};
+use pathos_live::settled::Saves;
 use pathos_live::voice::Voice;
 use pathos_plugin_ipc::app::{CHECK_EVERY, Playback};
 use pathos_plugin_ipc::block::{Event, EventKind, Frame};
 use pathos_plugin_ipc::message::Change;
 use pathos_plugin_ipc::ring::{Played, Taken};
 use pathos_plugin_ipc::wait::Deadline;
-use pathos_plugins::live::{LiveNews, LiveRun, LiveStart, Said};
+use pathos_plugins::live::{LiveNews, LiveRun, LiveStart, NO_FOLDER, Said};
 use pathos_test_plugin::ports::NO_STATE;
 use pathos_test_plugin::{
-    FAULT, FAULT_CRASH, FAULT_HANG, GAIN, GESTURE, GESTURE_CLEAN, GESTURE_GAIN, HANG,
-    HANG_IN_ACTIVATION, ID, LATENCY, sample,
+    FAULT, FAULT_CRASH, FAULT_HANG, GAIN, GESTURE, GESTURE_CLEAN, GESTURE_GAIN, GESTURE_MARK, HANG,
+    HANG_IN_ACTIVATION, ID, LATENCY, STATE_COUNTS, sample,
 };
 
 use crate::watched::Watched;
@@ -142,9 +143,19 @@ fn said(news: &Receiver<LiveNews>, run: u64) -> Said {
 }
 
 fn ready(news: &Receiver<LiveNews>, run: u64) -> (Playback, u32) {
-    match said(news, run) {
+    ready_with(news, run).0
+}
+
+/// The end of a run that is ready, and whether its plugin's saves compare,
+/// which the run says next.
+fn ready_with(news: &Receiver<LiveNews>, run: u64) -> ((Playback, u32), Saves) {
+    let ready = match said(news, run) {
         Said::Ready { playback, latency } => (playback, latency),
         other => panic!("not ready: {}", describe(&other)),
+    };
+    match said(news, run) {
+        Said::Saves(saves) => (ready, saves),
+        other => panic!("not the saves: {}", describe(&other)),
     }
 }
 
@@ -157,6 +168,11 @@ fn describe(said: &Said) -> String {
         Said::Changed { number, change } => format!("changed on {number}: {change:?}"),
         Said::Ended(reason) => format!("ended: {reason}"),
         Said::Failed(reason) => format!("failed: {reason}"),
+        Said::Saves(saves) => format!("saves: {saves:?}"),
+        Said::Captured { ask, number, state } => {
+            format!("capture {ask} on {number}: {state:?}")
+        }
+        Said::NotCaptured { ask, reason } => format!("capture {ask} failed: {reason}"),
     }
 }
 
@@ -455,5 +471,105 @@ fn a_gesture_of_a_plugin_without_state_is_said_as_other_changes() {
     drop(run);
     ended(&news);
     drop(playback);
+    live.close();
+}
+
+/// What a capture of the run's plugin says: the state that it stored, or
+/// none if the plugin had settled on it, with the settings that it had.
+fn captured(news: &Receiver<LiveNews>, run: u64) -> (u64, u64, Option<ContentHash>) {
+    match said(news, run) {
+        Said::Captured { ask, number, state } => (ask, number, state),
+        other => panic!("not a capture: {}", describe(&other)),
+    }
+}
+
+fn done(news: &Receiver<LiveNews>, run: u64, number: u64) {
+    let said = said(news, run);
+    assert!(
+        matches!(said, Said::Done { number: done } if done == number),
+        "{}",
+        describe(&said)
+    );
+}
+
+/// A capture stores the plugin's state in the project's folder, unless it
+/// may compare and the state is the one that the plugin settled on: at its
+/// start, after a group of values, or at the last capture. A change that
+/// the plugin reported before a group of values is still found after it. A
+/// project without a folder stores nothing.
+#[test]
+fn a_run_captures_the_state_of_its_plugin() {
+    let mut live = Live::new("capture");
+    let (run, news) = live.start(None, &[]);
+    let (end, saves) = ready_with(&news, 1);
+    assert_eq!(saves, Saves::Comparable);
+    let folder = Some(live.folder());
+
+    run.capture(1, true, folder.clone());
+    assert_eq!(captured(&news, 1), (1, 1, None));
+    run.capture(2, false, folder.clone());
+    let first = live.state(0.5, 0);
+    assert_eq!(captured(&news, 1), (2, 1, Some(first)));
+
+    run.set(2, vec![(GAIN, 0.25)]);
+    done(&news, 1, 2);
+    run.capture(3, true, folder.clone());
+    assert_eq!(captured(&news, 1), (3, 2, None));
+
+    // In a block, the plugin asks to mark its state on its main thread.
+    let (mut playback, _) = end;
+    exchange(&mut playback, &[set(GESTURE, GESTURE_MARK)]);
+    assert_eq!(changes(&news, 1, 1), [(2, Change::Other)]);
+    run.set(3, vec![(GAIN, 0.75)]);
+    done(&news, 1, 3);
+    run.capture(4, true, folder.clone());
+    assert_eq!(captured(&news, 1), (4, 3, Some(live.state(0.75, 0))));
+    run.capture(5, true, folder);
+    assert_eq!(captured(&news, 1), (5, 3, None));
+
+    run.capture(6, false, None);
+    let failed = said(&news, 1);
+    assert!(
+        matches!(&failed, Said::NotCaptured { ask: 6, reason } if reason == NO_FOLDER),
+        "{}",
+        describe(&failed)
+    );
+    drop(run);
+    ended(&news);
+    drop(playback);
+    live.close();
+}
+
+/// A plugin whose two saves differ has saves that do not compare, so each
+/// capture is stored. One without the state extension cannot save.
+#[test]
+fn a_run_says_whether_its_plugins_saves_compare() {
+    let mut live = Live::new("saves");
+    let folder = Some(live.folder());
+    let (run, news) = live.start(None, &[(STATE_COUNTS, 1.0)]);
+    let (end, saves) = ready_with(&news, 1);
+    assert_eq!(saves, Saves::Differ);
+    run.capture(1, true, folder.clone());
+    let (ask, number, state) = captured(&news, 1);
+    assert_eq!((ask, number), (1, 1));
+    assert!(state.is_some());
+    drop(run);
+    ended(&news);
+    drop(end);
+
+    let (run, news) = live.start_plugin(NO_STATE, None, &[]);
+    let (end, saves) = ready_with(&news, 2);
+    let no_state = "the plugin has no state".to_owned();
+    assert_eq!(saves, Saves::Failed(no_state.clone()));
+    run.capture(1, false, folder);
+    let failed = said(&news, 2);
+    assert!(
+        matches!(&failed, Said::NotCaptured { ask: 1, reason } if *reason == no_state),
+        "{}",
+        describe(&failed)
+    );
+    drop(run);
+    ended(&news);
+    drop(end);
     live.close();
 }

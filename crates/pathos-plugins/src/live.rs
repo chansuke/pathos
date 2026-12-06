@@ -13,10 +13,12 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-use pathos_assets::AssetFolder;
+use pathos_assets::{AssetFolder, PluginState};
+use pathos_core::ContentHash;
 use pathos_folder::load_state;
+use pathos_live::settled::{Saves, Settled};
 use pathos_live::voice::Voice;
-use pathos_plugin_ipc::app::{CHECK_EVERY, Host, HostProgram, Playback, Status};
+use pathos_plugin_ipc::app::{CHECK_EVERY, Host, HostError, HostProgram, Playback, Status};
 pub use pathos_plugin_ipc::message::Change;
 use pathos_plugin_ipc::wait::{Cancel, Deadline, Sleeper, Waker, pipe};
 
@@ -28,8 +30,24 @@ const STARTUP: Duration = Duration::from_secs(120);
 /// How long a plugin that plays may take to get a group of values.
 const VALUES: Duration = Duration::from_secs(10);
 
-/// A group of values for the plugin, which are those of settings `number`.
-type Order = (u64, Vec<(u32, f64)>);
+/// How long a plugin that plays may take to save its state.
+const SAVE: Duration = Duration::from_secs(10);
+
+/// Why a capture stores nothing in a project that was never saved.
+pub const NO_FOLDER: &str = "Save the project to keep these settings";
+
+/// What the window asks of a run.
+enum Order {
+    /// A group of values for the plugin, which are those of settings
+    /// `number`.
+    Values(u64, Vec<(u32, f64)>),
+    /// See [`LiveRun::capture`].
+    Capture {
+        ask: u64,
+        compare: bool,
+        folder: Option<AssetFolder>,
+    },
+}
 
 /// What a run of a track's plugin starts with.
 pub struct LiveStart {
@@ -75,6 +93,19 @@ pub enum Said {
     Ended(String),
     /// A step of the start failed, which would fail again.
     Failed(String),
+    /// Whether two saves of the plugin's state, once it was ready, gave the
+    /// same bytes. It is said right after [`Said::Ready`].
+    Saves(Saves),
+    /// Capture `ask` stored this state, or none if it was the one that the
+    /// plugin had settled on, while the plugin had the settings `number`.
+    /// Each change that the plugin made before is said before.
+    Captured {
+        ask: u64,
+        number: u64,
+        state: Option<ContentHash>,
+    },
+    /// Capture `ask` stored nothing, for this reason.
+    NotCaptured { ask: u64, reason: String },
 }
 
 /// The thread of a run. Dropping it cancels every wait for the host, which
@@ -98,7 +129,23 @@ impl LiveRun {
     /// plugin has them, and ends if it cannot get them. A run that has
     /// ended takes no more.
     pub fn set(&self, number: u64, values: Vec<(u32, f64)>) {
-        if self.orders.send((number, values)).is_ok() {
+        self.send(Order::Values(number, values));
+    }
+
+    /// Saves the plugin's state after the values sent before, and stores
+    /// it in `folder`, unless `compare` is set and it is the state that the
+    /// plugin settled on. The run says [`Said::Captured`] or
+    /// [`Said::NotCaptured`] with `ask`.
+    pub fn capture(&self, ask: u64, compare: bool, folder: Option<AssetFolder>) {
+        self.send(Order::Capture {
+            ask,
+            compare,
+            folder,
+        });
+    }
+
+    fn send(&self, order: Order) {
+        if self.orders.send(order).is_ok() {
             self.waker.wake();
         }
     }
@@ -145,7 +192,9 @@ impl LiveStart {
         match self.prepare(program, cancel) {
             Ok((mut host, playback, latency)) => {
                 say(Said::Ready { playback, latency });
-                watch(&mut host, orders, number, say);
+                let (settled, saves) = Settled::new(save(&mut host), save(&mut host));
+                say(Said::Saves(saves));
+                watch(&mut host, orders, (number, settled), say);
             }
             Err(error) => say(Said::Failed(error.to_string())),
         }
@@ -179,11 +228,15 @@ impl LiveStart {
 /// of values that `orders` has, in order, and says when it has it. It says
 /// each change that the plugin made by itself with the settings that it had
 /// then, from those of `number` on: the host tells every change before the
-/// answer to the next group.
+/// answer to the next group. It captures the plugin's state when it is
+/// asked to, and compares it with the one that the plugin `settled` on
+/// (`tla/PluginEdits.tla`). A change that the plugin reports while it gets a
+/// group of values counts as settled with it: no plugin says whether it is
+/// an echo.
 fn watch(
     host: &mut Host,
     (sleeper, orders): &(Sleeper, mpsc::Receiver<Order>),
-    mut number: u64,
+    (mut number, mut settled): (u64, Settled),
     say: impl Fn(Said),
 ) {
     let mut restarting = false;
@@ -198,28 +251,77 @@ fn watch(
             say(Said::Restarting);
         }
         restarting = host.is_restarting();
-        tell(host, number, &say);
-        for (next, values) in orders.try_iter() {
-            if let Err(error) = host.set_parameters(&values, Deadline::after(VALUES)) {
-                return say(Said::Ended(error.to_string()));
+        if tell(host, number, &say) {
+            settled.changed();
+        }
+        for order in orders.try_iter() {
+            match order {
+                Order::Values(next, values) => {
+                    if let Err(error) = host.set_parameters(&values, Deadline::after(VALUES)) {
+                        return say(Said::Ended(error.to_string()));
+                    }
+                    settled.loaded(|| save(host));
+                    tell(host, number, &say);
+                    number = next;
+                    say(Said::Done { number });
+                }
+                Order::Capture {
+                    ask,
+                    compare,
+                    folder,
+                } => {
+                    let captured = capture(host, &mut settled, compare, folder.as_ref());
+                    if tell(host, number, &say) {
+                        settled.changed();
+                    }
+                    say(match captured {
+                        Ok(state) => Said::Captured { ask, number, state },
+                        Err(reason) => Said::NotCaptured { ask, reason },
+                    });
+                }
             }
-            tell(host, number, &say);
-            number = next;
-            say(Said::Done { number });
         }
     }
 }
 
 /// Says what the host reported by itself: a restart, and each change, made
-/// while the plugin had the settings `number`.
-fn tell(host: &mut Host, number: u64, say: &impl Fn(Said)) {
+/// while the plugin had the settings `number`. Returns whether there was a
+/// change.
+fn tell(host: &mut Host, number: u64, say: &impl Fn(Said)) -> bool {
     let news = host.take_news();
     if let Some(latency) = news.restarted {
         say(Said::Restarted { latency });
     }
+    let changed = !news.changes.is_empty();
     for change in news.changes {
         say(Said::Changed { number, change });
     }
+    changed
+}
+
+fn save(host: &mut Host) -> Result<Vec<u8>, HostError> {
+    host.save_state(Deadline::after(SAVE))
+}
+
+/// Saves the plugin's state and stores it in `folder`, unless the run may
+/// `compare` and it is the one that the plugin `settled` on, which it is
+/// now anyway. Gives the hash of the state that it stored, if any.
+fn capture(
+    host: &mut Host,
+    settled: &mut Settled,
+    compare: bool,
+    folder: Option<&AssetFolder>,
+) -> Result<Option<ContentHash>, String> {
+    let folder = folder.ok_or(NO_FOLDER)?;
+    let bytes = save(host).map_err(|error| error.to_string())?;
+    let Some(bytes) = settled.capture(bytes, compare) else {
+        return Ok(None);
+    };
+    let state = PluginState::new(bytes).map_err(|error| error.to_string())?;
+    folder
+        .store_state(&state)
+        .map_err(|error| error.to_string())?;
+    Ok(Some(ContentHash::from_bytes(state.id().to_bytes())))
 }
 
 #[cfg(test)]

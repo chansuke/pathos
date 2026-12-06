@@ -289,6 +289,9 @@ impl Live {
             }
             Said::Ended(reason) => self.heard(document, track, run, What::Ended(reason), now),
             Said::Failed(reason) => self.heard(document, track, run, What::Failed(reason), now),
+            // The window asks for no capture yet, so a run's saves change
+            // nothing: what its plugin changes stays modified.
+            Said::Saves(_) | Said::Captured { .. } | Said::NotCaptured { .. } => false,
         }
     }
 
