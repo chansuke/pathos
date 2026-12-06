@@ -187,6 +187,27 @@ pub enum Offer {
     Failed(String),
 }
 
+/// Why the user cannot drag a value of a track's plugin.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Fixed {
+    /// It does not play now, or loads new settings.
+    NotLive,
+    /// It cannot save its state, for this reason, and CLAP does not let a
+    /// host restore a value of a plugin that cannot.
+    CannotSave(String),
+}
+
+/// A value that the user drags, which the plugin plays and the project does
+/// not have yet.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Preview {
+    id: u32,
+    /// The newest value.
+    value: f64,
+    /// The number of the last group that sent a value of the drag.
+    sent: Option<u64>,
+}
+
 /// What a track's plugin changed that the project does not have yet.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Unkept {
@@ -252,6 +273,8 @@ struct Track {
     run: u64,
     /// The number of the last voice it was given.
     number: u64,
+    /// The number of the last voice that its host said it used.
+    done: u64,
     voice: Voice,
     host: Host,
     /// The number of the last reload that the host has not used yet.
@@ -265,6 +288,8 @@ struct Track {
     /// What its run's plugin changed by itself that the project does not
     /// have.
     kept: Kept,
+    /// The value that the user drags.
+    preview: Option<Preview>,
 }
 
 /// What a run's plugin changed by itself that the project does not have,
@@ -334,10 +359,15 @@ impl Track {
         )
     }
 
-    /// Whether its plugin plays the voice that was sent last, so that it can
-    /// be captured.
-    fn live(&self) -> bool {
+    /// Whether its plugin plays the voice that was sent last.
+    fn plays(&self) -> bool {
         matches!(self.host, Host::Live { .. }) && self.reload.is_none()
+    }
+
+    /// Whether it plays a voice that the project can have, so that it can
+    /// be captured: not while the user drags a value.
+    fn live(&self) -> bool {
+        self.plays() && self.preview.is_none()
     }
 
     /// Asks for capture number `ask` of its run's plugin, which stores the
@@ -382,14 +412,13 @@ impl Track {
     /// the plugin, which has it. There is no edit if the voice has it.
     fn keep(&mut self, track: u64, id: u32, value: f64) -> Option<Command> {
         let value = value.to_bits();
-        let parameters = &mut self.voice.parameters;
-        match parameters.binary_search_by_key(&id, |parameter| parameter.id) {
-            Ok(at) if parameters[at].value == value => return None,
-            Ok(at) => parameters[at].value = value,
-            Err(at) => parameters.insert(at, Parameter { id, value }),
-        }
-        let id = id.into();
-        Some(Command::SetPluginParameter { track, id, value })
+        self.voice
+            .set(id, value)
+            .then(|| Command::SetPluginParameter {
+                track,
+                id: id.into(),
+                value,
+            })
     }
 
     /// The host after its run ended at `now`: a wait for the next run if it
@@ -479,6 +508,7 @@ impl Session {
             file,
             run: self.runs,
             number: self.numbers,
+            done: self.numbers,
             voice,
             host: Host::Loading,
             reload: None,
@@ -486,6 +516,7 @@ impl Session {
             errors: Vec::new(),
             gestures: Gestures::default(),
             kept: Kept::default(),
+            preview: None,
         };
         let plan = allowed.start(self.document, track);
         self.tracks.insert(track, allowed);
@@ -511,12 +542,20 @@ impl Session {
     /// Brings each run to the voice of its track after an edit, an undo or a
     /// redo. `voice_of` gives the voice that the project has for a track.
     /// A run of another plugin or none ends, and only the user starts it
-    /// again. A track without a host keeps the voice for its next run.
+    /// again. A track without a host keeps the voice for its next run. The
+    /// plugin keeps a value that the user drags.
     pub fn sync(&mut self, mut voice_of: impl FnMut(u64) -> Option<Voice>) -> Vec<Plan> {
         let mut plans = Vec::new();
         let numbers = &mut self.numbers;
         self.tracks.retain(|&track, allowed| {
-            let wants = voice_of(track);
+            let mut wants = voice_of(track);
+            let dragged = allowed.preview.and_then(|preview| {
+                let has = &allowed.voice.parameters;
+                has.iter().find(|it| it.id == preview.id)
+            });
+            if let (Some(wants), Some(dragged)) = (&mut wants, dragged) {
+                wants.set(dragged.id, dragged.value);
+            }
             match (sync(&allowed.voice, wants.as_ref()), wants) {
                 (Sync::Nothing, _) => true,
                 (how @ (Sync::Change(_) | Sync::Reload), Some(voice)) => {
@@ -558,6 +597,7 @@ impl Session {
             (What::Restarting, Host::Live { since }) => Host::Restarting { since },
             (What::Restarted, Host::Restarting { since }) => Host::Live { since },
             (What::Done { number }, host) => {
+                allowed.done = number;
                 // A reload replaced what the plugin had changed.
                 if allowed.reload.is_some_and(|reload| number >= reload) {
                     allowed.reload = None;
@@ -734,6 +774,92 @@ impl Session {
         plans
     }
 
+    /// Whether the user can drag a value of `track`'s plugin: it plays, has
+    /// said whether its saves compare, and can save its state.
+    pub fn editable(&self, track: u64) -> Result<(), Fixed> {
+        let allowed = self.tracks.get(&track).filter(|it| it.plays());
+        match allowed.and_then(|it| it.kept.saves.as_ref()) {
+            None => Err(Fixed::NotLive),
+            Some(Saves::Failed(reason)) => Err(Fixed::CannotSave(reason.clone())),
+            Some(_) => Ok(()),
+        }
+    }
+
+    /// The user drags parameter `id` of `track`'s plugin to `value`, which
+    /// the plugin plays at once, and the project gets only at
+    /// [`commit`](Self::commit). Gives the group that sends it, unless the
+    /// plugin has not used the one before: then the newest value goes at
+    /// [`catch_up`](Self::catch_up), once it has. A drag is of one parameter
+    /// of a plugin that is [`editable`](Self::editable), to a finite value.
+    pub fn preview(&mut self, track: u64, id: u32, value: f64) -> Option<Plan> {
+        if self.editable(track).is_err() || !value.is_finite() {
+            return None;
+        }
+        let allowed = self.tracks.get_mut(&track)?;
+        let sent = None;
+        let preview = allowed.preview.get_or_insert(Preview { id, value, sent });
+        if preview.id != id {
+            return None;
+        }
+        preview.value = value;
+        self.catch_up(track)
+    }
+
+    /// The group that sends the newest value that the user drags on
+    /// `track`, once its plugin has used the one before, if the plugin does
+    /// not have it.
+    pub fn catch_up(&mut self, track: u64) -> Option<Plan> {
+        let allowed = self.tracks.get_mut(&track).filter(|it| it.plays())?;
+        let preview = allowed.preview.as_mut()?;
+        let (id, value) = (preview.id, preview.value);
+        let done = allowed.done;
+        if preview.sent.is_some_and(|sent| sent > done) || !allowed.voice.set(id, value.to_bits()) {
+            return None;
+        }
+        self.numbers += 1;
+        allowed.number = self.numbers;
+        preview.sent = Some(self.numbers);
+        Some(Plan::Voice {
+            track,
+            run: allowed.run,
+            number: self.numbers,
+            voice: allowed.voice.clone(),
+            how: Sync::Change(vec![(id, value)]),
+        })
+    }
+
+    /// The user let go of the drag of parameter `id` on `track` at `value`:
+    /// the edit that keeps it as one step of undo, unless `project`, the
+    /// project's voice of the track, has it. It is kept also if the plugin
+    /// stopped taking the drag on the way, such as while it restarted, but
+    /// not for a plugin that cannot save its state. The window applies it,
+    /// and the sync after it sends the value if the plugin does not have it.
+    pub fn commit(
+        &mut self,
+        track: u64,
+        id: u32,
+        value: f64,
+        project: Option<&Voice>,
+    ) -> Option<Command> {
+        let cannot = matches!(self.editable(track), Err(Fixed::CannotSave(_)));
+        self.tracks.get_mut(&track)?.preview = None;
+        if cannot || !value.is_finite() {
+            return None;
+        }
+        let value = value.to_bits();
+        let has = |voice: &Voice| voice.parameters.contains(&Parameter { id, value });
+        let id = id.into();
+        (!project.is_some_and(has)).then_some(Command::SetPluginParameter { track, id, value })
+    }
+
+    /// The user ended the drag on `track` with `Escape`: the next sync
+    /// brings its plugin back to the project's voice. Returns whether a drag
+    /// was open.
+    pub fn cancel(&mut self, track: u64) -> bool {
+        let allowed = self.tracks.get_mut(&track);
+        allowed.and_then(|it| it.preview.take()).is_some()
+    }
+
     /// When a change is to be captured next, for the window to call
     /// [`poll`](Self::poll) then.
     pub fn next_capture(&self) -> Option<Duration> {
@@ -750,6 +876,7 @@ impl Session {
             if matches!(allowed.host, Host::Waiting { until } if until <= now) {
                 self.runs += 1;
                 allowed.run = self.runs;
+                allowed.done = allowed.number;
                 allowed.host = Host::Loading;
                 allowed.reload = None;
                 allowed.gestures = Gestures::default();

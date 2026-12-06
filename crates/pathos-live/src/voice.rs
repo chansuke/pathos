@@ -25,6 +25,18 @@ impl Voice {
             parameters: project.parameters(track).copied().collect(),
         })
     }
+
+    /// Sets parameter `id` to the bits `value`, as the project would.
+    /// Returns whether the voice changed.
+    pub(crate) fn set(&mut self, id: u32, value: u64) -> bool {
+        let parameters = &mut self.parameters;
+        match parameters.binary_search_by_key(&id, |parameter| parameter.id) {
+            Ok(at) if parameters[at].value == value => return false,
+            Ok(at) => parameters[at].value = value,
+            Err(at) => parameters.insert(at, Parameter { id, value }),
+        }
+        true
+    }
 }
 
 /// What a run that plays one voice needs to play another.
