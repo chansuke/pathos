@@ -160,19 +160,9 @@ mod x11 {
     }
 
     impl Xvfb {
-        /// Two servers that start at once can choose the same free display,
-        /// and then the one that does not get its lock exits. It is started
-        /// again; any other failure fails the test.
+        /// The server, or a failure with what it said.
         fn start() -> Self {
-            let mut why = String::new();
-            for _ in 0..5 {
-                match Self::try_start() {
-                    Ok(server) => return server,
-                    Err(reason) if reason.contains("already active") => why = reason,
-                    Err(reason) => panic!("Xvfb did not start: {reason}"),
-                }
-            }
-            panic!("Xvfb did not start: {why}");
+            Self::try_start().unwrap_or_else(|said| panic!("Xvfb did not start: {said}"))
         }
 
         fn try_start() -> Result<Self, String> {
