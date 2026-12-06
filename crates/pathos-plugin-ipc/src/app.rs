@@ -149,6 +149,8 @@ pub struct News {
     /// What the plugin changed by itself, in the order that the host sent
     /// it. All of it came before the answer that the host sent next.
     pub changes: Vec<Change>,
+    /// The plugin's window was closed.
+    pub window_closed: bool,
 }
 
 /// What ended a [`Host::wait_and_check`].
@@ -512,6 +514,18 @@ impl Host {
         }
     }
 
+    /// Opens the plugin's own window with `title`, or shows it again, and
+    /// returns once it is shown. The host says
+    /// [`News::window_closed`] when it closes by itself.
+    pub fn open_window(&mut self, title: &str, deadline: Deadline) -> Result<(), HostError> {
+        self.request_done(&Request::OpenWindow(title.to_owned()), deadline)
+    }
+
+    /// Closes the plugin's window, if one is open.
+    pub fn close_window(&mut self, deadline: Deadline) -> Result<(), HostError> {
+        self.request_done(&Request::CloseWindow, deadline)
+    }
+
     /// The latency in frames, of a plugin that is active.
     pub fn latency(&mut self, deadline: Deadline) -> Result<u32, HostError> {
         self.request_latency(&Request::Latency, deadline)
@@ -678,6 +692,10 @@ impl Host {
                 self.news.changes.push(change);
                 true
             }
+            Reply::WindowClosed => {
+                self.news.window_closed = true;
+                true
+            }
             _ => false,
         };
         (!kept).then_some(reply)
@@ -695,7 +713,8 @@ impl Host {
             Reply::Restarting
             | Reply::Restarted(_)
             | Reply::ParametersChanged
-            | Reply::Changed(_) => "news",
+            | Reply::Changed(_)
+            | Reply::WindowClosed => "news",
         };
         self.end(Status::Broken(format!("it answered with {kind}")))
     }
@@ -1332,6 +1351,7 @@ mod tests {
         control.send(&Reply::Restarting, soon()).unwrap();
         control.send(&Reply::Restarted(7), soon()).unwrap();
         control.send(&Reply::Changed(changes[0]), soon()).unwrap();
+        control.send(&Reply::WindowClosed, soon()).unwrap();
         control.send(&Reply::ParametersChanged, soon()).unwrap();
         control.send(&Reply::Changed(changes[1]), soon()).unwrap();
         control.send(&Reply::Latency(5), soon()).unwrap();
@@ -1344,9 +1364,33 @@ mod tests {
             restarted: Some(7),
             parameters_changed: true,
             changes: changes.to_vec(),
+            window_closed: true,
         };
         assert_eq!(host.take_news(), news);
         assert_eq!(host.take_news(), News::default());
+    }
+
+    /// A window is opened and closed by a request each, which the host
+    /// answers when it is done, or refuses with its reason.
+    #[test]
+    fn a_window_is_opened_and_closed_by_requests() {
+        let (mut host, mut control, _raw) = fake();
+        control.send(&Reply::Done, soon()).unwrap();
+        host.open_window("Surge XT - Track 2", soon()).unwrap();
+        let asked: Request = control.receive(soon()).unwrap();
+        assert_eq!(asked, Request::OpenWindow("Surge XT - Track 2".to_owned()));
+        control.send(&Reply::Done, soon()).unwrap();
+        host.close_window(soon()).unwrap();
+        let asked: Request = control.receive(soon()).unwrap();
+        assert_eq!(asked, Request::CloseWindow);
+        let no = Reply::Failed("the plugin has no window".to_owned());
+        control.send(&no, soon()).unwrap();
+        let refused = host.open_window("a", soon());
+        assert!(matches!(refused, Err(HostError::Refused(reason)) if reason.contains("no window")));
+        assert_eq!(*host.check(Duration::ZERO), Status::Running);
+        control.send(&Reply::Latency(3), soon()).unwrap();
+        let wrong = host.close_window(soon());
+        assert!(matches!(wrong, Err(HostError::Ended(Status::Broken(_)))));
     }
 
     #[test]

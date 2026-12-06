@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 /// The version of the messages and of the shared memory. Change it with
 /// either.
-pub const VERSION: u16 = 9;
+pub const VERSION: u16 = 10;
 /// The largest body of a message. The state of a plugin is the largest one.
 pub const MAX_BODY: usize = 64 << 20;
 pub(crate) const HEADER: usize = 8;
@@ -83,6 +83,11 @@ pub enum Request {
     Parameters,
     Latency,
     Shutdown,
+    /// Opens the plugin's own window with this title, or shows it again.
+    /// It is answered once the window is shown, or refused with the reason.
+    OpenWindow(String),
+    /// Closes the plugin's window, if it has one open.
+    CloseWindow,
 }
 
 /// What the host sends: the answer to a request, or news at any time.
@@ -108,6 +113,8 @@ pub enum Reply {
     ParametersChanged,
     /// News: the plugin changed something by itself.
     Changed(Change),
+    /// News: the plugin's window was closed, by the user or by the plugin.
+    WindowClosed,
 }
 
 /// What the plugin changed by itself, as the host's main thread found it.
@@ -353,6 +360,11 @@ impl Message for Request {
                 })?;
                 9
             }
+            Self::OpenWindow(title) => {
+                body.text(title.as_bytes())?;
+                10
+            }
+            Self::CloseWindow => 11,
         })
     }
 
@@ -378,6 +390,8 @@ impl Message for Request {
             7 => Self::Latency,
             8 => Self::Shutdown,
             9 => Self::SetParameters(body.items(|body| Ok((body.u32()?, body.f64()?)))?),
+            10 => Self::OpenWindow(body.text()?),
+            11 => Self::CloseWindow,
             _ => return Err(BadMessage::UnknownKind(kind)),
         })
     }
@@ -448,6 +462,7 @@ impl Message for Reply {
                 110
             }
             Self::Restarting => 111,
+            Self::WindowClosed => 112,
         })
     }
 
@@ -492,6 +507,7 @@ impl Message for Reply {
                 _ => return Err(BadMessage::BadBody),
             }),
             111 => Self::Restarting,
+            112 => Self::WindowClosed,
             _ => return Err(BadMessage::UnknownKind(kind)),
         })
     }
@@ -550,9 +566,25 @@ mod tests {
             Request::Parameters,
             Request::Latency,
             Request::Shutdown,
+            Request::OpenWindow("Surge XT - Track 2".to_owned()),
+            Request::OpenWindow(String::new()),
+            Request::CloseWindow,
         ] {
             round_trip(&request);
         }
+    }
+
+    #[test]
+    fn a_title_of_a_window_is_text_within_its_limit() {
+        let title = |length| Request::OpenWindow("a".repeat(length)).to_bytes();
+        assert!(title(MAX_TEXT).is_ok());
+        assert_eq!(title(MAX_TEXT + 1), Err(BadMessage::TooLong));
+        for body in [&[1, 0, 0, 0, 0xff][..], &[2, 0, 0, 0, b'a']] {
+            let bytes = bytes(VERSION, 10, body.len() as u32, body);
+            assert_eq!(Request::from_bytes(&bytes), Err(BadMessage::BadBody));
+        }
+        let closed = bytes(VERSION, 112, 1, &[0]);
+        assert_eq!(Reply::from_bytes(&closed), Err(BadMessage::BadBody));
     }
 
     #[test]
@@ -597,6 +629,7 @@ mod tests {
                 value: f64::MAX,
             }),
             Reply::Changed(Change::Other),
+            Reply::WindowClosed,
         ] {
             round_trip(&reply);
         }
@@ -695,7 +728,7 @@ mod tests {
     proptest! {
         #[test]
         fn any_bytes_are_decoded_without_a_panic(
-            kind in prop_oneof![0..12u16, 100..112u16, any::<u16>()],
+            kind in prop_oneof![0..14u16, 100..114u16, any::<u16>()],
             body in prop::collection::vec(any::<u8>(), 0..200),
             raw in prop::collection::vec(any::<u8>(), 0..200),
         ) {

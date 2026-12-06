@@ -273,6 +273,9 @@ impl Host {
                 Err("the latency is known only once the plugin is active".to_owned())
             }
             Request::Latency => Ok(Reply::Latency(plugin.latency())),
+            Request::OpenWindow(_) | Request::CloseWindow => {
+                Err("this host opens no window of a plugin".to_owned())
+            }
             Request::List { .. } | Request::Load { .. } | Request::Shutdown => {
                 Err("the request was handled before".to_owned())
             }
