@@ -53,7 +53,9 @@ pub const GAIN: u32 = 1;
 pub const LATENCY: u32 = 2;
 /// What goes wrong, which is one of the `FAULT_` values. It happens in the
 /// block in which the parameter is set. If it is set before the activation,
-/// it happens in the block with the frame [`FAULT_FRAME`].
+/// it happens in the block with the frame [`FAULT_FRAME`]. In a flush while
+/// the plugin is active, a crash or a hang happens at once, and the others
+/// do not happen.
 pub const FAULT: u32 = 3;
 /// How often the host called `on_main_thread`. The plugin asks for it when
 /// it starts. It cannot be set.
@@ -99,6 +101,9 @@ pub const STATE_PART: u32 = 18;
 pub const STATE_IGNORES_ERRORS: u32 = 19;
 /// How often the host called the plugin's process. It cannot be set.
 pub const PROCESS_CALLS: u32 = 20;
+/// How often the host flushed the parameters while the plugin was active.
+/// It cannot be set.
+pub const ACTIVE_FLUSHES: u32 = 21;
 
 pub const DEFAULT_GAIN: f64 = 0.5;
 pub const MAX_LATENCY: u32 = 4096;
@@ -147,7 +152,7 @@ pub fn sample(age: u64, rate: u32, key: u8, velocity: f64, gain: f64) -> f32 {
 
 /// Each parameter: its identifier, name, largest value and whether the host
 /// cannot set it. The smallest value is always 0.
-const PARAMETERS: [(u32, &str, f64, bool); 20] = [
+const PARAMETERS: [(u32, &str, f64, bool); 21] = [
     (GAIN, "Gain", 1.0, false),
     (LATENCY, "Latency", MAX_LATENCY as f64, false),
     (FAULT, "Fault", FAULT_PORTS, false),
@@ -168,6 +173,7 @@ const PARAMETERS: [(u32, &str, f64, bool); 20] = [
     (STATE_PART, "State part", STATE_PART_LENGTH as f64, false),
     (STATE_IGNORES_ERRORS, "State ignores errors", 1.0, false),
     (PROCESS_CALLS, "Process calls", u32::MAX as f64, true),
+    (ACTIVE_FLUSHES, "Active flushes", u32::MAX as f64, true),
 ];
 
 pub struct TestPlugin;
@@ -180,6 +186,7 @@ pub struct Shared<'a> {
     process_calls: AtomicU32,
     offline: AtomicU32,
     flushes: AtomicU32,
+    active_flushes: AtomicU32,
     parameter_count: AtomicU32,
     has_state: bool,
     plays_song: AtomicBool,
@@ -428,6 +435,7 @@ fn new_shared(host: HostSharedHandle<'_>, layout: usize) -> Shared<'_> {
         process_calls: AtomicU32::new(0),
         offline: AtomicU32::new(0),
         flushes: AtomicU32::new(0),
+        active_flushes: AtomicU32::new(0),
         parameter_count: AtomicU32::new(PARAMETERS.len() as u32),
         has_state: LAYOUTS.get(layout).is_none_or(|layout| layout.has_state),
         plays_song: AtomicBool::new(false),
@@ -813,6 +821,7 @@ impl PluginMainThreadParams for MainThread<'_> {
             PROCESS_CALLS => Some(count(&shared.process_calls)),
             OFFLINE => Some(count(&shared.offline)),
             FLUSHES => Some(count(&shared.flushes)),
+            ACTIVE_FLUSHES => Some(count(&shared.active_flushes)),
             PARAMETER_COUNT => Some(count(&shared.parameter_count)),
             SONG => Some(f64::from(u8::from(
                 shared.plays_song.load(Ordering::Relaxed),
@@ -853,8 +862,13 @@ impl PluginMainThreadParams for MainThread<'_> {
 
 impl PluginAudioProcessorParams for Processor<'_> {
     fn flush(&mut self, input: &InputEvents, _output: &mut OutputEvents) {
+        self.shared.active_flushes.fetch_add(1, Ordering::Relaxed);
         for event in input {
-            self.handle(event);
+            match self.handle(event) {
+                Some(FAULT_CRASH) => std::process::abort(),
+                Some(FAULT_HANG) => hang(),
+                _ => {}
+            }
         }
     }
 }

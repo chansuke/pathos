@@ -22,6 +22,7 @@ use pathos_plugin_ipc::message::{
 };
 use pathos_plugin_ipc::ring::MAX_FRAMES;
 use pathos_plugin_ipc::state::LimitedState;
+use pathos_plugin_ipc::values::{self, Answer, Item};
 use pathos_plugin_ipc::wait::Waker;
 
 use crate::audio::{AudioThread, Exchange, Form, Stopped};
@@ -87,12 +88,26 @@ struct Active {
     activation: Activation,
 }
 
+/// A group of values for the audio thread, which has not answered it yet.
+struct Group {
+    number: u64,
+    /// Its values and then its end.
+    items: Vec<Item>,
+    /// How many of them are in the queue.
+    sent: usize,
+}
+
 pub struct Plugin {
     instance: PluginInstance<Callbacks>,
     asked: Arc<Asked>,
     active: Option<Active>,
     /// Wakes the audio thread.
     waker: Waker,
+    /// The main thread's end of the values, from the activation on.
+    values: Option<values::Sender>,
+    group: Option<Group>,
+    /// The groups so far.
+    groups: u64,
 }
 
 impl Plugin {
@@ -124,6 +139,9 @@ impl Plugin {
             asked,
             active: None,
             waker,
+            values: None,
+            group: None,
+            groups: 0,
         };
         plugin.form()?;
         Ok(plugin)
@@ -170,8 +188,14 @@ impl Plugin {
         self.active.is_some()
     }
 
-    /// Activates the plugin and starts its audio thread. Returns its latency.
-    pub fn activate(&mut self, activation: Activation, exchange: Exchange) -> Result<u32, Failure> {
+    /// Activates the plugin and starts its audio thread, which gets values
+    /// through `values` and `exchange`. Returns its latency.
+    pub fn activate(
+        &mut self,
+        activation: Activation,
+        exchange: Exchange,
+        values: values::Sender,
+    ) -> Result<u32, Failure> {
         if activation.rate == 0 || !(1..=MAX_FRAMES).contains(&(activation.max_frames as usize)) {
             return Err("the rate or block size is not valid".to_owned());
         }
@@ -202,6 +226,7 @@ impl Plugin {
             activated = self.activate_instance(activation)?;
         }
         self.start_thread(activated, exchange, activation)?;
+        self.values = Some(values);
         Ok(self.latency())
     }
 
@@ -290,22 +315,101 @@ impl Plugin {
             .map_err(|_| "the plugin could not load the state".to_owned())
     }
 
-    /// Sets all of the parameters in one flush, or none. CLAP lets the main
-    /// thread flush them only while the plugin is inactive. It also says that
-    /// a host should not save and restore them for a plugin without the state
-    /// extension, which the values of a project would do.
-    pub fn set_parameters(&mut self, values: &[(u32, f64)]) -> Result<(), Failure> {
+    /// The plugin's parameters and `values`, if all of them can be set. CLAP
+    /// says that a host should not save and restore them for a plugin without
+    /// the state extension, which the values of a project would do.
+    fn checked(
+        &mut self,
+        values: &[(u32, f64)],
+    ) -> Result<(PluginParams, Vec<(ClapId, f64)>), Failure> {
         self.extension::<PluginState>().ok_or(
             "the plugin cannot save its state, so CLAP does not let a host restore its parameters",
         )?;
         let params: PluginParams = self.extension().ok_or("the plugin has no parameters")?;
+        let checked = parameters::checked(&params, &self.instance.plugin_handle(), values)?;
+        Ok((params, checked))
+    }
+
+    /// Sets all of the parameters of an inactive plugin in one flush, or
+    /// none. CLAP lets the main thread flush them only while the plugin is
+    /// inactive; [`send_values`](Self::send_values) sets those of an active
+    /// one.
+    pub fn set_parameters(&mut self, values: &[(u32, f64)]) -> Result<(), Failure> {
+        let (params, checked) = self.checked(values)?;
         let mut plugin = self
             .instance
             .inactive_plugin_handle()
-            .ok_or("the plugin is active, so only a block can set them")?;
-        let events = parameters::events(&params, &plugin, values)?;
+            .ok_or("the plugin is active, so its audio thread sets them")?;
+        let mut events = EventBuffer::with_capacity(checked.len());
+        for value in checked {
+            events.push(&parameters::event(value));
+        }
         params.flush(&mut plugin, &events.as_input(), &mut OutputEvents::void());
         Ok(())
+    }
+
+    /// Sends all of the values to the audio thread of an active plugin as one
+    /// group, or none. It sets them at the first frame of the next block, or
+    /// in a flush while no block comes. [`answer`](Self::answer) says when it
+    /// did. This thread does not wait for it, and sends what does not fit
+    /// into the queue later. The caller sends one group at a time.
+    pub fn send_values(&mut self, values: &[(u32, f64)]) -> Result<(), Failure> {
+        let (_, checked) = self.checked(values)?;
+        self.groups += 1;
+        let number = self.groups;
+        let values = checked.into_iter().map(|(id, value)| Item::Value {
+            id: id.get(),
+            value,
+        });
+        let items = values.chain([Item::End { number }]).collect();
+        self.group = Some(Group {
+            number,
+            items,
+            sent: 0,
+        });
+        self.send_group();
+        Ok(())
+    }
+
+    /// Puts the items of the group into the queue while they fit, and wakes
+    /// the audio thread if there were any.
+    fn send_group(&mut self) {
+        let (Some(group), Some(sender)) = (&mut self.group, &mut self.values) else {
+            return;
+        };
+        let before = group.sent;
+        while let Some(&item) = group.items.get(group.sent)
+            && sender.push(item).is_ok()
+        {
+            group.sent += 1;
+        }
+        if group.sent > before {
+            self.waker.wake();
+        }
+    }
+
+    /// Whether the audio thread has not answered a group of values yet.
+    pub fn waits(&self) -> bool {
+        self.group.is_some()
+    }
+
+    /// Sends more of the group of values, and gives the answer to it once the
+    /// audio thread has given it.
+    pub fn answer(&mut self) -> Option<Result<(), Failure>> {
+        self.send_group();
+        let number = self.group.as_ref()?.number;
+        let (answered, answer) = self.values.as_ref()?.answer()?;
+        if answered != number {
+            return None;
+        }
+        self.group = None;
+        Some(match answer {
+            Answer::Used => Ok(()),
+            Answer::Failed => Err(
+                "the plugin failed to process the block with the values, so it may have used only some of them"
+                    .to_owned(),
+            ),
+        })
     }
 
     pub fn parameters(&mut self) -> Vec<Parameter> {

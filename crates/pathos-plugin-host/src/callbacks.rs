@@ -62,6 +62,12 @@ impl Asked {
         flag.store(true, Ordering::Release);
         self.main.unpark();
     }
+
+    /// Wakes the main thread, which then looks at the values that it sends.
+    /// Neither waits nor allocates, so the audio thread may call it.
+    pub fn wake_main(&self) {
+        self.main.unpark();
+    }
 }
 
 /// Whether a flag was set. It is not set any more.

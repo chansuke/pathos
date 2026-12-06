@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 /// The version of the messages and of the shared memory. Change it with
 /// either.
-pub const VERSION: u16 = 6;
+pub const VERSION: u16 = 7;
 /// The largest body of a message. The state of a plugin is the largest one.
 pub const MAX_BODY: usize = 64 << 20;
 pub(crate) const HEADER: usize = 8;
@@ -73,7 +73,10 @@ pub enum Request {
     Activate(Activation),
     SaveState,
     LoadState(Vec<u8>),
-    /// Sets the parameters with these identifiers, before the activation.
+    /// Sets the parameters with these identifiers, all or none: before the
+    /// activation in one flush, and after it at the first frame of the next
+    /// block, or in a flush while no block comes. The answer comes once the
+    /// plugin has them.
     SetParameters(Vec<(u32, f64)>),
     Parameters,
     Latency,

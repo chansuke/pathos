@@ -1,4 +1,5 @@
-//! Which values the app may set before the plugin is activated.
+//! Which values the app may set, before the plugin is activated or while it
+//! is active.
 
 use std::collections::HashMap;
 
@@ -69,22 +70,27 @@ fn read(
     Ok(limits)
 }
 
-/// The events that set `values` in this order, if all of them can be set.
-pub fn events(
+/// `values` in this order, if all of them can be set.
+pub fn checked(
     params: &PluginParams,
     plugin: &PluginMainThreadHandle,
     values: &[(u32, f64)],
-) -> Result<EventBuffer, Failure> {
+) -> Result<Vec<(ClapId, f64)>, Failure> {
     let limits = read(params, plugin)?;
-    let mut events = EventBuffer::new();
+    let mut checked = Vec::with_capacity(values.len());
     for &(id, value) in values {
         let (known, limits) = ClapId::from_raw(id)
             .and_then(|known| Some((known, limits.get(&known)?)))
             .ok_or_else(|| format!("the plugin has no parameter {id}"))?;
         limits.check(id, value)?;
-        events.push(&ParamValueEvent::new(0, known, Pckn::match_all(), value));
+        checked.push((known, value));
     }
-    Ok(events)
+    Ok(checked)
+}
+
+/// The event that sets a parameter at the first frame.
+pub fn event((id, value): (ClapId, f64)) -> ParamValueEvent {
+    ParamValueEvent::new(0, id, Pckn::match_all(), value)
 }
 
 #[cfg(test)]

@@ -17,8 +17,8 @@ use pathos_plugin_ipc::message::{BadMessage, MAX_ITEMS};
 use pathos_plugin_ipc::wait::{Cancel, Deadline};
 use pathos_test_plugin::ports::NO_STATE;
 use pathos_test_plugin::{
-    CALLBACKS, DEFAULT_GAIN, FLUSHES, GAIN, ID, LATENCY, MAX_LATENCY, NO_RANGE, OFFLINE,
-    PARAMETER_COUNT, REVERSED_RANGE, sample,
+    ACTIVE_FLUSHES, CALLBACKS, DEFAULT_GAIN, FAULT, FAULT_CRASH, FLUSHES, GAIN, ID, LATENCY,
+    MAX_LATENCY, NO_RANGE, OFFLINE, PARAMETER_COUNT, REVERSED_RANGE, sample,
 };
 use proptest::prelude::*;
 use proptest::test_runner::TestRunner;
@@ -175,18 +175,47 @@ fn one_value_that_cannot_be_set_is_refused_with_all_others() {
     assert_eq!(value(&mut host, GAIN), 0.25);
 }
 
+/// An active plugin without blocks gets each group whole in one flush of its
+/// audio thread, also a group larger than the host's queue, and the answer
+/// comes once it has them. A group with one value that cannot be set is
+/// refused whole.
 #[test]
-fn parameters_are_set_only_in_a_plugin_that_is_loaded_and_inactive() {
+fn an_active_plugin_gets_every_group_whole_without_blocks() {
     let mut host = load();
     host.playback(RATE, BLOCK as u32, soon()).unwrap();
-    let refused = refusal(host.set_parameters(&[(GAIN, 0.25)], soon()));
+    let mut flushes = 0.0;
+    for count in [0, 1, 1023, 1024, 1025, MAX_ITEMS] {
+        let values: Vec<_> = (1..=count).map(|it| (GAIN, it as f64 / 65536.0)).collect();
+        host.set_parameters(&values, soon()).unwrap();
+        flushes += 1.0;
+        assert_eq!(value(&mut host, ACTIVE_FLUSHES), flushes, "{count}");
+        let gain = values.last().map_or(DEFAULT_GAIN, |(_, gain)| *gain);
+        assert_eq!(value(&mut host, GAIN), gain, "{count}");
+    }
+    let refused = refusal(host.set_parameters(&[(GAIN, 0.75), (999, 0.5)], soon()));
+    assert_eq!(refused, "the plugin has no parameter 999");
+    assert_eq!(value(&mut host, ACTIVE_FLUSHES), flushes);
     assert_eq!(
-        refused,
-        "the plugin is active, so only a block can set them"
+        value(&mut host, FLUSHES),
+        0.0,
+        "the main thread flushed none"
     );
-    assert_eq!(value(&mut host, GAIN), DEFAULT_GAIN);
-    assert_eq!(value(&mut host, FLUSHES), 0.0);
     assert_eq!(*host.check(Duration::ZERO), Status::Running);
+}
+
+/// A plugin that crashes after the first half of a group was sent does not
+/// answer that the group was set.
+#[test]
+fn a_crash_while_a_group_is_set_is_not_answered_as_done() {
+    let mut host = load();
+    host.playback(RATE, BLOCK as u32, soon()).unwrap();
+    let mut values = vec![(GAIN, 0.25); MAX_ITEMS];
+    values[MAX_ITEMS / 2 + 1] = (FAULT, FAULT_CRASH);
+    let result = host.set_parameters(&values, soon());
+    assert!(
+        matches!(result, Err(HostError::Ended(Status::Exited(_)))),
+        "{result:?}"
+    );
 }
 
 /// CLAP says that a host should not save and restore the values of a plugin
@@ -205,9 +234,13 @@ fn values_are_not_restored_in_a_plugin_without_a_state() {
     let refused = host.load_state(Vec::new(), soon());
     assert_eq!(refusal(refused), "the plugin has no state");
 
-    // Without values it can be frozen.
+    // Without values it can be frozen, and it gets none while it is active.
     let (mut offline, latency) = host.offline(RATE, BLOCK as u32, soon()).unwrap();
     assert_eq!(latency, 0);
+    assert_eq!(
+        refusal(host.set_parameters(&[(GAIN, 0.25)], soon())),
+        expected
+    );
     check(&render(&mut offline, &[]), 0, DEFAULT_GAIN);
 }
 

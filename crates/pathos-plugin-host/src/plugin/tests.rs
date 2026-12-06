@@ -11,12 +11,17 @@ use std::time::Duration;
 
 use pathos_plugin_ipc::block::{Event, EventKind, Frame, Transport};
 use pathos_plugin_ipc::memory::SharedRing;
-use pathos_plugin_ipc::ring::{Before, Receiver, Sender, Taken};
-use pathos_plugin_ipc::wait::pipe;
+use pathos_plugin_ipc::ring::{Before, Receiver, Sender, Sent, Taken};
+use pathos_plugin_ipc::values::SLOTS;
+use pathos_plugin_ipc::wait::{Deadline, pipe};
 use pathos_test_plugin::ports::{INPUTS, MOST_CHANNELS, MOST_PORTS, OUTPUTS, SURROUND, layout};
-use pathos_test_plugin::{DEFAULT_GAIN, ID, PORTS, PORTS_NOW, sample};
+use pathos_test_plugin::{
+    ACTIVE_FLUSHES, DEFAULT_GAIN, FAULT, FAULT_FAILED, FAULT_LATE, GAIN, ID, PORTS, PORTS_NOW,
+    PROCESS_CALLS, sample,
+};
 
 use super::*;
+use crate::audio::Values;
 use crate::callbacks::allocations;
 
 const RATE: u32 = 48_000;
@@ -56,12 +61,14 @@ fn activate(id: &str, mode: Mode) -> Test {
     let (sends, receives) = mpsc::channel();
     thread::spawn(move || while done.sleep().is_ok_and(|open| open) && sends.send(()).is_ok() {});
     let (ring, file) = SharedRing::create().unwrap();
+    let (values, receiver) = values::channel();
     let exchange = Exchange {
         receiver: Receiver::new(SharedRing::map(&file).unwrap(), MAX),
         sleeper,
         done: host_is_done,
         keys: 0,
         time: 0,
+        values: Values::new(receiver),
     };
     let activation = Activation {
         rate: RATE,
@@ -69,7 +76,7 @@ fn activate(id: &str, mode: Mode) -> Test {
         mode,
     };
     allocations::start_again();
-    plugin.activate(activation, exchange).unwrap();
+    plugin.activate(activation, exchange, values).unwrap();
     Test {
         plugin: Some(plugin),
         sender: Sender::new(ring),
@@ -130,10 +137,162 @@ impl Test {
             .send(frames, events, transport, Before::default())
             .unwrap();
         self.waker.wake();
-        self.done.recv_timeout(Duration::from_secs(15)).unwrap();
+        self.done.recv_timeout(LIMIT).unwrap();
         let mut out = vec![[9.0; 2]; frames];
         (self.sender.take(&sent, &mut out), out)
     }
+
+    /// Sends a whole block with `event` at its first frame, and does not
+    /// wait for it.
+    fn send(&mut self, event: Option<EventKind>) -> Sent {
+        let event = event.map(|kind| Event { frame: 0, kind });
+        let sent = self
+            .sender
+            .send(MAX, event.as_slice(), None, Before::default())
+            .unwrap();
+        self.waker.wake();
+        sent
+    }
+
+    /// Sends a block that the plugin holds until a state is saved, and
+    /// returns once the plugin processes it.
+    fn hold(&mut self) -> Sent {
+        let calls = self.value(PROCESS_CALLS);
+        let sent = self.send(Some(EventKind::Parameter {
+            id: FAULT,
+            value: FAULT_LATE,
+        }));
+        let deadline = Deadline::after(LIMIT);
+        while self.value(PROCESS_CALLS) == calls {
+            assert!(!deadline.has_passed(), "the block was not processed");
+            thread::yield_now();
+        }
+        sent
+    }
+
+    /// Sends `values` as one group, as the host's main loop does, and gives
+    /// the answer of the audio thread. This thread is the plugin's main
+    /// thread, so the audio thread wakes it.
+    fn set(&mut self, values: &[(u32, f64)]) -> Result<(), Failure> {
+        self.plugin().send_values(values)?;
+        self.set_after_sending()
+    }
+
+    /// The answer to the group that was sent.
+    fn set_after_sending(&mut self) -> Result<(), Failure> {
+        let deadline = Deadline::after(LIMIT);
+        loop {
+            if let Some(answer) = self.plugin().answer() {
+                return answer;
+            }
+            assert!(self.plugin().waits());
+            assert!(!deadline.has_passed(), "the audio thread did not answer");
+            thread::park_timeout(Duration::from_millis(100));
+        }
+    }
+
+    fn value(&mut self, id: u32) -> f64 {
+        let parameters = self.plugin().parameters();
+        parameters.iter().find(|it| it.id == id).unwrap().value
+    }
+}
+
+const LIMIT: Duration = Duration::from_secs(15);
+
+/// A note's frames with `gain`, from its start.
+fn with_gain(gain: f64) -> impl Iterator<Item = Frame> {
+    (0..).map(move |age| {
+        let left = sample(age, RATE, KEY, 1.0, gain);
+        [left, left * -0.5]
+    })
+}
+
+/// A group that is whole when a block waits is set at the first frame of the
+/// block, not in a flush, and makes no allocation. The block is finished
+/// before the group is answered.
+#[test]
+fn a_group_of_values_is_set_at_the_first_frame_of_the_next_block() {
+    let mut test = activate(ID, Mode::Playback);
+    let first = test.hold();
+    let second = test.send(on());
+    test.plugin()
+        .send_values(&[(GAIN, 0.125), (GAIN, 0.25)])
+        .unwrap();
+    test.plugin().save_state().unwrap();
+    test.set_after_sending().unwrap();
+    let mut out = vec![[9.0; 2]; MAX];
+    assert_eq!(test.sender.take(&first, &mut out), Taken::Sound);
+    assert_eq!(test.sender.take(&second, &mut out), Taken::Sound);
+    assert!(out.into_iter().eq(with_gain(0.25).take(MAX)));
+    assert_eq!(allocations::count(), 0);
+    assert_eq!(test.value(ACTIVE_FLUSHES), 0.0);
+    assert_eq!(test.value(PROCESS_CALLS), 2.0);
+    assert!(!test.plugin().waits());
+}
+
+/// While no block comes, a group is set in one flush. A group larger than
+/// the queue is sent in parts, and the plugin gets it whole, also when it
+/// restarts on the way. None makes an allocation.
+#[test]
+fn a_group_is_set_in_a_flush_while_no_block_comes() {
+    let mut test = activate(ID, Mode::Playback);
+    for (count, flushes) in [(0, 1.0), (1, 2.0), (SLOTS - 1, 3.0), (SLOTS, 4.0)] {
+        let values: Vec<_> = (0..count).map(|it| (GAIN, it as f64 / 4096.0)).collect();
+        test.set(&values).unwrap();
+        assert_eq!(test.value(ACTIVE_FLUSHES), flushes, "{count}");
+        if let Some(&(_, last)) = values.last() {
+            assert_eq!(test.value(GAIN), last);
+        }
+    }
+    let values: Vec<_> = (0..MAX_ITEMS)
+        .map(|it| (GAIN, it as f64 / 16384.0))
+        .collect();
+    test.plugin().send_values(&values).unwrap();
+    test.plugin().restart().unwrap();
+    // The thread that ended freed what it had.
+    allocations::start_again();
+    assert_eq!(test.set_after_sending(), Ok(()));
+    assert_eq!(test.value(ACTIVE_FLUSHES), 5.0);
+    assert_eq!(test.value(GAIN), values[MAX_ITEMS - 1].1);
+    assert_eq!(allocations::count(), 0);
+    let (taken, out) = test.process(on(), MAX);
+    assert_eq!(taken, Taken::Sound);
+    assert!(
+        out.into_iter()
+            .eq(with_gain(values[MAX_ITEMS - 1].1).take(MAX))
+    );
+}
+
+/// A group whose block fails is not answered as used, and the next group is
+/// answered again.
+#[test]
+fn a_group_whose_block_fails_is_answered_as_failed() {
+    let mut test = activate(ID, Mode::Playback);
+    test.hold();
+    let sent = test.send(None);
+    test.plugin()
+        .send_values(&[(GAIN, 0.25), (FAULT, FAULT_FAILED)])
+        .unwrap();
+    test.plugin().save_state().unwrap();
+    let reason = "the plugin failed to process the block with the values, so it may have used \
+                  only some of them";
+    assert_eq!(test.set_after_sending(), Err(reason.to_owned()));
+    let mut out = vec![[9.0; 2]; MAX];
+    assert_eq!(test.sender.take(&sent, &mut out), Taken::Failed);
+    assert_eq!(test.set(&[(GAIN, 0.75)]), Ok(()));
+    assert_eq!(test.value(GAIN), 0.75);
+}
+
+/// A group with one value that cannot be set is refused whole on the main
+/// thread, and the audio thread gets nothing.
+#[test]
+fn an_active_plugin_gets_no_value_of_a_group_that_is_refused() {
+    let mut test = activate(ID, Mode::Playback);
+    let refused = test.plugin().send_values(&[(GAIN, 0.25), (999, 0.5)]);
+    assert_eq!(refused, Err("the plugin has no parameter 999".to_owned()));
+    assert!(!test.plugin().waits());
+    assert_eq!(test.value(GAIN), DEFAULT_GAIN);
+    assert_eq!(test.value(ACTIVE_FLUSHES), 0.0);
 }
 
 fn on() -> Option<EventKind> {

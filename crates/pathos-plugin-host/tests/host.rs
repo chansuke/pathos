@@ -77,13 +77,12 @@ fn load() -> Host {
     host
 }
 
-/// Activates the plugin for playback. Only a block can then set its
-/// parameters, so a request to set them shows that it is active.
+/// Activates the plugin for playback. The host knows a latency only once
+/// the plugin is active, so a request for it shows that it is.
 fn play() -> (Host, Playback) {
     let mut host = load();
     let (playback, _) = host.playback(RATE, BLOCK as u32, soon()).unwrap();
-    let set = host.set_parameters(&[], soon());
-    assert!(matches!(set, Err(HostError::Refused(_))), "{set:?}");
+    assert_eq!(host.latency(soon()).unwrap(), 0);
     (host, playback)
 }
 

@@ -488,11 +488,13 @@ impl Host {
         }
     }
 
-    /// Sets the parameters with these identifiers all at once. The plugin must
-    /// be loaded and must not have been activated, so that a latency that
-    /// changes with them applies from the first frame. Load a state before.
-    /// If one of them cannot be set, or the plugin cannot save its state, it
-    /// gets none. A restart does not set them again.
+    /// Sets the parameters with these identifiers all at once. Before the
+    /// activation, a latency that changes with them applies from the first
+    /// frame; load a state before. After it, the plugin gets them at the
+    /// first frame of the next block, or in a flush while it has no blocks,
+    /// and this returns once it has them. If one of them cannot be set, or
+    /// the plugin cannot save its state, it gets none. A restart of the host
+    /// does not set them again.
     pub fn set_parameters(
         &mut self,
         parameters: &[(u32, f64)],

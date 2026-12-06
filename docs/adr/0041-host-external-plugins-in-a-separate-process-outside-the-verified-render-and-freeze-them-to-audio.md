@@ -116,6 +116,18 @@ which CLAP does not let a host change. A request has at most 16384 values, and
 a plugin with more than a million parameters is refused. The host does not
 compare the values afterwards, since a plugin can round them.
 
+An active plugin gets the same checked values from its audio thread, as one
+group, since CLAP lets only that thread flush or process them then. The main
+thread sends them through a queue with fixed slots in the host's own memory,
+in parts if they do not fit, and does not wait: it serves the plugin and
+takes no other request until the audio thread answers. The audio thread
+keeps the group in room that was reserved before the activation, and sets it
+at the first frame of the next block, or in a flush while no block comes. It
+answers after that call, so the answer `Done` means that the plugin has every
+value. A block that fails with the group gives a refusal instead, and a crash
+or a hang ends the host, so neither is `Done`. A restart keeps what the audio
+thread has of the group.
+
 CLAP says that a host should not save and restore the values of a plugin
 without its state extension. The values of a project would do that, so the
 host refuses them for such a plugin, and the freeze fails with that reason.
@@ -393,7 +405,9 @@ reported track.
 * With the real host process, tests cancel a host that hangs at its start and
   one whose plugin hangs as it is loaded, and expect that no process is left.
   They check that a refused parameter leaves the plugin unchanged, that a
-  latency that is set applies from the first frame, and every field of the
+  latency that is set applies from the first frame, that an active plugin
+  gets each group of 0 to 16384 values whole and is not answered `Done`
+  when it crashes on the way, and every field of the
   song that the plugin gets, at the first frame of each call. A block that is
   split into calls sounds the same as one that is not, and a state is kept up
   to its limit and refused one byte after it.

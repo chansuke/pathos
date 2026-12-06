@@ -15,11 +15,14 @@ use clack_host::prelude::*;
 use clack_host::utils::{BeatTime, SecondsTime};
 use pathos_plugin_ipc::block::{Event, EventKind, Transport};
 use pathos_plugin_ipc::memory::SharedRing;
+use pathos_plugin_ipc::message::MAX_ITEMS;
 use pathos_plugin_ipc::process::end_now;
 use pathos_plugin_ipc::ring::{Before, MAX_EVENTS, Receiver};
+use pathos_plugin_ipc::values::{self, Answer, Item};
 use pathos_plugin_ipc::wait::{Sleeper, Waker};
 
 use crate::callbacks::{Asked, Callbacks, become_audio_thread, take};
+use crate::parameters;
 use crate::ports::{Layout, PortBuffers};
 
 const KEYS: u8 = 128;
@@ -40,6 +43,67 @@ pub struct Exchange {
     pub keys: u128,
     /// The frames since the plugin was last reset.
     pub time: u64,
+    pub values: Values,
+}
+
+/// The group of values that the main thread sends, as far as it has come. It
+/// stays with the exchange, so a restart loses none of it.
+pub struct Values {
+    receiver: values::Receiver,
+    /// Its values, as events at the first frame. There is room for the most
+    /// values of a request, so taking them allocates nothing.
+    batch: Vec<ParamValueEvent>,
+    /// The number of the group, once its end has come.
+    end: Option<u64>,
+}
+
+impl Values {
+    /// Reserves the room for a group, which the audio thread cannot do.
+    pub fn new(receiver: values::Receiver) -> Self {
+        Self {
+            receiver,
+            batch: Vec::with_capacity(MAX_ITEMS),
+            end: None,
+        }
+    }
+
+    /// Takes the items that wait, up to the end of the group. If it took
+    /// any, it wakes the main thread, which then sends more.
+    fn take(&mut self, asked: &Asked) {
+        let mut took = false;
+        while self.end.is_none()
+            && let Some(item) = self.receiver.pop()
+        {
+            took = true;
+            match item {
+                // The main thread sends only parameters that the plugin has.
+                Item::Value { id, value } => {
+                    if let Some(id) = ClapId::from_raw(id) {
+                        self.batch.push(parameters::event((id, value)));
+                    }
+                }
+                Item::End { number } => self.end = Some(number),
+            }
+        }
+        if took {
+            asked.wake_main();
+        }
+    }
+
+    /// The values of the group whose end has come.
+    fn ready(&self) -> Option<&[ParamValueEvent]> {
+        self.end.map(|_| self.batch.as_slice())
+    }
+
+    /// Tells the main thread whether the plugin used the group that was
+    /// ready, if one was.
+    fn answer(&mut self, answer: Answer, asked: &Asked) {
+        if let Some(number) = self.end.take() {
+            self.receiver.answer(number, answer);
+            self.batch.clear();
+            asked.wake_main();
+        }
+    }
 }
 
 /// What the plugin takes and gives, as it said while it was inactive.
@@ -111,6 +175,7 @@ fn run(
     let _ = processor.start_processing();
     loop {
         while !stop.load(Ordering::Acquire) {
+            exchange.values.take(asked);
             match exchange.receiver.receive() {
                 Ok(Some(block)) => {
                     if block.before().reset {
@@ -118,10 +183,12 @@ fn run(
                         exchange.keys = 0;
                         exchange.time = 0;
                     }
+                    // A group that is whole is set at the block's first frame.
                     let call = Call {
                         events: block.events(),
                         song: block.transport(),
                         before: block.before(),
+                        values: exchange.values.ready().unwrap_or_default(),
                         start: 0,
                     };
                     let processed = process(
@@ -136,6 +203,12 @@ fn run(
                     exchange.time += block.frames() as u64;
                     block.finish(buffers.ports.main().filter(|_| processed));
                     exchange.done.wake();
+                    let answer = if processed {
+                        Answer::Used
+                    } else {
+                        Answer::Failed
+                    };
+                    exchange.values.answer(answer, asked);
                 }
                 Ok(None) => break,
                 // The app has broken the protocol, so nothing it sends can be
@@ -150,17 +223,21 @@ fn run(
                 exchange,
             };
         }
-        // Processing a block flushes the parameters too, but none is there.
-        if take(&asked.flush)
+        // Processing a block flushes the parameters too, but none is there,
+        // so a group that is whole is set in a flush. The main thread sends
+        // values only to a plugin with parameters.
+        let values = exchange.values.ready();
+        if (take(&asked.flush) | values.is_some())
             && let Some(params) = form.params
         {
             let mut output = OutputEvents::void();
             params.flush_active(
                 &mut processor.plugin_handle(),
-                &InputEvents::empty(),
+                &InputEvents::from_buffer(&values.unwrap_or_default()),
                 &mut output,
             );
         }
+        exchange.values.answer(Answer::Used, asked);
         // The pipe is emptied before the next look for blocks, as
         // `Receiver::receive` requires.
         if !matches!(exchange.sleeper.sleep(), Ok(true)) {
@@ -178,6 +255,8 @@ struct Call<'a> {
     /// The song before the first of them.
     song: Option<Transport>,
     before: Before,
+    /// The values to set at its first frame.
+    values: &'a [ParamValueEvent],
     start: usize,
 }
 
@@ -200,8 +279,9 @@ impl<'a> Call<'a> {
         let next = Call {
             events: later,
             song: self.song,
-            // Only the first call stops the notes.
+            // Only the first call stops the notes and sets the values.
             before: Before::default(),
+            values: &[],
             start: end,
         };
         let call = Self { events, ..self };
@@ -244,10 +324,12 @@ fn process(
         );
         let song = call.song.map(song);
         let (inputs, mut outputs) = buffers.ports.silent(call.start..end);
+        // The values are at the first frame, so they come first.
+        let events = (&call.values, &buffers.events);
         let processed = processor.process(
             &inputs,
             &mut outputs,
-            &buffers.events.as_input(),
+            &InputEvents::from_buffer(&events),
             &mut OutputEvents::void(),
             Some(time + call.start as u64),
             song.as_ref(),

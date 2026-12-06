@@ -25,9 +25,10 @@ use pathos_plugin_ipc::memory::SharedRing;
 use pathos_plugin_ipc::message::{Reply, Request};
 use pathos_plugin_ipc::process::{HostEnds, end_now, inherit};
 use pathos_plugin_ipc::ring::Receiver;
+use pathos_plugin_ipc::values;
 use pathos_plugin_ipc::wait::{Deadline, Sleeper, Waker};
 
-use crate::audio::Exchange;
+use crate::audio::{Exchange, Values};
 use crate::callbacks::Asked;
 use crate::plugin::{Failure, Plugin, failed};
 
@@ -113,12 +114,24 @@ impl Host {
     fn run(mut self, requests: &mpsc::Receiver<Request>) -> ExitCode {
         self.send(&Reply::Ready);
         loop {
-            match requests.try_recv() {
+            if let Some(answer) = self.plugin.as_mut().and_then(Plugin::answer) {
+                self.send(&answer.map_or_else(|reason| failed(&reason), |()| Reply::Done));
+            }
+            // While the audio thread has not answered a group of values, the
+            // plugin is served but no other request is taken.
+            let next = if self.plugin.as_ref().is_some_and(Plugin::waits) {
+                Err(TryRecvError::Empty)
+            } else {
+                requests.try_recv()
+            };
+            match next {
                 Ok(Request::Shutdown) => return ExitCode::SUCCESS,
-                Ok(request) => {
-                    let reply = self.answer(request);
-                    self.send(&reply.unwrap_or_else(|reason| failed(&reason)));
-                }
+                Ok(request) => match self.answer(request) {
+                    Ok(Some(reply)) => self.send(&reply),
+                    // The answer comes from the audio thread.
+                    Ok(None) => {}
+                    Err(reason) => self.send(&failed(&reason)),
+                },
                 // A wake-up that comes after the look above ends the next
                 // `park` at once, so none is lost.
                 Err(TryRecvError::Empty) => {
@@ -152,7 +165,17 @@ impl Host {
         send(&mut self.control, reply);
     }
 
-    fn answer(&mut self, request: Request) -> Result<Reply, Failure> {
+    /// The answer to `request`, or `None` if the plugin gives it later.
+    fn answer(&mut self, request: Request) -> Result<Option<Reply>, Failure> {
+        if let Request::SetParameters(values) = &request
+            && let Some(plugin) = self.plugin.as_mut().filter(|plugin| plugin.is_active())
+        {
+            return plugin.send_values(values).map(|()| None);
+        }
+        self.answer_now(request).map(Some)
+    }
+
+    fn answer_now(&mut self, request: Request) -> Result<Reply, Failure> {
         match request {
             Request::List { file } => return plugin::list(&file).map(Reply::Plugins),
             Request::Load { file, id } => {
@@ -171,14 +194,18 @@ impl Host {
         match request {
             Request::Activate(activation) => {
                 let ends = self.ends.take().ok_or("the plugin was activated before")?;
+                let (sender, receiver) = values::channel();
                 let exchange = Exchange {
                     receiver: Receiver::new(ends.ring, activation.max_frames as usize),
                     sleeper: ends.sleeper,
                     done: ends.done,
                     keys: 0,
                     time: 0,
+                    values: Values::new(receiver),
                 };
-                plugin.activate(activation, exchange).map(Reply::Latency)
+                plugin
+                    .activate(activation, exchange, sender)
+                    .map(Reply::Latency)
             }
             Request::SaveState => plugin.save_state().map(Reply::State),
             Request::LoadState(state) => plugin.load_state(&state).map(|()| Reply::Done),
