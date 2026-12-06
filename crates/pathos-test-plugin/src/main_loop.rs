@@ -58,7 +58,7 @@ impl Counts {
         self.mistakes.load(Ordering::Relaxed) | MAIN_QUEUE_MISTAKES.load(Ordering::Relaxed)
     }
 
-    fn mistake(&self, mistake: u32) {
+    pub(crate) fn mistake(&self, mistake: u32) {
         self.mistakes.fetch_or(mistake, Ordering::Relaxed);
     }
 }
@@ -127,17 +127,17 @@ fn wait(time: Duration) {
 }
 
 impl MainThread<'_> {
-    fn counts(&self) -> &Counts {
+    pub(crate) fn counts(&self) -> &Counts {
         &self.shared.counts
     }
 
-    fn check_thread(&self) {
+    pub(crate) fn check_thread(&self) {
         if this_thread() != self.shared.main {
             self.counts().mistake(MISTAKE_THREAD);
         }
     }
 
-    fn changed(&self) {
+    pub(crate) fn changed(&self) {
         if let Some(state) = self.host.shared().get_extension::<HostState>() {
             state.mark_dirty(&self.host);
         }
@@ -404,6 +404,10 @@ impl PluginTimerImpl for MainThread<'_> {
 impl PluginPosixFdImpl for MainThread<'_> {
     fn on_fd(&self, fd: RawFd, flags: FdFlags) {
         self.check_thread();
+        // The window's connection is a file of the plugin too.
+        if self.window_file(fd) {
+            return;
+        }
         self.counts().file_calls.fetch_add(1, Ordering::Relaxed);
         let mut checks = self.checks.borrow_mut();
         if let Some((_, writer)) = &checks.busy

@@ -16,6 +16,9 @@ mod parameters;
 mod plugin;
 mod ports;
 mod timers;
+mod window;
+#[cfg(target_os = "linux")]
+mod x11;
 
 use std::os::fd::AsFd;
 use std::process::ExitCode;
@@ -37,6 +40,7 @@ use crate::callbacks::Asked;
 use crate::files::{Found, Watching};
 use crate::main_loop::{MainLoop, limit, now};
 use crate::plugin::{Failure, Plugin, failed};
+use crate::window::Screens;
 
 /// Ends the process when it is dropped, so that it does not go on without one
 /// of its threads. A panic drops it too.
@@ -57,7 +61,15 @@ const SEND_LIMIT: Duration = Duration::from_secs(60);
 const REQUESTS_AT_ONCE: usize = 16;
 
 fn main() -> ExitCode {
-    let started = inherit(std::env::args_os().skip(1)).and_then(Host::new);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the displays on which a plugin's window opens are those of the app's environment"
+    )]
+    let screens = Screens::new(
+        std::env::var_os("DISPLAY"),
+        std::env::var_os("WAYLAND_DISPLAY"),
+    );
+    let started = inherit(std::env::args_os().skip(1)).and_then(|ends| Host::new(ends, screens));
     match started {
         Ok((host, requests)) => host.run(&requests),
         Err(error) => {
@@ -81,12 +93,14 @@ struct Host {
     waker: Waker,
     ends: Option<Ends>,
     plugin: Option<Plugin>,
+    /// Where the plugin's window can open.
+    screens: Screens,
 }
 
 impl Host {
     /// Starts the thread that reads the control channel. It wakes the main
     /// thread, which is this one, after each request.
-    fn new(ends: HostEnds) -> std::io::Result<(Self, mpsc::Receiver<Request>)> {
+    fn new(ends: HostEnds, screens: Screens) -> std::io::Result<(Self, mpsc::Receiver<Request>)> {
         let mut requests = Channel::try_from(ends.control.as_fd().try_clone_to_owned()?)?;
         let (sender, receiver) = mpsc::channel();
         let (main_loop, wakes_main) = MainLoop::new()?;
@@ -122,6 +136,7 @@ impl Host {
                 done: ends.done,
             }),
             plugin: None,
+            screens,
         };
         Ok((host, receiver))
     }
@@ -171,8 +186,13 @@ impl Host {
             if !self.serve() {
                 return ExitCode::FAILURE;
             }
+            let busy = self.serve_window() | busy;
             let (watching, due) = self.call_timers_and_files(&found);
-            found = match self.main_loop.wait(&watching, limit(busy, due, now())) {
+            let window = self.plugin.as_ref().and_then(Plugin::window_fd);
+            found = match self
+                .main_loop
+                .wait(&watching, window, limit(busy, due, now()))
+            {
                 Ok(found) => found,
                 Err(error) => {
                     eprintln!("pathos-plugin-host: {error}");
@@ -208,6 +228,16 @@ impl Host {
                 false
             }
         }
+    }
+
+    /// Serves the plugin's window. Returns whether events of its display
+    /// may still wait.
+    fn serve_window(&mut self) -> bool {
+        let Some(plugin) = &mut self.plugin else {
+            return false;
+        };
+        let control = &mut self.control;
+        plugin.serve_window(&mut |news| send(control, &news))
     }
 
     fn report(&mut self) {
@@ -273,8 +303,12 @@ impl Host {
                 Err("the latency is known only once the plugin is active".to_owned())
             }
             Request::Latency => Ok(Reply::Latency(plugin.latency())),
-            Request::OpenWindow(_) | Request::CloseWindow => {
-                Err("this host opens no window of a plugin".to_owned())
+            Request::OpenWindow(title) => plugin
+                .open_window(&title, &self.screens)
+                .map(|()| Reply::Done),
+            Request::CloseWindow => {
+                plugin.close_window();
+                Ok(Reply::Done)
             }
             Request::List { .. } | Request::Load { .. } | Request::Shutdown => {
                 Err("the request was handled before".to_owned())

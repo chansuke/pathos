@@ -7,6 +7,7 @@
 pub mod main_loop;
 pub mod ports;
 pub mod song;
+pub mod window;
 
 use std::cell::{Cell, RefCell};
 use std::ffi::CStr;
@@ -20,6 +21,7 @@ use clack_extensions::audio_ports::{
     AudioPortInfoWriter, AudioPortRescanFlags, HostAudioPorts, PluginAudioPorts,
     PluginAudioPortsImpl,
 };
+use clack_extensions::gui::PluginGui;
 use clack_extensions::latency::{HostLatency, PluginLatency, PluginLatencyImpl};
 use clack_extensions::note_ports::{
     NoteDialect, NoteDialects, NotePortInfo, NotePortInfoWriter, PluginNotePorts,
@@ -137,12 +139,22 @@ pub const FILE_CALLS: u32 = 29;
 /// How often the work on the main queue ran on the main thread. It cannot be
 /// set.
 pub const MAIN_QUEUE_CALLS: u32 = 30;
-/// What the host did wrong in a check, as `main_loop::MISTAKE_` bits. It
-/// cannot be set.
+/// What the host did wrong in a check, as `main_loop::MISTAKE_` bits, or in
+/// a call of the window, as [`window::MISTAKE_WINDOW`]. It cannot be set.
 pub const MISTAKES: u32 = 31;
 /// 1 once the check of files has registered a closed number again. It
 /// cannot be set.
 pub const REUSED: u32 = 32;
+/// The `window::WINDOW_` bits that say how the window of the plugin
+/// behaves. [`window`] says what each does.
+pub const WINDOW: u32 = 33;
+/// The kind of the last window that was created, as a `window::API_` value,
+/// its size as [`window::packed`] gives it, whether it is shown, and how
+/// often a window was destroyed. They cannot be set.
+pub const WINDOW_API: u32 = 34;
+pub const WINDOW_SIZE: u32 = 35;
+pub const WINDOW_SHOWN: u32 = 36;
+pub const WINDOW_DESTROYS: u32 = 37;
 
 pub const DEFAULT_GAIN: f64 = 0.5;
 pub const MAX_LATENCY: u32 = 4096;
@@ -224,7 +236,7 @@ pub fn sample(age: u64, rate: u32, key: u8, velocity: f64, gain: f64) -> f32 {
 
 /// Each parameter: its identifier, name, largest value and whether the host
 /// cannot set it. The smallest value is always 0.
-const PARAMETERS: [(u32, &str, f64, bool); 32] = [
+const PARAMETERS: [(u32, &str, f64, bool); 37] = [
     (GAIN, "Gain", 1.0, false),
     (LATENCY, "Latency", MAX_LATENCY as f64, false),
     (FAULT, "Fault", FAULT_PORTS, false),
@@ -257,6 +269,11 @@ const PARAMETERS: [(u32, &str, f64, bool); 32] = [
     (MAIN_QUEUE_CALLS, "Main queue calls", u32::MAX as f64, true),
     (MISTAKES, "Mistakes", u32::MAX as f64, true),
     (REUSED, "Reused", 1.0, true),
+    (WINDOW, "Window", window::WINDOW_ALL as f64, false),
+    (WINDOW_API, "Window API", window::API_X11_FLOATING, true),
+    (WINDOW_SIZE, "Window size", u32::MAX as f64 * 65536.0, true),
+    (WINDOW_SHOWN, "Window shown", 1.0, true),
+    (WINDOW_DESTROYS, "Window destroys", u32::MAX as f64, true),
 ];
 
 pub struct TestPlugin;
@@ -298,6 +315,8 @@ pub struct Shared<'a> {
     /// thread, as the value of [`GESTURE`], or 0.
     gesture: AtomicU32,
     on_main: AtomicU32,
+    /// The value of [`WINDOW`].
+    window: AtomicU32,
     /// The saves that have not let a late block go on.
     saves: Mutex<u64>,
     saved: Condvar,
@@ -349,6 +368,7 @@ impl Shared<'_> {
                 .store(value == 1.0, Ordering::Relaxed),
             STATE_COUNTS => self.state_counts.store(value == 1.0, Ordering::Relaxed),
             GESTURE => self.gesture.store(value as u32, Ordering::Relaxed),
+            WINDOW => self.window.store(value as u32, Ordering::Relaxed),
             FAULT => return Some(value),
             _ => {}
         }
@@ -416,6 +436,18 @@ pub struct MainThread<'a> {
     layout: Cell<usize>,
     is_active: Cell<bool>,
     checks: RefCell<Checks>,
+    windows: window::Windows,
+}
+
+impl Drop for MainThread<'_> {
+    /// CLAP requires that a host destroys the window before the plugin. A
+    /// host that does not ends with an error.
+    fn drop(&mut self) {
+        if self.windows.gui.borrow().is_some() {
+            eprintln!("the plugin was destroyed with its window");
+            std::process::abort();
+        }
+    }
 }
 
 impl MainThread<'_> {
@@ -496,6 +528,7 @@ impl Plugin for TestPlugin {
             .register::<PluginLatency>()
             .register::<PluginNotePorts>()
             .register::<PluginParams>()
+            .register::<PluginGui>()
             .register::<PluginPosixFd>()
             .register::<PluginRender>()
             .register::<PluginTimer>();
@@ -577,6 +610,7 @@ impl PluginFactoryImpl for Factory {
                     layout: Cell::new(layout),
                     is_active: Cell::new(false),
                     checks: RefCell::default(),
+                    windows: window::Windows::default(),
                 })
             },
         ))
@@ -614,6 +648,7 @@ fn new_shared(host: HostSharedHandle<'_>, layout: usize) -> Shared<'_> {
         hang_main: AtomicBool::new(false),
         gesture: AtomicU32::new(0),
         on_main: AtomicU32::new(0),
+        window: AtomicU32::new(0),
         saves: Mutex::new(0),
         saved: Condvar::new(),
         main: main_loop::this_thread(),
@@ -989,6 +1024,11 @@ impl PluginMainThreadParams for MainThread<'_> {
             MAIN_QUEUE_CALLS => Some(count(&MAIN_QUEUE_RUNS)),
             MISTAKES => Some(shared.counts.mistakes().into()),
             REUSED => Some(count(&shared.counts.reused)),
+            WINDOW => Some(count(&shared.window)),
+            WINDOW_API => Some(self.windows.api.get()),
+            WINDOW_SIZE => Some(self.windows.size.get()),
+            WINDOW_SHOWN => Some(f64::from(u8::from(self.windows.shown.get()))),
+            WINDOW_DESTROYS => Some(f64::from(self.windows.destroys.get())),
             FAULT_FRAME => Some(count(&shared.fault_frame)),
             DRONE_START => Some(count(&shared.drone_start)),
             DRONE_END => Some(count(&shared.drone_end)),

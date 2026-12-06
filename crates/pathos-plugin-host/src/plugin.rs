@@ -120,6 +120,8 @@ pub struct Plugin {
     limits: HashMap<ClapId, Limits>,
     /// Whether the plugin has CLAP's state extension.
     has_state: bool,
+    /// Its own window, while it is open.
+    window: Option<gui::Open>,
 }
 
 impl Plugin {
@@ -154,6 +156,7 @@ impl Plugin {
             outputs: None,
             limits: HashMap::new(),
             has_state: false,
+            window: None,
         };
         plugin.has_state = plugin.extension::<PluginState>().is_some();
         plugin.form()?;
@@ -631,11 +634,14 @@ impl Plugin {
 }
 
 impl Drop for Plugin {
-    /// CLAP requires that a plugin is deactivated before it is destroyed.
+    /// CLAP requires that a plugin's window is destroyed and the plugin is
+    /// deactivated before the plugin is destroyed.
     fn drop(&mut self) {
+        self.close_window();
         let _ = self.deactivate();
     }
 }
 
+mod gui;
 #[cfg(test)]
 mod tests;

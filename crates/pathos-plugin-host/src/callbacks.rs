@@ -6,10 +6,11 @@
 use std::cell::{Cell, RefCell};
 use std::os::fd::RawFd;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::thread::{self, ThreadId};
 
 use clack_extensions::audio_ports::{AudioPortRescanFlags, HostAudioPorts, HostAudioPortsImpl};
+use clack_extensions::gui::{GuiSize, HostGui, HostGuiImpl};
 use clack_extensions::latency::{HostLatency, HostLatencyImpl};
 use clack_extensions::note_ports::{
     HostNotePorts, HostNotePortsImpl, NoteDialects, NotePortRescanFlags,
@@ -27,6 +28,7 @@ use pathos_plugin_ipc::wait::Waker;
 use crate::files::{self, Files};
 use crate::main_loop::now;
 use crate::timers::Timers;
+use crate::window;
 
 thread_local! {
     static IS_AUDIO_THREAD: Cell<bool> = const { Cell::new(false) };
@@ -55,6 +57,39 @@ pub struct Asked {
     pub parameters_changed: AtomicBool,
     /// Whether it changed something that it did not report as a value.
     pub state_changed: AtomicBool,
+    /// What it asked of its window.
+    pub window: WindowAsked,
+}
+
+/// What the plugin asked of its window, which only the main thread does.
+/// Each is the latest of its kind, so no request can fill a queue, and a
+/// close is never lost.
+#[derive(Debug, Default)]
+pub struct WindowAsked {
+    /// The size that it asked for, as `GuiSize::pack_to_u64`, or 0.
+    pub size: AtomicU64,
+    /// [`SHOW`] or [`HIDE`], whichever came last, or 0.
+    pub visible: AtomicU8,
+    /// Whether it can resize, or how, may have changed.
+    pub hints: AtomicBool,
+    /// [`HIDDEN`] if it closed its window, or [`DESTROYED`] if it destroyed
+    /// it too, which wins.
+    pub closed: AtomicU8,
+}
+
+pub const SHOW: u8 = 1;
+pub const HIDE: u8 = 2;
+pub const HIDDEN: u8 = 1;
+pub const DESTROYED: u8 = 2;
+
+impl WindowAsked {
+    /// Forgets what was asked of a window before the next one.
+    pub fn clear(&self) {
+        self.size.store(0, Ordering::Release);
+        self.visible.store(0, Ordering::Release);
+        self.hints.store(false, Ordering::Release);
+        self.closed.store(0, Ordering::Release);
+    }
 }
 
 impl Asked {
@@ -70,6 +105,7 @@ impl Asked {
             ports_changed: AtomicBool::new(false),
             parameters_changed: AtomicBool::new(false),
             state_changed: AtomicBool::new(false),
+            window: WindowAsked::default(),
         })
     }
 
@@ -113,6 +149,42 @@ impl SharedHandler<'_> for Shared {
 impl HostParamsImplShared for Shared {
     fn request_flush(&self) {
         self.0.set(&self.0.flush);
+    }
+}
+
+/// CLAP lets a plugin ask these on any thread, also inside another call, so
+/// each is kept for the main thread, which does it after the call.
+impl HostGuiImpl for Shared {
+    fn resize_hints_changed(&self) {
+        self.0.set(&self.0.window.hints);
+    }
+
+    fn request_resize(&self, size: GuiSize) -> Result<(), HostError> {
+        let size = window::asked(size).ok_or(HostError::Message("the size is not valid"))?;
+        self.0
+            .window
+            .size
+            .store(size.pack_to_u64(), Ordering::Release);
+        self.0.wake_main();
+        Ok(())
+    }
+
+    fn request_show(&self) -> Result<(), HostError> {
+        self.0.window.visible.store(SHOW, Ordering::Release);
+        self.0.wake_main();
+        Ok(())
+    }
+
+    fn request_hide(&self) -> Result<(), HostError> {
+        self.0.window.visible.store(HIDE, Ordering::Release);
+        self.0.wake_main();
+        Ok(())
+    }
+
+    fn closed(&self, was_destroyed: bool) {
+        let closed = if was_destroyed { DESTROYED } else { HIDDEN };
+        self.0.window.closed.fetch_max(closed, Ordering::AcqRel);
+        self.0.wake_main();
     }
 }
 
@@ -267,6 +339,7 @@ impl HostHandlers for Callbacks {
     fn declare_extensions(builder: &mut HostExtensions<Self>, _shared: &Shared) {
         builder
             .register::<HostAudioPorts>()
+            .register::<HostGui>()
             .register::<HostLatency>()
             .register::<HostNotePorts>()
             .register::<HostParams>()
@@ -340,7 +413,7 @@ mod tests {
     use super::*;
 
     fn woken(sleeper: &Sleeper) -> bool {
-        let found = files::poll(sleeper.as_fd(), &[], Some(Duration::ZERO)).unwrap();
+        let found = files::poll(sleeper.as_fd(), None, &[], Some(Duration::ZERO)).unwrap();
         found.woken && sleeper.sleep().unwrap()
     }
 

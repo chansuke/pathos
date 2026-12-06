@@ -202,7 +202,10 @@ impl Test {
             assert!(!deadline.has_passed(), "the audio thread did not answer");
             // The audio thread wakes the main thread once it has answered.
             let limit = Some(Duration::from_millis(100));
-            if files::poll(self.main.as_fd(), &[], limit).unwrap().woken {
+            if files::poll(self.main.as_fd(), None, &[], limit)
+                .unwrap()
+                .woken
+            {
                 self.main.sleep().unwrap();
             }
         }

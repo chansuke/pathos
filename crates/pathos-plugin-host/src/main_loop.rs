@@ -10,7 +10,7 @@
 mod run_loop;
 
 use std::io;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::time::{Duration, Instant};
 
 use pathos_plugin_ipc::wait::{Sleeper, Waker, pipe};
@@ -43,17 +43,23 @@ impl MainLoop {
         Ok((main_loop, waker))
     }
 
-    /// Waits until the loop is woken, one of the files in `watching` has an
-    /// event, or `limit` passes, and returns those with an event. It takes
-    /// the bytes of a wake-up before it returns, so the work to look for
-    /// after it includes all that came before the bytes.
-    pub fn wait(&mut self, watching: &Watching, limit: Option<Duration>) -> io::Result<Found> {
+    /// Waits until the loop is woken, one of the files in `watching` or the
+    /// display of the plugin's `window` has an event, or `limit` passes, and
+    /// returns the files with an event. It takes the bytes of a wake-up
+    /// before it returns, so the work to look for after it includes all that
+    /// came before the bytes. Only Linux has a display to wait for.
+    pub fn wait(
+        &mut self,
+        watching: &Watching,
+        window: Option<BorrowedFd<'_>>,
+        limit: Option<Duration>,
+    ) -> io::Result<Found> {
         #[cfg(target_os = "macos")]
         let limit = {
             self.run_loop.wait(watching, limit);
             Some(Duration::ZERO)
         };
-        let found = files::poll(self.sleeper.as_fd(), &watching.list, limit)?;
+        let found = files::poll(self.sleeper.as_fd(), window, &watching.list, limit)?;
         if found.woken && !self.sleeper.sleep()? {
             return Err(io::Error::other("every waker of the main thread is closed"));
         }
@@ -97,17 +103,17 @@ mod tests {
     fn a_wake_up_ends_the_wait_and_its_bytes_are_taken() {
         let (mut main_loop, waker) = MainLoop::new().unwrap();
         let none = Watching::default();
-        let found = main_loop.wait(&none, Some(Duration::ZERO)).unwrap();
+        let found = main_loop.wait(&none, None, Some(Duration::ZERO)).unwrap();
         assert!(!found.woken);
         for _ in 0..3 {
             waker.wake();
         }
-        let found = main_loop.wait(&none, None).unwrap();
+        let found = main_loop.wait(&none, None, None).unwrap();
         assert!(found.woken);
-        let found = main_loop.wait(&none, Some(Duration::ZERO)).unwrap();
+        let found = main_loop.wait(&none, None, Some(Duration::ZERO)).unwrap();
         assert!(!found.woken, "the bytes were taken");
         let wakes = thread::spawn(move || waker.wake());
-        assert!(main_loop.wait(&none, None).unwrap().woken);
+        assert!(main_loop.wait(&none, None, None).unwrap().woken);
         wakes.join().unwrap();
     }
 
@@ -116,7 +122,9 @@ mod tests {
         let (mut main_loop, _waker) = MainLoop::new().unwrap();
         let start = now();
         let limit = Duration::from_millis(30);
-        let found = main_loop.wait(&Watching::default(), Some(limit)).unwrap();
+        let found = main_loop
+            .wait(&Watching::default(), None, Some(limit))
+            .unwrap();
         assert!(!found.woken);
         assert!(start.elapsed() >= limit);
     }
@@ -134,10 +142,12 @@ mod tests {
         let fd = reader.as_raw_fd();
         assert!(files.register(fd, FdFlags::READ, true));
         let watching = files.watching().clone();
-        let found = main_loop.wait(&watching, Some(Duration::ZERO)).unwrap();
+        let found = main_loop
+            .wait(&watching, None, Some(Duration::ZERO))
+            .unwrap();
         assert!(found.ready.is_empty());
         let writes = thread::spawn(move || writer.write_all(&[1]).unwrap());
-        let found = main_loop.wait(&watching, None).unwrap();
+        let found = main_loop.wait(&watching, None, None).unwrap();
         assert_eq!(found.ready.len(), 1);
         assert_eq!(found.ready[0].0.fd, fd);
         writes.join().unwrap();

@@ -153,11 +153,13 @@ pub struct Found {
     pub ready: Vec<(Watched, libc::c_short)>,
 }
 
-/// Waits until `wake` has bytes or closes, or one of `watched` has an event,
-/// or `limit` passes. `None` waits without a limit. A signal ends the wait
-/// early, with nothing found.
+/// Waits until `wake` has bytes or closes, `display` has bytes, one of
+/// `watched` has an event, or `limit` passes. `None` waits without a limit.
+/// A signal ends the wait early, with nothing found. The host reads the
+/// display after each wait anyway, so what it found there is not returned.
 pub fn poll(
     wake: BorrowedFd<'_>,
+    display: Option<BorrowedFd<'_>>,
     watched: &[Watched],
     limit: Option<Duration>,
 ) -> io::Result<Found> {
@@ -166,8 +168,11 @@ pub fn poll(
         events,
         revents: 0,
     };
-    let mut fds = Vec::with_capacity(1 + watched.len());
+    let mut fds = Vec::with_capacity(2 + watched.len());
     fds.push(pollfd(wake.as_raw_fd(), libc::POLLIN));
+    let display = display.map(|display| pollfd(display.as_raw_fd(), libc::POLLIN));
+    fds.extend(display);
+    let first = fds.len();
     fds.extend(watched.iter().map(|w| pollfd(w.fd, interest(w.flags))));
     // Rounded up, so that a timer is due when the wait ends.
     let timeout = limit.map_or(-1, |limit| {
@@ -186,7 +191,7 @@ pub fn poll(
         };
     }
     let woken = fds[0].revents != 0;
-    let found = watched.iter().zip(&fds[1..]);
+    let found = watched.iter().zip(&fds[first..]);
     let ready = found
         .filter(|(_, fd)| fd.revents != 0)
         .map(|(&w, fd)| (w, fd.revents))
@@ -206,7 +211,7 @@ mod tests {
     }
 
     fn now(wake: &PipeReader, watched: &[Watched]) -> Found {
-        poll(wake.as_fd(), watched, Some(Duration::ZERO)).unwrap()
+        poll(wake.as_fd(), None, watched, Some(Duration::ZERO)).unwrap()
     }
 
     /// Above any limit of open numbers.
@@ -362,12 +367,35 @@ mod tests {
         let (wake, waker) = pipe();
         let start = crate::main_loop::now();
         let limit = Duration::from_millis(30);
-        let found = poll(wake.as_fd(), &[], Some(limit)).unwrap();
+        let found = poll(wake.as_fd(), None, &[], Some(limit)).unwrap();
         assert!(!found.woken);
         assert!(start.elapsed() >= limit);
         let wakes = std::thread::spawn(move || (&waker).write_all(&[1]).unwrap());
-        let found = poll(wake.as_fd(), &[], None).unwrap();
+        let found = poll(wake.as_fd(), None, &[], None).unwrap();
         assert!(found.woken);
         wakes.join().unwrap();
+    }
+
+    /// Bytes of the display end the wait, and the files after it are still
+    /// those that are found.
+    #[test]
+    fn bytes_of_the_display_end_a_look() {
+        let (wake, _waker) = pipe();
+        let (display, mut sends) = pipe();
+        let (reader, mut writer) = pipe();
+        let watched = [Watched {
+            fd: reader.as_raw_fd(),
+            flags: READ,
+            generation: 1,
+        }];
+        let look = |limit| poll(wake.as_fd(), Some(display.as_fd()), &watched, limit);
+        assert!(look(Some(Duration::ZERO)).unwrap().ready.is_empty());
+        let wakes = std::thread::spawn(move || sends.write_all(&[1]).unwrap());
+        let found = look(None).unwrap();
+        assert!(!found.woken && found.ready.is_empty());
+        wakes.join().unwrap();
+        writer.write_all(&[1]).unwrap();
+        let found = look(None).unwrap();
+        assert_eq!(found.ready, [(watched[0], libc::POLLIN)]);
     }
 }
