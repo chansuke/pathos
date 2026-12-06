@@ -59,6 +59,13 @@ pub struct TrackState<S = Voices> {
     next: u128,
 }
 
+impl<S> TrackState<S> {
+    /// The state of the device, such as the events that a list took.
+    pub fn instrument(&self) -> &S {
+        &self.instrument
+    }
+}
+
 impl<D: Device> Track<D> {
     /// A reset state, with all the memory that rendering the track needs.
     pub fn new_state(&self) -> TrackState<D::State> {
@@ -172,48 +179,19 @@ impl Note {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::live::EventList;
 
-    /// A device that records each event with its frame, counted from its last
-    /// reset.
-    struct Recorder;
+    // A track lists for a plugin what it sends to an instrument, so these
+    // rules hold for both. The list counts frames from its last reset.
 
-    #[derive(Default)]
-    struct Recorded {
-        frame: usize,
-        events: Vec<(usize, DeviceEvent)>,
-    }
-
-    impl Device for Recorder {
-        type State = Recorded;
-
-        fn new_state(&self) -> Recorded {
-            Recorded::default()
-        }
-
-        fn reset(&self, state: &mut Recorded) {
-            *state = Recorded::default();
-        }
-
-        fn process(
-            &self,
-            state: &mut Recorded,
-            events: impl Iterator<Item = DeviceEvent>,
-            out: &mut [Frame],
-        ) {
-            let frame = state.frame;
-            state.events.extend(events.map(|event| (frame, event)));
-            state.frame += out.len();
-        }
-    }
-
-    fn track() -> Track<Recorder> {
+    fn track() -> Track<EventList> {
         track_of(&[(0, 100, 60), (100, 250, 60), (100, 900, 64), (400, 500, 60)])
     }
 
     /// A track with notes of `on`, `off` and `pitch`.
-    fn track_of(notes: &[(u128, u128, u8)]) -> Track<Recorder> {
+    fn track_of(notes: &[(u128, u128, u8)]) -> Track<EventList> {
         Track {
-            instrument: Recorder,
+            instrument: EventList,
             notes: notes
                 .iter()
                 .map(|&(on, off, pitch)| Note {

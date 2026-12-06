@@ -23,11 +23,14 @@ use pathos_dsp::{Tone, Triangle};
 pub use crate::audio::{
     Assets, Audio, AudioCache, AudioError, AudioProblem, Samples, at_rate, find,
 };
+use crate::live::every_track_heard;
+pub use crate::live::{EventList, LISTED_EVENTS, Listed, Live};
 pub use crate::song::{Song, SongClock};
 use crate::track::{Frozen, Note};
 pub use crate::track::{Track, TrackState};
 
 mod audio;
+mod live;
 mod song;
 mod track;
 pub mod wav;
@@ -94,6 +97,8 @@ pub struct Score {
     /// Each track of the project. They are added up in this order, which
     /// fixes the bits of each sample.
     tracks: Vec<Track>,
+    /// The plugin of each track that has one and is not frozen.
+    live: Vec<Option<Live>>,
     /// The frames that playback repeats, if any (ADR 22).
     looped: Option<Range<u64>>,
     /// The project's tempo changes, which place the beats.
@@ -123,6 +128,49 @@ fn gains(track: pathos_core::Track) -> Frame {
     [volume * left, volume * right]
 }
 
+/// The notes of each of `count` tracks in `events`, a schedule of the model,
+/// for the tracks that `plays` picks. The others have none.
+fn notes_of(events: Vec<Event>, count: u64, plays: impl Fn(u64) -> bool) -> Vec<Vec<Note>> {
+    let mut notes = vec![Vec::new(); count as usize];
+    let mut sounding = BTreeMap::new();
+    let picked = |event: &Event| {
+        let (Event::On { track, .. } | Event::Off { track, .. }) = event;
+        plays(*track)
+    };
+    for event in events.into_iter().filter(picked) {
+        match event {
+            Event::On {
+                sample,
+                track,
+                pitch,
+                velocity,
+            } => {
+                let notes = &mut notes[track as usize];
+                sounding.insert((track, pitch), notes.len());
+                notes.push(Note {
+                    on: sample,
+                    off: sample,
+                    pitch,
+                    velocity,
+                });
+            }
+            Event::Off {
+                sample,
+                track,
+                pitch,
+            } => {
+                // Notes of one pitch on one track never overlap, and a
+                // note-on comes before its note-off, so the note is sounding.
+                let index = sounding
+                    .remove(&(track, pitch))
+                    .expect("a note-off follows the note-on of its note");
+                notes[track as usize][index].off = sample;
+            }
+        }
+    }
+    notes
+}
+
 impl Score {
     /// A score with the audio of its frozen tracks from `assets`, converted
     /// to `sample_rate`.
@@ -149,59 +197,41 @@ impl Score {
         // Exactly 1 at volume 1000, which leaves every level as it was before
         // the project had a master volume (ADR 24).
         let master = f32::from(project.master_volume()) / f32::from(UNITY_VOLUME);
-        let mut notes = vec![Vec::new(); project.track_count() as usize];
-        let mut sounding = BTreeMap::new();
+        let count = project.track_count();
+        let rate = sample_rate.get().into();
         // A plugin takes the place of the instrument, also while the track is
         // not frozen.
-        let plays_notes = |event: &Event| {
-            let (Event::On { track, .. } | Event::Off { track, .. }) = event;
-            project.plugin(*track).is_none()
+        let notes = notes_of(project.schedule(rate), count, |track| {
+            project.plugin(track).is_none()
+        });
+        let is_live = |track| {
+            let plugin = project.plugin(track);
+            plugin.is_some_and(|plugin| plugin.freeze.is_none())
         };
-        let events = project.schedule(sample_rate.get().into());
-        for event in events.into_iter().filter(plays_notes) {
-            match event {
-                Event::On {
-                    sample,
-                    track,
-                    pitch,
-                    velocity,
-                } => {
-                    let notes = &mut notes[track as usize];
-                    sounding.insert((track, pitch), notes.len());
-                    notes.push(Note {
-                        on: sample,
-                        off: sample,
-                        pitch,
-                        velocity,
-                    });
-                }
-                Event::Off {
-                    sample,
-                    track,
-                    pitch,
-                } => {
-                    // Notes of one pitch on one track never overlap, and a
-                    // note-on comes before its note-off, so the note is
-                    // sounding.
-                    let index = sounding
-                        .remove(&(track, pitch))
-                        .expect("a note-off follows the note-on of its note");
-                    notes[track as usize][index].off = sample;
-                }
-            }
-        }
-        let tracks = (0..)
-            .zip(notes)
-            .map(|(track, notes)| {
+        let live_notes = notes_of(every_track_heard(project).schedule(rate), count, is_live);
+        let (tracks, live) = (0..)
+            .zip(notes.into_iter().zip(live_notes))
+            .map(|(track, (notes, live_notes))| {
                 let gains = gains(project.track(track).unwrap_or_default());
+                let levels = gains.map(|gain| gain * master);
+                let heard = project.heard(track);
                 let freeze = project.plugin(track).and_then(|plugin| plugin.freeze);
                 let audio = freeze.map(|asset| cache.get(&asset, sample_rate, &mut load));
                 let frozen = audio.transpose()?.map(|audio| Frozen {
                     audio,
-                    levels: gains.map(|gain| gain * master),
-                    heard: project.heard(track),
+                    levels,
+                    heard,
                 });
-                Ok(Track {
+                let live = is_live(track).then_some(Live {
+                    track: Track {
+                        instrument: EventList,
+                        notes: live_notes,
+                        frozen: None,
+                    },
+                    levels,
+                    heard,
+                });
+                let track = Track {
                     instrument: Triangle {
                         rate: sample_rate,
                         gains,
@@ -209,11 +239,13 @@ impl Score {
                     },
                     notes,
                     frozen,
-                })
+                };
+                Ok((track, live))
             })
             .collect::<Result<_, E>>()?;
         Ok(Self {
             tracks,
+            live,
             looped: None,
             tempo: project.tempo_map(),
             rate: sample_rate,
@@ -291,6 +323,12 @@ impl Score {
     /// each with a state that outlives the score (ADR 39).
     pub fn tracks(&self) -> &[Track] {
         &self.tracks
+    }
+
+    /// The plugin of `track` and what it plays, if the track has a plugin
+    /// that is not frozen. The score does not play it.
+    pub fn live(&self, track: usize) -> Option<&Live> {
+        self.live.get(track)?.as_ref()
     }
 
     /// The tracks of [`unfrozen_tracks`], which are silent in the score.

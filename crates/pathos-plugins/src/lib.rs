@@ -12,3 +12,8 @@ pub mod jobs;
 
 pub use pathos_plugin_ipc::app::HostProgram;
 pub use pathos_plugin_ipc::wait::Cancel;
+
+// A list of a live plugin's events holds one more than a block can have, so
+// that a block with too many is known.
+#[cfg(not(loom))]
+const _: () = assert!(pathos_render::LISTED_EVENTS == pathos_plugin_ipc::ring::MAX_EVENTS + 1);
