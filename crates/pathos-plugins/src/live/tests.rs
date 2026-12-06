@@ -14,6 +14,7 @@ fn start(file: &Path) -> LiveStart {
         document: 1,
         track: 3,
         run: 2,
+        number: 1,
         voice: Voice {
             format: PluginFormat::Clap,
             identifier: PluginIdentifier::new("a").unwrap(),

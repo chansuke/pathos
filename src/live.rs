@@ -13,11 +13,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use pathos_assets::AssetFolder;
-use pathos_core::Project;
-use pathos_live::session::{Click, News, NotLoaded, Plan, Session, Status, What};
+use pathos_core::{Command, Project};
+use pathos_live::gesture::Change;
+use pathos_live::session::{Changed, Click, News, NotLoaded, Plan, Session, Status, What};
 use pathos_live::voice::{Sync, Voice};
 use pathos_playback::live::{Format, LiveEnds, LiveReport, LiveState};
-use pathos_plugins::live::{LiveNews, LiveRun, LiveStart, Said};
+use pathos_plugins::live::{Change as HostChange, LiveNews, LiveRun, LiveStart, Said};
 
 /// How long a track says `LATE` after a block of its plugin was late.
 pub const LATE_SHOWN: Duration = Duration::from_secs(2);
@@ -56,6 +57,8 @@ pub struct Live {
     starts: Vec<LiveStart>,
     /// Why the last click on a track started nothing.
     refused: BTreeMap<u64, String>,
+    /// The edits that keep what the plugins changed, which the window takes.
+    edits: Vec<Command>,
     /// The time of the window when it last looked.
     now: Duration,
 }
@@ -168,6 +171,7 @@ impl Live {
         self.queue.clear();
         self.starts.clear();
         self.refused.clear();
+        self.edits.clear();
     }
 
     /// Brings each run to the voice of its track after an edit. A run whose
@@ -272,6 +276,17 @@ impl Live {
                 current
             }
             Said::Done { number } => self.heard(document, track, run, What::Done { number }, now),
+            Said::Changed { number, change } => {
+                let changed = Changed {
+                    document,
+                    track,
+                    run,
+                    number,
+                    change: from_host(change),
+                };
+                self.edits.extend(self.session.changed(changed));
+                false
+            }
             Said::Ended(reason) => self.heard(document, track, run, What::Ended(reason), now),
             Said::Failed(reason) => self.heard(document, track, run, What::Failed(reason), now),
         }
@@ -334,6 +349,12 @@ impl Live {
         true
     }
 
+    /// The edits that keep a clean gesture of a plugin, in order. The window
+    /// applies each at once, before any other edit, and then syncs the runs.
+    pub fn take_edits(&mut self) -> Vec<Command> {
+        std::mem::take(&mut self.edits)
+    }
+
     /// The live states for the next snapshot.
     pub fn ends(&mut self) -> &mut LiveEnds {
         &mut self.ends
@@ -367,6 +388,7 @@ impl Live {
             Status::Retry { .. } => Some("ENDED"),
             Status::Live if frozen => None,
             Status::Live if self.was_late(track) => Some("LATE"),
+            Status::Live if self.session.modified(track) => Some("MODIFIED"),
             Status::Live => Some("LIVE"),
         }
     }
@@ -416,11 +438,14 @@ impl Live {
                 let counted: Vec<_> = counted
                     .map(|(count, name)| format!("{name} {count}"))
                     .collect();
-                if counted.is_empty() {
-                    "Live".to_owned()
-                } else {
-                    format!("Live - blocks {}", counted.join(", "))
+                let mut said = "Live".to_owned();
+                if self.session.modified(track) {
+                    said += " - changed in the plugin, not saved in the project";
                 }
+                if !counted.is_empty() {
+                    said += &format!(" - blocks {}", counted.join(", "));
+                }
+                said
             }
         }
     }
@@ -433,9 +458,9 @@ impl Live {
                 document,
                 track,
                 run,
+                number,
                 voice,
                 file,
-                ..
             } => {
                 let before = self.runs.get(&track).map(|run| run.format);
                 let Some(format) = format.or(before) else {
@@ -459,6 +484,7 @@ impl Live {
                     document,
                     track,
                     run,
+                    number,
                     voice,
                     file,
                     folder: folder.cloned(),
@@ -479,6 +505,16 @@ impl Live {
         }
         self.starts.retain(|start| start.track != track);
         self.ends.remove(track as usize);
+    }
+}
+
+/// A change that a host reported, in the form of the rules.
+fn from_host(change: HostChange) -> Change {
+    match change {
+        HostChange::Begin(id) => Change::Begin(id),
+        HostChange::Value { id, value } => Change::Value { id, value },
+        HostChange::End { id, value } => Change::End { id, value },
+        HostChange::Other => Change::Other,
     }
 }
 
@@ -819,22 +855,38 @@ mod tests {
         assert_eq!(live.label(0, false), Some("LIVE"));
         assert_eq!(live.label(0, true), None);
         assert_eq!(live.describe(0), "Live");
+        let other = LiveNews {
+            document: 0,
+            track: 0,
+            run: 1,
+            said: Said::Changed {
+                number: 1,
+                change: HostChange::Other,
+            },
+        };
+        assert!(!live.hear(other, NOW));
+        assert_eq!(live.take_edits(), []);
+        assert_eq!(live.label(0, false), Some("MODIFIED"));
+        assert_eq!(live.label(0, true), None);
+        let modified = "Live - changed in the plugin, not saved in the project";
+        assert_eq!(live.describe(0), modified);
 
         // The audio thread finds a block late.
         let mut state = LiveState::new(Box::new(Late), FORMAT, report.unwrap());
         let score = Score::new(&project, FORMAT.rate, &Assets::new()).unwrap();
         let mut out = [[0.0; 2]; 512];
         state.pull(score.live(0).unwrap(), &score, 0, 0, 0, &mut out);
-        assert_eq!(live.label(0, false), Some("LIVE"), "it was not counted");
+        assert_eq!(live.label(0, false), Some("MODIFIED"), "it was not counted");
         live.watch(NOW);
         assert_eq!(live.label(0, false), Some("LATE"));
         assert_eq!(live.label(0, true), None);
-        assert_eq!(live.describe(0), "Live - blocks late 1");
+        let late = format!("{modified} - blocks late 1");
+        assert_eq!(live.describe(0), late);
         live.watch(NOW + LATE_SHOWN - Duration::from_millis(1));
         assert_eq!(live.label(0, false), Some("LATE"));
         live.watch(NOW + LATE_SHOWN);
-        assert_eq!(live.label(0, false), Some("LIVE"));
-        assert_eq!(live.describe(0), "Live - blocks late 1");
+        assert_eq!(live.label(0, false), Some("MODIFIED"));
+        assert_eq!(live.describe(0), late);
 
         let later = NOW + Duration::from_secs(10);
         assert!(live.heard(0, 0, 1, What::Restarting, later));

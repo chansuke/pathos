@@ -21,11 +21,14 @@ use pathos_core::{ContentHash, Parameter, PluginFormat, PluginIdentifier};
 use pathos_live::voice::Voice;
 use pathos_plugin_ipc::app::{CHECK_EVERY, Playback};
 use pathos_plugin_ipc::block::{Event, EventKind, Frame};
+use pathos_plugin_ipc::message::Change;
 use pathos_plugin_ipc::ring::{Played, Taken};
 use pathos_plugin_ipc::wait::Deadline;
 use pathos_plugins::live::{LiveNews, LiveRun, LiveStart, Said};
+use pathos_test_plugin::ports::NO_STATE;
 use pathos_test_plugin::{
-    FAULT, FAULT_CRASH, FAULT_HANG, GAIN, HANG, HANG_IN_ACTIVATION, ID, LATENCY, sample,
+    FAULT, FAULT_CRASH, FAULT_HANG, GAIN, GESTURE, GESTURE_CLEAN, GESTURE_GAIN, HANG,
+    HANG_IN_ACTIVATION, ID, LATENCY, sample,
 };
 
 use crate::watched::Watched;
@@ -84,6 +87,17 @@ impl Live {
         state: Option<ContentHash>,
         values: &[(u32, f64)],
     ) -> (LiveRun, Receiver<LiveNews>) {
+        self.start_plugin(ID, state, values)
+    }
+
+    /// The same with the plugin `id` of the file, whose settings are number
+    /// 1.
+    fn start_plugin(
+        &mut self,
+        id: &str,
+        state: Option<ContentHash>,
+        values: &[(u32, f64)],
+    ) -> (LiveRun, Receiver<LiveNews>) {
         self.runs += 1;
         let parameters = values.iter().map(|&(id, value)| Parameter {
             id,
@@ -93,9 +107,10 @@ impl Live {
             document: 1,
             track: 0,
             run: self.runs,
+            number: 1,
             voice: Voice {
                 format: PluginFormat::Clap,
-                identifier: PluginIdentifier::new(ID).unwrap(),
+                identifier: PluginIdentifier::new(id).unwrap(),
                 state,
                 parameters: parameters.collect(),
             },
@@ -139,6 +154,7 @@ fn describe(said: &Said) -> String {
         Said::Restarting => "restarting".to_owned(),
         Said::Restarted { latency } => format!("restarted with latency {latency}"),
         Said::Done { number } => format!("done with {number}"),
+        Said::Changed { number, change } => format!("changed on {number}: {change:?}"),
         Said::Ended(reason) => format!("ended: {reason}"),
         Said::Failed(reason) => format!("failed: {reason}"),
     }
@@ -366,6 +382,76 @@ fn a_restart_is_said_with_its_latency() {
     // signals that a look said nothing, so this waits for a few of them.
     let again = news.recv_timeout(CHECK_EVERY * 3);
     assert!(again.is_err(), "{}", describe(&again.unwrap().said));
+    drop(run);
+    ended(&news);
+    drop(playback);
+    live.close();
+}
+
+/// The next `count` changes that the run says, each with the settings that
+/// the plugin had.
+fn changes(news: &Receiver<LiveNews>, run: u64, count: usize) -> Vec<(u64, Change)> {
+    let each = (0..count).map(|_| match said(news, run) {
+        Said::Changed { number, change } => (number, change),
+        other => panic!("not a change: {}", describe(&other)),
+    });
+    each.collect()
+}
+
+/// A gesture on the gain, as the run says it under the settings `number`.
+fn clean(number: u64) -> Vec<(u64, Change)> {
+    let gain = GESTURE_GAIN;
+    let changes = [
+        Change::Begin(GAIN),
+        Change::Value {
+            id: GAIN,
+            value: gain,
+        },
+        Change::End {
+            id: GAIN,
+            value: gain,
+        },
+    ];
+    changes.into_iter().map(|it| (number, it)).collect()
+}
+
+/// A run says each gesture of its plugin with the settings that the plugin
+/// had: one before its first block, one in a block, and one before a group
+/// of values, which is said before the group is done.
+#[test]
+fn a_run_says_each_change_with_the_settings_that_the_plugin_had() {
+    let mut live = Live::new("gestures");
+    let (run, news) = live.start(None, &[(GESTURE, GESTURE_CLEAN)]);
+    let (mut playback, _) = ready(&news, 1);
+    assert_eq!(changes(&news, 1, 3), clean(1));
+    exchange(&mut playback, &[set(GESTURE, GESTURE_CLEAN)]);
+    assert_eq!(changes(&news, 1, 3), clean(1));
+    run.set(2, vec![(GESTURE, GESTURE_CLEAN)]);
+    assert_eq!(changes(&news, 1, 3), clean(1));
+    let done = said(&news, 1);
+    assert!(
+        matches!(done, Said::Done { number: 2 }),
+        "{}",
+        describe(&done)
+    );
+    assert!(playback.wait_until_ready(soon()).unwrap());
+    exchange(&mut playback, &[set(GESTURE, GESTURE_CLEAN)]);
+    assert_eq!(changes(&news, 1, 3), clean(2));
+    drop(run);
+    ended(&news);
+    drop(playback);
+    live.close();
+}
+
+/// No value of a plugin without the state extension may be kept, so each
+/// change of its gesture is another change.
+#[test]
+fn a_gesture_of_a_plugin_without_state_is_said_as_other_changes() {
+    let mut live = Live::new("no-state");
+    let (run, news) = live.start_plugin(NO_STATE, None, &[]);
+    let (mut playback, _) = ready(&news, 1);
+    exchange(&mut playback, &[set(GESTURE, GESTURE_CLEAN)]);
+    assert_eq!(changes(&news, 1, 3), [(1, Change::Other); 3]);
     drop(run);
     ended(&news);
     drop(playback);

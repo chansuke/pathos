@@ -554,10 +554,17 @@ impl Controller {
         self.load_found();
     }
 
-    /// Takes what a live run says at `now`. Returns whether playback
-    /// changes.
+    /// Takes what a live run says at `now`. A clean gesture of its plugin
+    /// becomes an edit of the project, as one of the user's would: it is one
+    /// step of undo and clears the redo. Returns whether playback changes.
     pub fn hear_live(&mut self, news: LiveNews, now: Duration) -> bool {
-        let changed = self.live.hear(news, now);
+        let mut changed = self.live.hear(news, now);
+        for command in self.live.take_edits() {
+            if self.editor.edit(Edit::Apply(command)) {
+                self.edited();
+                changed = true;
+            }
+        }
         self.load_found();
         changed
     }
@@ -2154,6 +2161,55 @@ mod tests {
         assert!(controller.take_live_starts().is_empty());
         let live = pathos_live::session::Status::Live;
         assert_eq!(controller.live_status(0).0, live);
+    }
+
+    /// A clean gesture of a live plugin becomes one edit of the project,
+    /// which is not sent back to the plugin and which an undo takes back.
+    /// Any other change of the plugin makes its track say `MODIFIED`.
+    #[test]
+    fn a_clean_gesture_of_a_live_plugin_is_one_edit() {
+        use pathos_plugins::live::Change;
+
+        let scratch = Scratch::new("gesture");
+        let mut controller = with_panel(&scratch, &TWO_PLUGINS);
+        let start = loaded(&mut controller);
+        let end = |format, report| LiveState::new(Box::new(NoHost), format, report);
+        let (document, run, number) = (start.document, start.run, start.number);
+        assert!(controller.live.ready(document, 0, run, 0, NOW, end));
+        let say = |change| LiveNews {
+            document,
+            track: 0,
+            run,
+            said: Said::Changed { number, change },
+        };
+        assert!(!controller.hear_live(say(Change::Begin(3)), NOW));
+        let value = Change::Value { id: 3, value: 0.5 };
+        assert!(!controller.hear_live(say(value), NOW));
+        let parameters = |controller: &Controller| {
+            let voice = Voice::of(controller.editor.history().present(), 0);
+            voice.unwrap().parameters
+        };
+        assert_eq!(parameters(&controller), []);
+        let end = Change::End { id: 3, value: 0.5 };
+        assert!(controller.hear_live(say(end), NOW));
+        let kept = pathos_core::Parameter {
+            id: 3,
+            value: 0.5_f64.to_bits(),
+        };
+        assert_eq!(parameters(&controller), [kept]);
+        assert!(
+            controller.take_live_starts().is_empty(),
+            "nothing is sent back"
+        );
+        assert_eq!(controller.plugin_label(0), "LIVE");
+
+        assert!(!controller.hear_live(say(Change::Other), NOW));
+        assert_eq!(controller.plugin_label(0), "MODIFIED");
+        let said = "Live - changed in the plugin, not saved in the project";
+        assert_eq!(controller.describe_live(0).0, said);
+
+        assert!(controller.handle(Input::Key(Key::Undo)));
+        assert_eq!(parameters(&controller), []);
     }
 
     /// A link to a host that has ended.

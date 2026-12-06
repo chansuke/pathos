@@ -17,6 +17,7 @@ use pathos_assets::AssetFolder;
 use pathos_folder::load_state;
 use pathos_live::voice::Voice;
 use pathos_plugin_ipc::app::{CHECK_EVERY, Host, HostProgram, Playback, Status};
+pub use pathos_plugin_ipc::message::Change;
 use pathos_plugin_ipc::wait::{Cancel, Deadline, Sleeper, Waker, pipe};
 
 use crate::freeze::{self, FreezeError, Step};
@@ -35,6 +36,8 @@ pub struct LiveStart {
     pub document: u64,
     pub track: u64,
     pub run: u64,
+    /// The number of the settings of `voice`.
+    pub number: u64,
     pub voice: Voice,
     /// The plugin's file, chosen when the user allowed the run.
     pub file: PathBuf,
@@ -63,6 +66,9 @@ pub enum Said {
     Restarted { latency: u32 },
     /// The plugin has every group of values up to that of `number`.
     Done { number: u64 },
+    /// The plugin changed something by itself while it had the settings
+    /// `number`: those of the start, or of the last group that is done.
+    Changed { number: u64, change: Change },
     /// The host ended or stopped answering after the plugin was ready, or
     /// the plugin did not get a group of values, for this reason. This is
     /// not said when the run was dropped.
@@ -127,7 +133,7 @@ impl LiveStart {
         orders: &(Sleeper, mpsc::Receiver<Order>),
         say: impl Fn(LiveNews),
     ) {
-        let (document, track, run) = (self.document, self.track, self.run);
+        let (document, track, run, number) = (self.document, self.track, self.run, self.number);
         let say = |said| {
             say(LiveNews {
                 document,
@@ -139,7 +145,7 @@ impl LiveStart {
         match self.prepare(program, cancel) {
             Ok((mut host, playback, latency)) => {
                 say(Said::Ready { playback, latency });
-                watch(&mut host, orders, say);
+                watch(&mut host, orders, number, say);
             }
             Err(error) => say(Said::Failed(error.to_string())),
         }
@@ -170,10 +176,14 @@ impl LiveStart {
 
 /// Looks at `host` until it ends, and says when the plugin restarts and why
 /// the host ended, unless the run was dropped. It sends the plugin each group
-/// of values that `orders` has, in order, and says when it has it.
+/// of values that `orders` has, in order, and says when it has it. It says
+/// each change that the plugin made by itself with the settings that it had
+/// then, from those of `number` on: the host tells every change before the
+/// answer to the next group.
 fn watch(
     host: &mut Host,
     (sleeper, orders): &(Sleeper, mpsc::Receiver<Order>),
+    mut number: u64,
     say: impl Fn(Said),
 ) {
     let mut restarting = false;
@@ -188,15 +198,27 @@ fn watch(
             say(Said::Restarting);
         }
         restarting = host.is_restarting();
-        if let Some(latency) = host.take_news().restarted {
-            say(Said::Restarted { latency });
-        }
-        for (number, values) in orders.try_iter() {
+        tell(host, number, &say);
+        for (next, values) in orders.try_iter() {
             if let Err(error) = host.set_parameters(&values, Deadline::after(VALUES)) {
                 return say(Said::Ended(error.to_string()));
             }
+            tell(host, number, &say);
+            number = next;
             say(Said::Done { number });
         }
+    }
+}
+
+/// Says what the host reported by itself: a restart, and each change, made
+/// while the plugin had the settings `number`.
+fn tell(host: &mut Host, number: u64, say: &impl Fn(Said)) {
+    let news = host.take_news();
+    if let Some(latency) = news.restarted {
+        say(Said::Restarted { latency });
+    }
+    for change in news.changes {
+        say(Said::Changed { number, change });
     }
 }
 
