@@ -475,10 +475,20 @@ pub struct MainThread<'a> {
 
 impl Drop for MainThread<'_> {
     /// CLAP requires that a host destroys the window before the plugin. A
-    /// host that does not ends with an error.
+    /// host that does not ends with an error, after it has made the file of
+    /// [`window::destroyed_with_window`] in its `HOME`, which a test that
+    /// only sees the process end can look for.
     fn drop(&mut self) {
         if self.windows.gui.borrow().is_some() {
             eprintln!("the plugin was destroyed with its window");
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the test gives the host its HOME, and this is only read as the process ends"
+            )]
+            if let Some(home) = std::env::var_os("HOME") {
+                let file = window::destroyed_with_window(Path::new(&home), std::process::id());
+                let _ = std::fs::write(file, b"");
+            }
             std::process::abort();
         }
     }

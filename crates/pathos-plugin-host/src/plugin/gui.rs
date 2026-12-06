@@ -403,8 +403,9 @@ impl Plugin {
 /// The test plugin in the process of the test, with a floating Wayland
 /// window, which needs no display: the plugin only says that it opens.
 /// `tests/window.rs` opens real X11 windows on a display of its own, and
-/// real Cocoa windows on macOS, which only the main thread of a process may
-/// open, so these run only on Linux.
+/// real Cocoa windows on macOS. Only the main thread of a process may open
+/// those, which a test here is not, so these run only on Linux, and
+/// `tests/window.rs` checks the same through the host on macOS.
 #[cfg(test)]
 #[cfg(target_os = "linux")]
 mod tests {
@@ -446,9 +447,7 @@ mod tests {
         assert!(serve(&mut plugin).is_empty());
     }
 
-    /// The window that these tests open floats on Wayland, which only the
-    /// Linux host opens.
-    #[cfg(target_os = "linux")]
+    /// The window that these tests open floats on Wayland.
     mod wayland {
         use clack_extensions::gui::HostGuiImpl;
         use pathos_test_plugin::window::API_WAYLAND;

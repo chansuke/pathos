@@ -37,7 +37,7 @@ fn soon() -> Deadline {
 /// the X11 `display` and on Wayland if they are given. It never gets the
 /// test's own environment for them.
 fn load(display: Option<&str>, wayland: bool, mode: u32) -> Host {
-    let home = Path::new(env!("CARGO_TARGET_TMPDIR")).join("home");
+    let home = home();
     std::fs::create_dir_all(&home).unwrap();
     let program = HostProgram::new(env!("CARGO_BIN_EXE_pathos-plugin-host"))
         .env("HOME", home)
@@ -50,6 +50,41 @@ fn load(display: Option<&str>, wayland: bool, mode: u32) -> Host {
     host.set_parameters(&[(WINDOW, f64::from(mode))], soon())
         .unwrap();
     host
+}
+
+/// The `HOME` of each host.
+fn home() -> PathBuf {
+    Path::new(env!("CARGO_TARGET_TMPDIR")).join("home")
+}
+
+/// A host whose plugin has the window `mode` and has opened it, or `None`
+/// if the host finds no window server, which it says. On Linux it has only
+/// Wayland, so the window floats there without a display; on macOS it is
+/// the system's.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn opened(mode: u32) -> Option<Host> {
+    let mut host = load(None, cfg!(target_os = "linux"), mode);
+    match host.open_window(TITLE, soon()) {
+        Ok(()) => Some(host),
+        Err(HostError::Refused(reason)) if reason.contains("no window server") => {
+            eprintln!("skipped: the host cannot open a window here: {reason}");
+            host.shut_down(soon());
+            None
+        }
+        Err(error) => panic!("the window did not open: {error:?}"),
+    }
+}
+
+/// Makes the plugin act as `WINDOW_ACT` says, and waits until it says that
+/// the host has had a round since. Returns the news after the act.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn act(host: &mut Host, act: f64) -> pathos_plugin_ipc::app::News {
+    use pathos_plugin_ipc::message::Change;
+    use pathos_test_plugin::WINDOW_ACT;
+
+    host.set_parameters(&[(WINDOW_ACT, act)], soon()).unwrap();
+    let _before = host.take_news();
+    wait_for(host, |news| news.changes.contains(&Change::Other))
 }
 
 fn value(host: &mut Host, id: u32) -> f64 {
@@ -132,6 +167,58 @@ fn wayland_alone_gets_a_floating_window() {
     let mut host = load(None, true, WINDOW_FLOATING_ONLY);
     host.open_window(TITLE, soon()).unwrap();
     assert_eq!(value(&mut host, WINDOW_API), API_WAYLAND);
+    assert_eq!(value(&mut host, MISTAKES), 0.0);
+    host.shut_down(soon());
+}
+
+/// CLAP requires that the window is destroyed before its plugin, also when
+/// the host shuts down with it open; the test plugin otherwise leaves a file
+/// and ends the process. This is the window of the system on macOS, and one
+/// that floats on Wayland on Linux.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_window_is_destroyed_before_its_plugin() {
+    use pathos_test_plugin::window::{WINDOW_FLOATING_ONLY, destroyed_with_window};
+
+    for mode in [0, WINDOW_FLOATING_ONLY] {
+        let Some(mut host) = opened(mode) else {
+            return;
+        };
+        let pid = host.process_id().unwrap();
+        host.shut_down(soon());
+        let file = destroyed_with_window(&home(), pid);
+        assert!(!file.exists(), "{mode}: the plugin went first");
+    }
+}
+
+/// What the plugin says of its window, from another thread, is done after
+/// its call: a window that it closed is told once, and one that it destroyed
+/// is destroyed once, whatever it said after. A size that is not valid is
+/// refused, and nothing asked of an old window is done to a new one.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn what_the_plugin_says_of_its_window_is_done_once_after_its_call() {
+    use pathos_test_plugin::window::{ACT_ASK, ACT_CLOSED, ACT_DESTROYED, ACT_SYNC};
+    use pathos_test_plugin::{WINDOW_DESTROYS, WINDOW_SHOWN};
+
+    let Some(mut host) = opened(0) else {
+        return;
+    };
+    assert!(act(&mut host, ACT_CLOSED).window_closed);
+    assert!(!act(&mut host, ACT_SYNC).window_closed, "told once");
+    host.open_window(TITLE, soon()).unwrap();
+    assert_eq!(value(&mut host, WINDOW_SHOWN), 1.0);
+
+    assert!(act(&mut host, ACT_DESTROYED).window_closed);
+    assert_eq!(value(&mut host, WINDOW_DESTROYS), 1.0);
+    assert!(!act(&mut host, ACT_DESTROYED).window_closed, "none is left");
+    host.close_window(soon()).unwrap();
+    assert_eq!(value(&mut host, WINDOW_DESTROYS), 1.0);
+
+    act(&mut host, ACT_ASK);
+    host.open_window(TITLE, soon()).unwrap();
+    assert!(!act(&mut host, ACT_SYNC).window_closed);
+    assert_eq!(value(&mut host, WINDOW_SHOWN), 1.0, "not hidden");
     assert_eq!(value(&mut host, MISTAKES), 0.0);
     host.shut_down(soon());
 }
@@ -621,30 +708,6 @@ mod cocoa {
 
     fn around(host: &mut Host) -> u32 {
         value(host, WINDOW_AROUND) as u32
-    }
-
-    /// A host whose plugin has the window `mode` and has opened it, or
-    /// `None` if the host finds no window server, which it says.
-    fn opened(mode: u32) -> Option<Host> {
-        let mut host = load(None, false, mode);
-        match host.open_window(TITLE, soon()) {
-            Ok(()) => Some(host),
-            Err(HostError::Refused(reason)) if reason.contains("no window server") => {
-                eprintln!("skipped: the host cannot open a window here: {reason}");
-                host.shut_down(soon());
-                None
-            }
-            Err(error) => panic!("the window did not open: {error:?}"),
-        }
-    }
-
-    /// Makes the plugin act on its window as a user would, and waits until
-    /// it says that the host has had a round since. Returns the news after
-    /// the act.
-    fn act(host: &mut Host, act: f64) -> News {
-        host.set_parameters(&[(WINDOW_ACT, act)], soon()).unwrap();
-        let _before = host.take_news();
-        wait_for(host, |news| news.changes.contains(&Change::Other))
     }
 
     /// The plugin's view is in a window of the host, with the title, the

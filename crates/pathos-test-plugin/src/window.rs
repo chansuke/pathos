@@ -75,13 +75,31 @@ pub const AROUND_RESIZABLE: u32 = 1 << 3;
 pub const AROUND_HOLDS: u32 = 1 << 4;
 pub const AROUND_ALL: u32 = (1 << 5) - 1;
 
-/// Values of [`WINDOW_ACT`](crate::WINDOW_ACT): click the close button of
-/// the window, press Escape in it, click in the plugin's view with the left
-/// button, or do nothing but say that the host has had a round since.
+/// Values of [`WINDOW_ACT`](crate::WINDOW_ACT): on macOS, click the close
+/// button of the window, press Escape in it, or click in the plugin's view
+/// with the left button. On any system, do nothing but say that the host has
+/// had a round since.
 pub const ACT_CLOSE: f64 = 1.0;
 pub const ACT_ESCAPE: f64 = 2.0;
 pub const ACT_CLICK: f64 = 3.0;
 pub const ACT_SYNC: f64 = 4.0;
+/// On any system, as the plugin's own window would, say from another thread
+/// that it closed; or that it closed and was destroyed, and then that it
+/// closed. A host must destroy it once, and tell the app once.
+pub const ACT_CLOSED: f64 = 5.0;
+pub const ACT_DESTROYED: f64 = 6.0;
+/// On any system, ask the host for sizes that it must refuse, which is a
+/// mistake if it takes one, and then for a valid size and, from another
+/// thread, to hide the window. None of it is for a window opened later.
+pub const ACT_ASK: f64 = 7.0;
+/// A side over the largest that a host takes (ADR 41).
+const TOO_LARGE: u32 = 16_385;
+
+/// The file that the plugin of the process `pid` makes in `home` before it
+/// ends the process, if the host destroyed it while its window was there.
+pub fn destroyed_with_window(home: &std::path::Path, pid: u32) -> std::path::PathBuf {
+    home.join(format!("pathos-test-plugin-destroyed-with-window-{pid}"))
+}
 
 /// The size that the window starts with.
 pub const START: GuiSize = GuiSize {
@@ -205,13 +223,46 @@ impl MainThread<'_> {
         }
     }
 
-    /// Acts on the window that holds the view as [`WINDOW_ACT`] asks, as a
-    /// user would. Only macOS has acts; elsewhere the plugin only says that
-    /// it acted.
+    /// Acts as [`WINDOW_ACT`] asks: as the plugin's window would towards the
+    /// host, or, on macOS, as a user would on the window that holds the
+    /// view. Elsewhere a user's act only says that the plugin acted.
     ///
     /// [`WINDOW_ACT`]: crate::WINDOW_ACT
     pub fn act(&self, act: f64) {
         self.check_thread();
+        let host = self.host.shared();
+        let gui = host.get_extension::<HostGui>();
+        match (act, gui) {
+            (ACT_SYNC, _) => return,
+            (ACT_CLOSED | ACT_DESTROYED, Some(gui)) => {
+                std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        if act == ACT_DESTROYED {
+                            gui.closed(&host, true);
+                        }
+                        gui.closed(&host, false);
+                    });
+                });
+                return;
+            }
+            (ACT_ASK, Some(gui)) => {
+                let taken = gui.request_resize(&host, 0, 10).is_ok()
+                    || gui.request_resize(&host, 10, TOO_LARGE).is_ok();
+                if taken {
+                    self.window_mistake();
+                }
+                let _ = gui.request_resize(&host, 10, 20);
+                std::thread::scope(|scope| {
+                    scope.spawn(|| gui.request_hide(&host).is_ok());
+                });
+                return;
+            }
+            (ACT_CLOSED | ACT_DESTROYED | ACT_ASK, None) => {
+                self.window_mistake();
+                return;
+            }
+            _ => {}
+        }
         #[cfg(target_os = "macos")]
         {
             let around = self.windows.around.borrow();
@@ -728,8 +779,8 @@ pub mod cocoa {
     use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
     use super::{
-        ACT_CLICK, ACT_CLOSE, ACT_ESCAPE, ACT_SYNC, AROUND_CLOSABLE, AROUND_HOLDS,
-        AROUND_RESIZABLE, AROUND_SHOWN, AROUND_TITLED, TITLE,
+        ACT_CLICK, ACT_CLOSE, ACT_ESCAPE, AROUND_CLOSABLE, AROUND_HOLDS, AROUND_RESIZABLE,
+        AROUND_SHOWN, AROUND_TITLED, TITLE,
     };
 
     /// The key code of Escape.
@@ -943,7 +994,6 @@ pub mod cocoa {
                         app.postEvent_atStart(&event, false);
                     }
                 }
-                ACT_SYNC => {}
                 packed if packed >= 65536.0 => {
                     let width = (packed / 65536.0).floor();
                     window.setContentSize(NSSize::new(width, packed - width * 65536.0));
