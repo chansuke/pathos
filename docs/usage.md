@@ -87,8 +87,8 @@ some, such as from a proposal of an agent, and otherwise its default sound.
 
 ### Live plugins
 
-Playing a plugin live is an early preview too. It plays, and keeps one kind
-of change that the plugin makes by itself, but no window of a plugin opens
+Playing a plugin live is an early preview too. It plays, and keeps what the
+plugin changes by itself in the project, but no window of a plugin opens
 yet.
 
 - `Load` in the panel starts the plugin of the track in a host process of its
@@ -104,8 +104,9 @@ yet.
 - The panel says `Not loaded`, `Waits to load`, `Loading`, `Live`,
   `Restarting`, `Plugin ended - starts again in 5 s` or `Failed`, with why it
   ended, and counts the blocks of audio that came late or failed. The control
-  beside the name of the track says `LOADING`, `LIVE`, `MODIFIED`, `LATE` for
-  two seconds after a late block, `RESTARTING`, `ENDED` or `FAILED`. A frozen
+  beside the name of the track says `LOADING`, `LIVE`, `MODIFIED`,
+  `CHECKING` while the plugin's state is saved, `LATE` for two seconds after
+  a late block, `RESTARTING`, `ENDED` or `FAILED`. A frozen
   track says `FROZEN`, also while its plugin is live.
 - A plugin is heard one block of audio, at least 512 frames, plus its own
   delay after the notes are sent, so playback waits that long in silence at
@@ -127,14 +128,40 @@ yet.
 - When the plugin reports a gesture that sets one parameter, from its start
   to its end, the project keeps the last value as one edit, which an undo
   takes back. A gesture to the value that the project has already, or one
-  that a newer change of the project overtook, makes no edit. Anything else
-  that the plugin changes by itself, such as two gestures at once, a preset,
-  a value that it does not let a host record, or more changes than the host
-  can hold, is not saved: the track says `MODIFIED` and the panel says
-  `changed in the plugin, not saved in the project` until the plugin starts
-  again with the project's settings. A plugin without CLAP's state extension
-  keeps none of its changes, since CLAP does not let a host restore its
-  values; they are lost when it is unloaded.
+  that a newer change of the project overtook, makes no edit.
+- Anything else that the plugin changes by itself, such as two gestures at
+  once, a preset, a value that it does not let a host record, a gesture that
+  stays open for ten seconds, or more changes than the host can hold, makes
+  the track say `MODIFIED`. Once the plugin has been quiet for a second, at
+  most ten seconds after the change, pathos saves the plugin's state into the
+  project's folder and keeps it as one `set-plugin-state` edit, which an undo
+  takes back. If the state is the one that the plugin had after it last
+  loaded or kept its settings, there is no edit. A plugin that keeps marking
+  its state is checked less often, up to every 30 seconds.
+- Such a check never takes away a redo, and it needs a plugin that saves the
+  same bytes twice for the same settings. Otherwise the panel says why and
+  shows `Keep settings`, which keeps the state, also when that takes the
+  redo away. So does a save that failed, such as before the project was
+  saved for the first time: the panel then says
+  `Save the project to keep these settings`.
+- A save asks each live plugin for its changes, waits up to twelve seconds
+  while the window stays usable, and saves the project again with them. If a
+  change is not kept, the bottom names its track, and closing the window or
+  opening another project still asks first. `Freeze` keeps the plugin's
+  changes first and then freezes the track with them. If they cannot be
+  kept, it does not freeze; `Use project settings` starts the plugin again
+  without its changes and freezes the project's settings. `Unload` of a
+  plugin with changes that the project lacks asks first; a second `Unload`
+  discards them.
+- A plugin does not say whether a change while it gets new settings, such as
+  after an undo, is an echo of them or the user's own. pathos counts it as
+  part of those settings, so such a change is kept only with the next one.
+  pathos cannot know about a change that a plugin makes without reporting
+  it; `Keep settings` keeps those too. A state can sound different on
+  another machine, since a plugin can use other files or random values.
+- A plugin without CLAP's state extension keeps none of its changes, since
+  CLAP does not let a host restore its values; they are lost when it is
+  unloaded.
 - A device that asks for more than 8192 frames at once cannot play a live
   plugin. A plugin that was loaded while the device asked for fewer gets late
   blocks; `Unload` and `Load` it again. pathos does not notice a plugin

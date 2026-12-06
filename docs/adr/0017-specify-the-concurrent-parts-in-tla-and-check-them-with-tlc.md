@@ -129,6 +129,12 @@ Answers to the questions this record left open:
   (19 932 distinct states in a few seconds). `tla/SharedStates.cfg` checks the
   states that the snapshots share (ADR 39) at `Snapshots = 5` and `Tracks = 2`
   (777 469 distinct states in about a minute and a half on four cores).
+  `tla/PluginEdits.cfg` checks the edits that a live plugin's changes make
+  (ADR 41) with two documents and two runs in each (180 238 distinct states
+  in 4 seconds), and `tla/PluginEditsMoreChanges.cfg` with two changes and
+  two edits in one run (2 755 859 distinct states in about a minute). Both
+  bounds at once had found 9.3 million states, with 3.3 million still to
+  look at, after three minutes, when it was stopped.
 
 The first comparison of tla-ts 0.0.10 with TLC 1.7.4, on `SnapshotHandoff`
 with one worker:

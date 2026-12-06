@@ -149,8 +149,37 @@ A gesture is clean if it starts while none is open, has only values of its
 own parameter and ends, all with the same settings. If those are the latest
 that the app sent, the project keeps its last value, or the one at its end,
 as one `set-plugin-parameter`, and the run keeps it too, so it is not sent
-back. Any other change marks the track as modified until the plugin starts
-again with the project's settings; a later step saves its state.
+back. Any other change marks the track as modified, and its state is
+captured once the plugin has been quiet for a second, at most ten seconds
+after the change; a gesture that stays open that long is such a change too.
+
+`tla/PluginEdits.tla` specifies how changes become edits. At its start, a run
+saves the state twice: if the bytes are the same, its saves compare. After
+each group of values the run saves the settled state again, unless the
+plugin reported a change before the group, which a capture must still find.
+A change that the plugin reports while it gets a group counts as settled
+with it, since no plugin says whether it is an echo. A capture saves the
+state and stores it in the project's folder, unless it is the settled one,
+and that state is settled from then on. Each capture has its own number, and
+the window takes only the answer to the capture that it waits for, of its
+document and run, and of the latest settings that it sent; an older answer
+is captured again without a comparison. The window makes one
+`set-plugin-state` of a new state, unless that would take the redo away and
+the user did not ask with `Keep settings`. A change reported while a capture
+waits is captured again. A plugin whose saves do not compare, or that cannot
+save, gets `Keep settings` instead of a check, as does a capture that
+failed. After three checks in a row that found the settled state, the checks
+wait 2, 4, 8, 16 and then 30 seconds.
+
+A save writes the project, asks each live run for its changes, and writes
+it again once they have answered or after twelve seconds; a project that
+was never saved has no folder for a state until then. Closing and opening
+count a change that the project does not have as unsaved. A freeze keeps
+the plugin's changes first and freezes only once they are in the project;
+if they cannot be kept, the user chooses `Keep settings` or
+`Use project settings`, which starts the plugin again without them. A
+state stored before a Save As is not in the new folder, so it makes no edit
+and is offered again.
 
 CLAP says that a host should not save and restore the values of a plugin
 without its state extension. The values of a project would do that, so the
@@ -214,8 +243,8 @@ host as one group, in the order of the edits, and says when the plugin has
 them; a run that cannot set them ends and starts again with the project's
 voice. Until a host can load a state while it plays, a change of the state,
 or one that removes a value, such as the undo of the first value of a
-parameter, starts the run again from the same file. Nothing that changes inside a plugin
-is saved yet, and the window says so. Each block of a live plugin is the
+parameter, starts the run again from the same file, which discards what its
+plugin changed and the project did not keep. Each block of a live plugin is the
 fewest whole callbacks of the audio device that make at least 512 frames, or
 1024 frames while the length of a callback is not known; a device whose
 callback is longer than 8192 frames cannot play one. A callback that is longer
@@ -440,6 +469,17 @@ reported track.
   with the settings that the plugin had, also one before its first block and
   one before a group of values. Generated gestures in all orders find that a
   clean one ends once with its last value and anything inside it is unclear.
+* CI checks `tla/PluginEdits.tla` with TLC, with two documents and two runs
+  in `PluginEdits.cfg` and more changes and edits in one run in
+  `PluginEditsMoreChanges.cfg`: no edit comes from another document, run or
+  settings, one answer makes at most one edit, neither an echo nor a check
+  takes a redo away, a state edit is of the latest settings, a change during
+  a capture is captured again, and once nothing is on its way the plugin has
+  the project's voice or the window offers `Keep settings`. Each of these
+  fails in a deliberately wrong copy. Tests of `pathos-live` check the same
+  rules on the session, and with the real host a run says whether its
+  plugin's saves compare, stores a new state and finds a change from before
+  a group of values.
 * With the real host process, tests cancel a host that hangs at its start and
   one whose plugin hangs as it is loaded, and expect that no process is left.
   They check that a refused parameter leaves the plugin unchanged, that a

@@ -102,6 +102,17 @@ a lint or a CI step now catches the mistake on its own.
   headers name.
 - Basis: ADR 17, ADR 41.
 
+### The edits of a live plugin stay within their specification
+
+- Paths: `crates/pathos-live/src/*`, `crates/pathos-plugins/src/live.rs`, `src/live.rs`, `tla/*`
+- Check: A change to how a live plugin's changes, captures or answers become
+  edits keeps `tla/PluginEdits.tla` in step; run `scripts/verify tla`. Each
+  invariant there must still fail in a deliberately wrong copy, as the pull
+  request that added it showed. The window syncs the runs after each edit,
+  so the session's voice is the project's when an answer comes; an edit path
+  that skips the sync breaks that.
+- Basis: ADR 17, ADR 41.
+
 ### A new input of a plugin joins what the track plays
 
 - Paths: `crates/pathos-plugins/src/freeze/*`, `crates/pathos-plugin-ipc/src/block.rs`, `crates/pathos-plugin-host/src/*`
