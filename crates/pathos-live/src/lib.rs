@@ -5,4 +5,5 @@
 
 pub mod gesture;
 pub mod session;
+pub mod settled;
 pub mod voice;
