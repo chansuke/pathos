@@ -16,8 +16,9 @@
 #                                        folder, the agent interface, the
 #                                        editor, the measurements, the
 #                                        render, the exchange with the plugin
-#                                        host and the plugins changed since
-#                                        the merge-base with REV (ADR 13)
+#                                        host, the plugins and playback
+#                                        changed since the merge-base with
+#                                        REV (ADR 13)
 #   scripts/verify tla                   TLC on each specification in tla/
 #                                        (ADR 17)
 #   scripts/verify kani [--harness NAME] the Kani harnesses of the core, or
@@ -127,8 +128,8 @@ adr_index() {
 
 # Mutates the lines changed since the merge-base with $base in the core, the
 # devices, the assets, the folder, the agent interface, the editor, the
-# measurements, the render, the exchange with the plugin host and the plugins,
-# as the Mutants workflow does for a pull request.
+# measurements, the render, the exchange with the plugin host, the plugins and
+# playback, as the Mutants workflow does for a pull request.
 mutants() {
   local merge_base name paths package changes status=0 tests
   merge_base=$(git merge-base "$base" HEAD) || return
@@ -159,6 +160,7 @@ measure pathos-measure crates/pathos-measure
 render pathos-render crates/pathos-render
 plugin-ipc pathos-plugin-ipc crates/pathos-plugin-ipc
 plugins pathos-plugins crates/pathos-plugins
+playback pathos-playback crates/pathos-playback
 LIST
   return "$status"
 }

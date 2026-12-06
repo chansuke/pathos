@@ -489,6 +489,9 @@ fn a_new_loop_starts_the_blocks_again_only_if_they_went_another_way() {
         // Frame 1400 is heard, and neither loop jumps by frame 2424.
         Step::Loop(Some((0, 1200))),
         Step::Play(2000),
+        // From the end of the loop on, the song runs on.
+        Step::Seek(5000, 2000),
+        Step::Play(3000),
     ];
     assert_eq!(play_steps(512, &steps).unwrap(), (1, 1));
 }

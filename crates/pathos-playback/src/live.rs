@@ -190,24 +190,30 @@ impl LiveState {
         self.lead_in -= lead_in;
         let song = transport(score.song_at(self.next), lead_in == 0);
         let lead_in = lead_in as usize;
-        let mut frame = lead_in;
         // The events of the list that are in the block. The first may stop
         // notes that an edit removed before the block.
         let mut listed = 0;
-        while frame < self.out.len() {
+        // Taking the frames for the list leaves an empty slice, which does
+        // not allocate.
+        let mut scratch = std::mem::take(&mut self.scratch);
+        let mut rest = &mut scratch[lead_in..];
+        while !rest.is_empty() {
+            let frame = self.out.len() - rest.len();
             if frame > 0 {
                 let song = transport(score.song_at(self.next), true);
                 self.push(frame, EventKind::Song(song));
             }
             // A run of frames with one tempo and no jump.
-            let mut count = (self.out.len() - frame) as u64;
+            let mut count = rest.len() as u64;
             if let Some(looped) = looped.as_ref().filter(|looped| self.next < looped.end) {
                 count = count.min(looped.end - self.next);
             }
             if let Some(change) = score.next_tempo(self.next) {
                 count = count.min(change - self.next);
             }
-            let run = &mut self.scratch[..count as usize];
+            debug_assert!(count > 0, "each run takes a frame, so the loop ends");
+            let (run, after) = rest.split_at_mut(count as usize);
+            rest = after;
             live.track.add(&mut self.notes, self.next, run);
             for index in listed..self.notes.instrument().events().len() {
                 let (at, event) = self.notes.instrument().events()[index];
@@ -215,9 +221,9 @@ impl LiveState {
                 self.push(lead_in + at, kind);
             }
             listed = self.notes.instrument().events().len();
-            frame += count as usize;
             self.next = advance(self.next, looped.as_ref(), count);
         }
+        self.scratch = scratch;
         let seek = !self.running;
         self.running = true;
         let played = self
@@ -371,7 +377,7 @@ impl<T> LiveEnds<T> {
             .collect()
     }
 }
-#[cfg(all(test, not(loom)))]
+#[cfg(test)]
 mod tests {
     use std::num::NonZeroU32;
 

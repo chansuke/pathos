@@ -322,6 +322,7 @@ impl Engine {
                         // before it.
                         count = count.min((looped.end - self.position) as usize);
                     }
+                    debug_assert!(count > 0, "each turn takes a frame, so the loop ends");
                     let (block, rest) = out.split_at_mut(count * channels);
                     out = rest;
                     let frames = &mut self.frames[..count];
