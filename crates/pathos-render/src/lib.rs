@@ -24,10 +24,10 @@ pub use crate::audio::{
     Assets, Audio, AudioCache, AudioError, AudioProblem, Samples, at_rate, find,
 };
 use crate::live::every_track_heard;
-pub use crate::live::{EventList, LISTED_EVENTS, Listed, Live};
+pub use crate::live::{EventList, LISTED_EVENTS, Listed, Live, plugin_notes};
 pub use crate::song::{Song, SongClock};
-use crate::track::{Frozen, Note};
-pub use crate::track::{Track, TrackState};
+use crate::track::Frozen;
+pub use crate::track::{Note, Track, TrackState};
 
 mod audio;
 mod live;
@@ -103,6 +103,8 @@ pub struct Score {
     looped: Option<Range<u64>>,
     /// The project's tempo changes, which place the beats.
     tempo: TempoMap,
+    /// Where the song is at each frame, as a plugin hears it.
+    clock: SongClock,
     rate: NonZeroU32,
     /// Whether a click sounds on every beat (ADR 23).
     metronome: bool,
@@ -130,7 +132,11 @@ fn gains(track: pathos_core::Track) -> Frame {
 
 /// The notes of each of `count` tracks in `events`, a schedule of the model,
 /// for the tracks that `plays` picks. The others have none.
-fn notes_of(events: Vec<Event>, count: u64, plays: impl Fn(u64) -> bool) -> Vec<Vec<Note>> {
+pub(crate) fn notes_of(
+    events: Vec<Event>,
+    count: u64,
+    plays: impl Fn(u64) -> bool,
+) -> Vec<Vec<Note>> {
     let mut notes = vec![Vec::new(); count as usize];
     let mut sounding = BTreeMap::new();
     let picked = |event: &Event| {
@@ -248,6 +254,7 @@ impl Score {
             live,
             looped: None,
             tempo: project.tempo_map(),
+            clock: SongClock::new(project, sample_rate),
             rate: sample_rate,
             metronome: false,
             unfrozen: unfrozen_tracks(project),
@@ -273,6 +280,16 @@ impl Score {
             metronome: true,
             ..self
         }
+    }
+
+    /// The song at `frame`, as a plugin hears it.
+    pub fn song_at(&self, frame: u64) -> Song {
+        self.clock.song_at(frame)
+    }
+
+    /// The first frame after `after` at which the tempo changes.
+    pub fn next_tempo(&self, after: u64) -> Option<u64> {
+        self.clock.next_change(after)
     }
 
     fn frame_of(&self, tick: Tick) -> u128 {

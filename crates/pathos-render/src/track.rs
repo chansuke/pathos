@@ -9,12 +9,12 @@ use pathos_dsp::{Device, DeviceEvent, Frame, Triangle, Voices};
 use crate::audio::Audio;
 
 /// A note of a track, which sounds from frame `on` up to `off`.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Note {
-    pub(crate) on: u128,
-    pub(crate) off: u128,
-    pub(crate) pitch: u8,
-    pub(crate) velocity: u8,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Note {
+    pub on: u128,
+    pub off: u128,
+    pub pitch: u8,
+    pub velocity: u8,
 }
 
 /// The audio that a frozen track plays from frame 0 of the song on. A sample

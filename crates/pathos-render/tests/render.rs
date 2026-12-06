@@ -19,7 +19,7 @@ use pathos_core::{
 use pathos_dsp::DeviceEvent;
 use pathos_render::{
     Assets, Audio, AudioCache, AudioError, AudioProblem, FREQUENCIES, Frame, Live, Samples, Score,
-    State, find, unfrozen_tracks,
+    SongClock, State, find, unfrozen_tracks,
 };
 use proptest::prelude::*;
 
@@ -1905,6 +1905,32 @@ fn listed(live: &Live, frames: usize) -> Vec<(usize, DeviceEvent)> {
     live.track.add(&mut state, 0, &mut out);
     assert!(out.iter().all(|frame| *frame == [0.0; 2]));
     state.instrument().events().to_vec()
+}
+
+/// A score tells a plugin the song as a freeze does, at the rate of the
+/// score.
+#[test]
+fn a_score_tells_the_song_at_its_rate() {
+    let mut project = project(&[]);
+    for (tick, us_per_quarter) in [(960, 250_000), (1920, 1_000_000)] {
+        project = with(
+            project,
+            Command::SetTempo {
+                tick,
+                us_per_quarter,
+            },
+        );
+    }
+    let rate = NonZeroU32::new(8_000).unwrap();
+    let score = new_score(&project, rate);
+    let clock = SongClock::new(&project, rate);
+    // Ticks 960 and 1920 are at frames 4000 and 6000.
+    for frame in [0, 3999, 4000, 5000, 6000, 9000] {
+        assert_eq!(score.song_at(frame), clock.song_at(frame), "{frame}");
+    }
+    assert_eq!(score.song_at(5000).beats, 1.5);
+    let next = [0, 4000, 6000].map(|frame| score.next_tempo(frame));
+    assert_eq!(next, [Some(4000), Some(6000), None]);
 }
 
 /// A plugin that is not frozen is heard at the levels of its track and the
