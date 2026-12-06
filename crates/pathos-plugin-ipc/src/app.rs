@@ -35,6 +35,10 @@ pub const PROGRAM: &str = "pathos-plugin-host";
 /// as hung.
 pub const HANG: Duration = Duration::from_secs(2);
 
+/// How often a thread looks at a host while it waits for orders, and how
+/// often a request of playback looks at the blocks while it waits.
+pub const CHECK_EVERY: Duration = Duration::from_millis(100);
+
 /// The most messages that one [`Host::check`] reads.
 const NEWS_AT_ONCE: usize = 64;
 
@@ -363,8 +367,15 @@ impl Host {
                 }
             }
         }
+        self.watch(elapsed);
+        &self.status
+    }
+
+    /// Ends the host if its process has exited, or if it has not done a
+    /// block of playback for [`HANG`].
+    fn watch(&mut self, elapsed: Duration) {
         let Some(run) = &mut self.run else {
-            return &self.status;
+            return;
         };
         let (sent, done) = run.ring.progress();
         if run.process.has_exited().unwrap_or(false) {
@@ -372,7 +383,6 @@ impl Host {
         } else if run.mode == Some(Mode::Playback) && run.watch.hangs(sent, done, elapsed) {
             self.end(Status::Hung);
         }
-        &self.status
     }
 
     /// Waits until `wake` is woken, the host sends something or closes its
@@ -584,19 +594,32 @@ impl Host {
         }
     }
 
-    /// The next message that is not news.
+    /// The next message that is not news. In playback, it looks at the
+    /// blocks every [`CHECK_EVERY`] while it waits, so that a long request
+    /// cannot hide a hang of the audio.
     fn reply(&mut self, deadline: Deadline) -> Result<Reply, HostError> {
         loop {
             let Some(run) = &mut self.run else {
                 return Err(HostError::Ended(self.status.clone()));
             };
-            match run.control.receive(deadline) {
+            let look = match run.mode {
+                Some(Mode::Playback) => deadline.earlier(Deadline::after(CHECK_EVERY)),
+                _ => deadline,
+            };
+            match run.control.receive(look) {
                 Ok(reply) => match self.keep_news(reply) {
                     Some(Reply::Failed(reason)) => return Err(HostError::Refused(reason)),
                     Some(reply) => return Ok(reply),
                     None if deadline.has_passed() => return Err(self.end(Status::Hung)),
                     None => {}
                 },
+                Err(ChannelError::TimedOut) => {
+                    if deadline.has_passed() {
+                        return Err(self.end(Status::Hung));
+                    }
+                    let elapsed = self.clock.lap();
+                    self.watch(elapsed);
+                }
                 Err(error) => return Err(self.channel_failed(error)),
             }
         }
@@ -1337,6 +1360,49 @@ mod tests {
         host.clock = Stopwatch(now().checked_sub(HANG * 5).unwrap());
         let waited = host.wait_and_check(&sleeper, Duration::ZERO).unwrap();
         assert_eq!(waited, (Wake::Limit, &Status::Hung));
+    }
+
+    fn playing_fake() -> (Host, Channel, UnixStream, Ends) {
+        let (mut host, mut control, raw) = fake();
+        control.send(&Reply::Latency(0), soon()).unwrap();
+        let ends = host.activate(48_000, 4, Mode::Playback, soon()).unwrap().0;
+        (host, control, raw, ends)
+    }
+
+    /// A long request, such as a save, must not hide a hang of the audio.
+    #[test]
+    fn a_hang_is_found_while_a_request_of_playback_waits() {
+        let (mut host, _control, _raw, ends) = playing_fake();
+        let mut sender = Sender::new(ends.ring.clone());
+        sender.send(4, &[], None, Before::default()).unwrap();
+        assert_eq!(
+            *host.check(HANG - Duration::from_millis(1)),
+            Status::Running
+        );
+        let deadline = Deadline::after(Duration::from_secs(8));
+        let error = host.save_state(deadline);
+        assert!(
+            matches!(error, Err(HostError::Ended(Status::Hung))),
+            "{error:?}"
+        );
+        assert!(!deadline.has_passed(), "it was found before the deadline");
+    }
+
+    #[test]
+    fn a_request_of_playback_waits_past_its_looks_for_its_answer() {
+        let (mut host, mut control, _raw, _ends) = playing_fake();
+        let answers = std::thread::spawn(move || {
+            let (sleeper, _waker) = pipe().unwrap();
+            let later = Deadline::after(CHECK_EVERY * 3);
+            assert_eq!(
+                wait([(sleeper.as_fd(), PollFlags::IN)], later).unwrap(),
+                None
+            );
+            control.send(&Reply::Latency(5), soon()).unwrap();
+            control
+        });
+        assert_eq!(host.latency(soon()).unwrap(), 5);
+        answers.join().unwrap();
     }
 
     #[test]

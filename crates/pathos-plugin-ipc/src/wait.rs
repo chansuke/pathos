@@ -23,6 +23,11 @@ impl Deadline {
         Self(now() + limit.min(Duration::from_secs(3600)))
     }
 
+    /// The earlier of the two moments.
+    pub(crate) fn earlier(self, other: Self) -> Self {
+        Self(self.0.min(other.0))
+    }
+
     /// Whether the moment has passed. A loop that can go on without a wait
     /// must ask this, since the other process can always have something
     /// ready.
