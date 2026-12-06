@@ -4217,6 +4217,7 @@ dependencies = [
  "cpal",
  "loom",
  "pathos-core",
+ "pathos-plugin-ipc",
  "pathos-render",
  "proptest",
 ]

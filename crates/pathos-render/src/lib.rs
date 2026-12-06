@@ -17,7 +17,7 @@ use pathos_core::{
     AssetRef, CENTER_PAN, Event, MAX_PAN, MAX_TICK, PPQ, Project, TempoMap, Tick, UNITY_VOLUME,
 };
 
-pub use pathos_dsp::{FREQUENCIES, Frame};
+pub use pathos_dsp::{DeviceEvent, FREQUENCIES, Frame};
 use pathos_dsp::{Tone, Triangle};
 
 pub use crate::audio::{

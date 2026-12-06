@@ -35,8 +35,9 @@ pub(crate) struct Frozen {
 /// The notes of a track and the device that plays them, or the audio of a
 /// frozen track. Only [`new_state`](Self::new_state) allocates, so the audio
 /// thread can call the other methods. A later score may render its version of
-/// the track with the same state (ADR 39).
-#[derive(Clone, Debug)]
+/// the track with the same state (ADR 39). The default has no notes, and
+/// makes a state for any track of its device.
+#[derive(Clone, Debug, Default)]
 pub struct Track<D = Triangle> {
     pub(crate) instrument: D,
     /// In the order of their note-ons and then their pitches, which is the
@@ -63,6 +64,11 @@ impl<S> TrackState<S> {
     /// The state of the device, such as the events that a list took.
     pub fn instrument(&self) -> &S {
         &self.instrument
+    }
+
+    /// The state of the device, such as a list to clear after each block.
+    pub fn instrument_mut(&mut self) -> &mut S {
+        &mut self.instrument
     }
 }
 

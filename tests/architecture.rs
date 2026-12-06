@@ -24,7 +24,11 @@ const CRATES: &[(&str, &[&str])] = &[
         &["pathos-assets", "pathos-core", "pathos-render"],
     ),
     ("pathos-measure", &["pathos-core", "pathos-render"]),
-    ("pathos-playback", &["pathos-core", "pathos-render"]),
+    // It plays live plugins through a link, and starts no process.
+    (
+        "pathos-playback",
+        &["pathos-core", "pathos-plugin-ipc", "pathos-render"],
+    ),
     ("pathos-plugin-ipc", &[]),
     ("pathos-plugin-host", &["pathos-plugin-ipc"]),
     // It starts processes, so only the window may use it, and no agent can
