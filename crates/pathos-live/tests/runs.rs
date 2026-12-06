@@ -132,6 +132,13 @@ struct Seen {
     retries: BTreeMap<u64, usize>,
     /// The reasons that runs of a track ended since the user's start.
     errors: BTreeMap<u64, usize>,
+    /// The settings number of the last voice that each track was given,
+    /// and every number that a plan carried with a new voice.
+    numbers: BTreeMap<u64, u64>,
+    used: BTreeSet<u64>,
+    /// The tracks whose voice changed while they had no host, so that their
+    /// next run gets a voice that no plan has carried.
+    changed: BTreeSet<u64>,
 }
 
 impl Seen {
@@ -163,7 +170,25 @@ impl Seen {
         prop_assert_eq!(Some(voice), self.voices.get(track));
         prop_assert_eq!(voice.format, PluginFormat::Clap);
         prop_assert_eq!(started, &file(*track));
-        prop_assert!(*number <= self.last_number);
+        let given = self.numbers.get(track).copied();
+        if !retry || self.changed.remove(track) {
+            prop_assert!(
+                !self.used.contains(number) && given.is_none_or(|given| *number > given),
+                "a new voice of {} has the number {} again",
+                track,
+                number
+            );
+        } else {
+            prop_assert_eq!(
+                Some(*number),
+                given,
+                "a retry of {} with another number",
+                track
+            );
+        }
+        self.used.insert(*number);
+        self.numbers.insert(*track, *number);
+        self.last_number = self.last_number.max(*number);
         if retry {
             let retries = self.retries.entry(*track).or_default();
             *retries += 1;
@@ -220,7 +245,7 @@ fn check(steps: Vec<Step>) -> Result<(), TestCaseError> {
                             unreachable!()
                         };
                         prop_assert!(number > seen.last_number);
-                        seen.last_number = number;
+                        seen.changed.remove(&track);
                         seen.allowed.insert(track);
                         seen.voices.insert(track, voice(now));
                         seen.start(&plan, false)?;
@@ -248,6 +273,7 @@ fn check(steps: Vec<Step>) -> Result<(), TestCaseError> {
             }
             Step::Sync(voices) => {
                 let wants = |track: u64| voices[track as usize].map(voice);
+                let mut sent = BTreeSet::new();
                 for plan in session.sync(wants) {
                     match &plan {
                         Plan::Voice {
@@ -261,6 +287,9 @@ fn check(steps: Vec<Step>) -> Result<(), TestCaseError> {
                             prop_assert_eq!(Some(voice.clone()), wants(*track));
                             prop_assert!(*number > seen.last_number);
                             seen.last_number = *number;
+                            seen.used.insert(*number);
+                            seen.numbers.insert(*track, *number);
+                            prop_assert!(sent.insert(*track), "two voices for {}", track);
                         }
                         Plan::Stop { track, .. } => {
                             let old = &seen.voices[track];
@@ -274,7 +303,19 @@ fn check(steps: Vec<Step>) -> Result<(), TestCaseError> {
                     let kept = seen.allowed.contains(&track)
                         && wants(track).is_some_and(|new| same_plugin(&seen.voices[&track], &new));
                     if kept {
-                        seen.voices.insert(track, wants(track).unwrap());
+                        let new = wants(track).unwrap();
+                        let differs = seen.voices[&track] != new;
+                        if seen.hosts.contains_key(&track) {
+                            prop_assert_eq!(
+                                sent.contains(&track),
+                                differs,
+                                "voice plan of {}",
+                                track
+                            );
+                        } else if differs {
+                            seen.changed.insert(track);
+                        }
+                        seen.voices.insert(track, new);
                     } else {
                         prop_assert!(!seen.hosts.contains_key(&track));
                         seen.allowed.remove(&track);
