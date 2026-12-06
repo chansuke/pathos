@@ -88,10 +88,11 @@ otherwise its default sound.
 
 ### Live plugins
 
-Playing a plugin live is an early preview too. It plays, and keeps what the
-plugin changes by itself in the project, but no window of a plugin opens
-yet. A plugin can use CLAP's timers and file descriptors on its main thread,
-and on macOS its run loop and main queue.
+Playing a plugin live is an early preview too. It plays, opens the plugin's
+own window on Linux, and keeps what the plugin changes, in its window or by
+itself, in the project. On macOS no window of a plugin opens yet. A plugin
+can use CLAP's timers and file descriptors on its main thread, and on macOS
+its run loop and main queue.
 
 - `Load` in the panel starts the plugin of the track in a host process of its
   own, so that the track plays it live. It needs an audio device. If no
@@ -137,6 +138,18 @@ and on macOS its run loop and main queue.
   that the plugin does not let a host set shows `read-only`, and a plugin
   that cannot save its state shows its values but takes no drag. Unload the
   plugin to choose another instrument.
+- `Open window` in the panel of a live plugin shows the plugin's own window.
+  Its host process opens it as a window of its own, named after the plugin
+  and the track, so it does not stay over the window of pathos. On Linux the
+  plugin is embedded in an X11 window, also on a Wayland desktop through
+  XWayland. A plugin that cannot be embedded gets a floating window of its
+  own, on Wayland or on X11; on a Wayland desktop without XWayland, only
+  such a plugin has a window. Some plugins have no window, or none for the
+  display; the panel then says why, and the list of parameters still works.
+  The window's close button, `Esc` in it, and `Close window` in the panel
+  close only the window, not the plugin or its sound. `Unload`, a restart of
+  the plugin and a change that starts it again close it too. A knob turned
+  in the window is kept as any other change of the plugin, below.
 - When the plugin reports a gesture that sets one parameter, from its start
   to its end, the project keeps the last value as one edit, which an undo
   takes back. A gesture to the value that the project has already, or one

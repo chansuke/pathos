@@ -131,6 +131,23 @@ a lint or a CI step now catches the mistake on its own.
   during a modal dialog.
 - Basis: ADR 41.
 
+### A plugin's window is checked without mutants and on real desktops
+
+- Paths: `crates/pathos-plugin-host/src/plugin/gui.rs`, `crates/pathos-plugin-host/src/window.rs`, `crates/pathos-plugin-host/src/x11.rs`, `crates/pathos-test-plugin/src/window.rs`
+- Check: No mutation row covers the host, so break each rule that the change
+  touches in a copy, such as trying a floating window before an embedded
+  one, hiding a window that the plugin destroyed, destroying the plugin
+  before its window, or losing a close that the plugin asked for from
+  another thread, and see `crates/pathos-plugin-host/tests/window.rs` or a
+  unit test of the host fail. Those tests start a virtual X server of their
+  own and never use the desktop's display; keep it so. They cannot show
+  that a real plugin draws, types or scales well, so open a real plugin's
+  window on an X11 desktop, under XWayland and in a Wayland session
+  without XWayland, and check focus, typing, scaling on more than one
+  screen, resizing, the close button, Escape, and that a knob turned in it
+  is kept in the project.
+- Basis: ADR 41.
+
 ### A new input of a plugin joins what the track plays
 
 - Paths: `crates/pathos-plugins/src/freeze/*`, `crates/pathos-plugin-ipc/src/block.rs`, `crates/pathos-plugin-host/src/*`

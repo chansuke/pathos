@@ -100,6 +100,26 @@ names for the events of a GUI and of timers, so what a plugin puts on the
 main queue or into that run loop runs too; it opens no window. There a number
 that is closed while it is registered is found only at the next wake-up.
 
+On Linux the host opens a plugin's own window when the user clicks `Open
+window` for a live plugin, in CLAP's order on the main thread. CLAP's
+Wayland API has floating windows only, and common plugins refuse to float,
+so the host first makes an X11 window of its own, through XWayland on a
+Wayland desktop, and embeds the plugin's window in it. A plugin that cannot
+be embedded gets a floating Wayland window, and then a floating X11 one. A
+window that fails after the plugin created it is destroyed, and no other
+kind is tried; without one, the panel says why and its list of parameters
+still works. The host's window has the plugin's size, at least 100 pixels
+on a side, and takes none over 16,384. A size that the user gives is the
+plugin's to adjust, take or refuse, and one that cannot resize keeps its
+size. The close button and Escape close only the window, and the app hears
+of it. What the plugin asks of its window, from any thread and also inside
+another call, is kept as the latest size, show or hide, and close, and the
+main thread does it after the call; a close is never lost. The window is
+destroyed before its plugin, and goes with the host's process. The app
+sends no window's identifier and does not keep the window over its own.
+What the user changes in the window reaches the project only as any other
+change of the plugin does. macOS opens no plugin window yet.
+
 Every block carries its notes and parameter changes at exact frames:
 
 * In playback, each call of the audio thread sends one block and plays the
@@ -337,9 +357,10 @@ This is an early preview and not ready for real productions. Opening a project
 still checks every freeze of its whole history and converts its audio on the
 thread of the window. Three minutes of frozen audio take 69 MB, also for each
 freeze that was replaced, so a project with many of them takes long to open
-and much space. A change of its own has to solve this. The window shows no
-windows of plugins and no parameters yet, so a plugin plays its state, if the
-project names one, and otherwise its default sound.
+and much space. A change of its own has to solve this. A plugin's own window
+opens only on Linux so far; on macOS its parameters are changed only in the
+panel's list, and a plugin plays its state, if the project names one, and
+otherwise its default sound.
 
 At first, the host takes only instruments: a main output that is stereo or
 mono, and notes in CLAP's form or as MIDI. The main output is the one with
@@ -534,6 +555,18 @@ reported track.
   room for timers, requests, a freeze and playback, and a timer that hangs
   ends the host at the deadline of a request. On macOS, work that the plugin
   puts on the main queue runs on the main thread while the host waits.
+* With the real host process, tests of the plugin's window start a virtual
+  X server of their own and never use the desktop's display. They find that
+  the plugin's window is embedded in one of the host's with the title, its
+  size and a close button; that the close button and Escape close only the
+  window, once; that a size that the user gives is adjusted, taken or
+  refused by the plugin; that what it asks from another thread or inside a
+  call is done after the call; that a plugin that cannot be embedded floats,
+  and one that destroys its floating window is destroyed once; that with
+  only Wayland it floats, and without a display the reason is given; and
+  that a click in the window reaches the app as a gesture or a change, as
+  any change of the plugin does. A unit test finds that the window is
+  destroyed before its plugin.
 * `crates/pathos-plugin-host/tests/no_allocation.rs` covers the audio thread
   while it exchanges blocks with the host.
 * A property test makes random edits and finds that what the app compares
@@ -580,7 +613,9 @@ reported track.
 * The VST3 license: <https://steinbergmedia.github.io/vst3_dev_portal/pages/VST+3+Licensing/VST3+License>
 * The CLAP host library in Rust: <https://github.com/prokopyl/clack>
 * Not yet checked: that REAPER loads CLAP plugins from a converted project on
-  Linux, and that plugin windows open as separate windows under Wayland. A
+  Linux, that a real plugin's window works embedded on an X11 desktop and
+  under XWayland, and that plugin windows open as separate windows under
+  Wayland without XWayland. A
   freeze was made only with the test plugin and with Surge XT from the Nix
   store. Plugins from outside the Nix store, which can need libraries of
   another system, plugins with a license, a signed app and bundles on macOS,
