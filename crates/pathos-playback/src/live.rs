@@ -5,6 +5,7 @@
 //! changes or the loop jumps.
 
 use std::num::NonZeroU32;
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -15,7 +16,7 @@ use pathos_render::{
     DeviceEvent, EventList, LISTED_EVENTS, Listed, Live, Score, Song, Track, TrackState,
 };
 
-use crate::path::advance;
+use crate::path::{advance, same_path};
 
 /// The sample rate of a host and the length of each of its blocks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +62,7 @@ impl LiveReport {
 /// all the memory that it needs, so only [`new`](Self::new) allocates.
 pub struct LiveState {
     link: Box<dyn Link>,
+    rate: NonZeroU32,
     report: Arc<LiveReport>,
     /// The result of the last block, played from `read` on.
     out: Box<[Frame]>,
@@ -77,6 +79,12 @@ pub struct LiveState {
     running: bool,
     /// The frame of the song at which the next block starts.
     next: u64,
+    /// The frames before the song that are still to be sent, in which it
+    /// stands still.
+    lead_in: u64,
+    /// The latency of the plugin and the loop when the last block was made.
+    latency: u32,
+    looped: Option<Range<u64>>,
 }
 
 impl LiveState {
@@ -86,6 +94,7 @@ impl LiveState {
         let silence = || vec![[0.0; 2]; format.block].into_boxed_slice();
         Self {
             link,
+            rate: format.rate,
             report,
             out: silence(),
             read: format.block,
@@ -96,16 +105,53 @@ impl LiveState {
             next_note: 0,
             running: false,
             next: 0,
+            lead_in: 0,
+            latency: 0,
+            looped: None,
         }
     }
 
-    /// Writes the next frames that the plugin of `live` gives to `out`. If
-    /// no blocks run, the plugin is reset and they start at `position`.
-    /// Each block that it needs is made from `score` and sent.
-    pub fn pull(&mut self, live: &Live, score: &Score, position: u64, out: &mut [Frame]) {
+    /// Writes the next frames that the plugin of `live` gives to `out`,
+    /// while the hearing head is at `position` and stays there for `hold`
+    /// more frames. Each block that it needs is made from `score` and sent.
+    ///
+    /// The blocks go early by the [lead](Self::lead), so that each frame of
+    /// the song sounds when the hearing head reaches it. They start again
+    /// if they did not run, if the plugin has another `latency`, or if the
+    /// loop takes another path through the frames that went early: the
+    /// plugin is reset and the result that was due is dropped. Then the
+    /// song stands still before the hold ends, or the first frame that is
+    /// sent is the one heard one lead later. Without a lead, the plugin is
+    /// silent and gets no blocks.
+    pub fn pull(
+        &mut self,
+        live: &Live,
+        score: &Score,
+        latency: u32,
+        position: u64,
+        hold: u64,
+        out: &mut [Frame],
+    ) {
+        let Some(lead) = self.lead(latency) else {
+            self.running = false;
+            out.fill([0.0; 2]);
+            return;
+        };
+        let looped = score.looped_frames();
+        let early = lead + self.out.len() as u64;
+        if latency != self.latency
+            || !same_path(self.looped.as_ref(), looped.as_ref(), position, early)
+        {
+            self.running = false;
+        }
+        self.looped = looped;
         if !self.running {
             live.track.reset(&mut self.notes);
-            self.next = position;
+            self.latency = latency;
+            (self.lead_in, self.next) = match hold.checked_sub(lead) {
+                Some(lead_in) => (lead_in, position),
+                None => (0, advance(position, self.looped.as_ref(), lead - hold)),
+            };
             self.read = self.out.len();
         }
         for frame in out {
@@ -117,12 +163,30 @@ impl LiveState {
         }
     }
 
+    /// Stops the blocks, so that the next [`pull`](Self::pull) starts them
+    /// again.
+    pub fn stop(&mut self) {
+        self.running = false;
+    }
+
+    /// How many frames a block goes before the hearing head: one block, for
+    /// the exchange, and the `latency` of the plugin. There is none if the
+    /// host has ended or the latency is more than a second.
+    pub fn lead(&self, latency: u32) -> Option<u64> {
+        let valid = latency <= self.rate.get() && !self.report.has_ended();
+        valid.then(|| self.out.len() as u64 + u64::from(latency))
+    }
+
     /// Makes the next block, sends it, and takes the result of the one
     /// before.
     fn exchange(&mut self, live: &Live, score: &Score) {
         let looped = score.looped_frames();
-        let song = transport(score.song_at(self.next), true);
-        let mut frame = 0;
+        // Before the song starts, the plugin hears it stand still there.
+        let lead_in = self.lead_in.min(self.out.len() as u64);
+        self.lead_in -= lead_in;
+        let song = transport(score.song_at(self.next), lead_in == 0);
+        let lead_in = lead_in as usize;
+        let mut frame = lead_in;
         while frame < self.out.len() {
             if frame > 0 {
                 let song = transport(score.song_at(self.next), true);
@@ -142,7 +206,7 @@ impl LiveState {
             for index in listed..self.notes.instrument().events().len() {
                 let (at, event) = self.notes.instrument().events()[index];
                 let kind = self.convert(event);
-                self.push(at, kind);
+                self.push(lead_in + at, kind);
             }
             frame += count as usize;
             self.next = advance(self.next, looped.as_ref(), count);

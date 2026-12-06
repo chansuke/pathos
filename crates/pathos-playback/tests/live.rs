@@ -10,11 +10,13 @@
 mod fake;
 
 use std::num::NonZeroU32;
+use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use pathos_core::{Command, PPQ, PluginFormat, PluginIdentifier, Project};
 use pathos_playback::live::{Format, LiveReport, LiveState};
-use pathos_playback::path::advance;
+use pathos_playback::path::{advance, same_path};
 use pathos_plugin_ipc::block::{EventKind, Frame, Transport};
 use pathos_plugin_ipc::ring::{Exchanged, NotSent, Played, Taken};
 use pathos_render::{Assets, Note, Score, plugin_notes};
@@ -101,12 +103,14 @@ type Expected = (Transport, Vec<(usize, Heard)>);
 
 /// What the model expects: for each block, the song at its first frame and
 /// the events with their frames, and for each frame the sound of the
-/// plugin's input. The song goes from `start` through the loop of `score`.
-/// At a jump, the notes that sound stop; a note sounds from its note-on to
-/// its note-off.
+/// plugin's input. `lead_in` frames come first, in which the song stands
+/// still at `start`. Then the song goes from `start` through the loop of
+/// `score`. At a jump, the notes that sound stop; a note sounds from its
+/// note-on to its note-off.
 fn expected(
     score: &Score,
     notes: &[Note],
+    lead_in: usize,
     start: u64,
     blocks: usize,
     block: usize,
@@ -120,12 +124,20 @@ fn expected(
     for index in 0..blocks * block {
         let at = index % block;
         if at == 0 {
-            got.push((playing(score, frame), Vec::new()));
+            let transport = Transport {
+                playing: index >= lead_in,
+                ..playing(score, frame)
+            };
+            got.push((transport, Vec::new()));
+        }
+        if index < lead_in {
+            sounds.push(sound(None, [].into_iter()));
+            continue;
         }
         let events = &mut got.last_mut().unwrap().1;
         let jumps = before.is_some_and(|before| before + 1 != frame);
         let changes = frame > 0 && score.next_tempo(frame - 1) == Some(frame);
-        if at > 0 && (jumps || changes) {
+        if at > 0 && (index == lead_in || jumps || changes) {
             events.push((at, Heard::Song(playing(score, frame))));
         }
         let frame_u128 = u128::from(frame);
@@ -188,34 +200,48 @@ fn sorted(mut events: Vec<(usize, Heard)>) -> Vec<(usize, Heard)> {
     events
 }
 
-/// A live state that pulls from a host in memory, and its log.
+/// A live state that pulls from a host in memory whose plugin has
+/// `latency`, its report and its log.
 fn live(block: usize, latency: usize) -> (LiveState, Arc<LiveReport>, fake::Log) {
     let log = fake::Log::default();
     let report = Arc::new(LiveReport::default());
+    let latency = Arc::new(AtomicUsize::new(latency));
     let link = Fake::new(RATE.get(), block, latency, Some(log.clone()));
     let format = Format { rate: RATE, block };
     let state = LiveState::new(Box::new(link), format, report.clone());
     (state, report, log)
 }
 
-/// Pulls `frames` frames from `start` in callbacks of the given lengths in
-/// turn.
+/// Pulls `frames` frames in callbacks of the given lengths in turn, as the
+/// engine does: the hearing head stays at `start` for `hold` frames, and
+/// then goes on through the loop of `score`.
 fn pull(
     state: &mut LiveState,
     score: &Score,
-    start: u64,
+    latency: u32,
+    (start, hold): (u64, u64),
     frames: usize,
     callbacks: &[usize],
 ) -> Vec<Frame> {
     let live = score.live(0).unwrap();
+    let (mut position, mut hold) = (start, hold);
     let mut out = Vec::new();
     for &length in callbacks.iter().cycle() {
         if out.len() == frames {
             break;
         }
-        let mut part = vec![[9.0; 2]; length.min(frames - out.len())];
-        state.pull(live, score, start, &mut part);
+        let mut length = length.min(frames - out.len());
+        if hold > 0 {
+            length = length.min(hold as usize);
+        }
+        let mut part = vec![[9.0; 2]; length];
+        state.pull(live, score, latency, position, hold, &mut part);
         out.extend_from_slice(&part);
+        if hold > 0 {
+            hold -= length as u64;
+        } else {
+            position = advance(position, score.looped_frames().as_ref(), length as u64);
+        }
     }
     out
 }
@@ -224,18 +250,39 @@ fn notes() -> impl Strategy<Value = Vec<(u64, u64, u64, u64)>> {
     prop::collection::vec((0..8 * PPQ, 1..PPQ, 60..64u64, 1..=127u64), 0..12)
 }
 
+/// Block lengths, and the latencies that matter for each: none, a frame,
+/// about a block, and the most, a second.
+fn blocks() -> impl Strategy<Value = (usize, u32)> {
+    prop_oneof![Just(1usize), 2..700usize].prop_flat_map(|block| {
+        let block_u32 = block as u32;
+        let latency = prop_oneof![
+            Just(0),
+            Just(1),
+            Just(block_u32 - 1),
+            Just(block_u32),
+            Just(block_u32 + 1),
+            Just(RATE.get()),
+        ];
+        (Just(block), latency)
+    })
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
 
     /// Each block has every note and song event of its frames, in order,
-    /// in callbacks of any length, and its result is heard one block later.
+    /// in callbacks of any length. Blocks go early by one block and the
+    /// latency, so after the hold each frame of the song sounds when the
+    /// hearing head reaches it. If the hold is shorter, the plugin is
+    /// silent until then, and the notes that started before are not heard.
     #[test]
-    fn blocks_carry_the_notes_and_the_song_of_their_frames(
+    fn each_frame_of_the_song_sounds_when_it_is_heard(
         notes in notes(),
         tempo in prop::collection::vec((1..8 * PPQ, 200_000..1_000_000u64), 0..3),
         looped in prop::option::of((0..8 * PPQ, 1..4 * PPQ)),
         start in 0..20_000u64,
-        block in prop_oneof![Just(1usize), 2..700usize],
+        (block, latency) in blocks(),
+        hold in prop_oneof![Just(0u64), 0..3000u64],
         callbacks in prop::collection::vec(1..2000usize, 1..4),
     ) {
         let project = project(&notes, &tempo);
@@ -243,14 +290,18 @@ proptest! {
         if let Some((start, length)) = looped {
             score = score.looped(start..start + length);
         }
-        let (mut state, report, log) = live(block, 0);
-        let frames = 3000;
-        let played = pull(&mut state, &score, start, frames, &callbacks);
+        let lead = block + latency as usize;
+        let (mut state, report, log) = live(block, latency as usize);
+        let frames = hold as usize + lead + 2000;
+        let played = pull(&mut state, &score, latency, (start, hold), frames, &callbacks);
         let log = log.lock().unwrap();
         let given = notes.len();
         let notes = plugin_notes(&project, 0, RATE).unwrap();
         prop_assert!(notes.len() <= given && (given == 0) == notes.is_empty());
-        let (expected, sounds) = expected(&score, &notes, start, log.len(), block);
+        let looped = score.looped_frames();
+        let lead_in = (hold as usize).saturating_sub(lead);
+        let first = advance(start, looped.as_ref(), (lead as u64).saturating_sub(hold));
+        let (expected, sounds) = expected(&score, &notes, lead_in, first, log.len(), block);
         prop_assert_eq!(log.len(), frames.div_ceil(block));
         let (mut keys, mut next) = ([0; 128], 0);
         for (index, (got, (transport, events))) in log.iter().zip(expected).enumerate() {
@@ -261,11 +312,182 @@ proptest! {
             let heard = heard(got, &mut keys, &mut next);
             prop_assert_eq!(sorted(heard), sorted(events), "block {}", index);
         }
-        let silence = vec![[0.0; 2]; block.min(frames)];
-        prop_assert_eq!(&played[..silence.len()], &silence[..]);
-        prop_assert_eq!(&played[silence.len()..], &sounds[..frames - silence.len()]);
+        let silence = vec![[0.0; 2]; lead];
+        prop_assert_eq!(&played[..lead], &silence[..]);
+        prop_assert_eq!(&played[lead..], &sounds[..frames - lead]);
+        let heard_from = lead.max(hold as usize);
+        for (index, frame) in played.iter().enumerate().skip(heard_from) {
+            let position = advance(start, looped.as_ref(), index as u64 - hold);
+            prop_assert_eq!(frame[0], (position + 1) as f32, "frame {}", index);
+        }
         prop_assert_eq!((report.late(), report.failed(), report.unsent()), (0, 0, 0));
     }
+}
+
+/// What happens to playback.
+#[derive(Clone, Debug)]
+enum Step {
+    Play(usize),
+    /// The plugin has this latency from its next reset on.
+    Latency(u32),
+    /// The ticks of a loop, from its start and with its length.
+    Loop(Option<(u64, u64)>),
+    /// A stop, a seek, and a start with this hold.
+    Seek(u64, u64),
+}
+
+fn steps() -> impl Strategy<Value = (usize, Vec<Step>)> {
+    let step = |block: usize| {
+        let latency = block as u32;
+        prop_oneof![
+            4 => (1..3000usize).prop_map(Step::Play),
+            1 => prop_oneof![
+                Just(0),
+                Just(1),
+                Just(latency),
+                Just(latency + 1),
+                Just(RATE.get()),
+                Just(RATE.get() + 1),
+            ]
+            .prop_map(Step::Latency),
+            2 => prop::option::of((0..3 * PPQ, 1..PPQ)).prop_map(Step::Loop),
+            1 => (0..16_000u64, prop_oneof![Just(0u64), 0..10_000u64])
+                .prop_map(|(position, hold)| Step::Seek(position, hold)),
+        ]
+    };
+    prop_oneof![Just(1usize), Just(7), Just(512), 2..600usize]
+        .prop_flat_map(move |block| (Just(block), prop::collection::vec(step(block), 1..14)))
+}
+
+/// Plays `steps` with blocks of `block` frames, and checks that blocks
+/// start again at a seek, at a new latency and at a new path of the loop
+/// through the frames that went early, and only then. After that, the
+/// plugin is silent for the lead or the hold, whichever is longer, and then
+/// gives each frame of the song as it is heard. A latency of more than a
+/// second is silent. Returns how often a new loop started the blocks again
+/// and how often it did not.
+fn play_steps(block: usize, steps: &[Step]) -> Result<(usize, usize), TestCaseError> {
+    let base = Score::new(&project(&[], &[]), RATE, &Assets::new()).unwrap();
+    let mut score = base.clone();
+    let latency_of_plugin = Arc::new(AtomicUsize::new(0));
+    let link = Fake::new(RATE.get(), block, latency_of_plugin.clone(), None);
+    let format = Format { rate: RATE, block };
+    let mut state = LiveState::new(Box::new(link), format, Arc::default());
+    let (mut position, mut hold, mut latency) = (0u64, 0u64, 0u32);
+    // The latency and the loop of the blocks that run, if they do.
+    let mut run: Option<(u32, Option<Range<u64>>)> = None;
+    // The frames to pull before the plugin sounds.
+    let mut quiet = 0u64;
+    let mut new_loops = (0, 0);
+    for step in steps {
+        match *step {
+            Step::Latency(new) => {
+                latency = new;
+                latency_of_plugin.store(new as usize, Ordering::Relaxed);
+            }
+            Step::Loop(None) => score = base.clone(),
+            Step::Loop(Some((start, length))) => {
+                score = base.clone().looped(start..start + length);
+            }
+            Step::Seek(new, new_hold) => {
+                state.stop();
+                run = None;
+                (position, hold) = (new, new_hold);
+            }
+            Step::Play(frames) => {
+                let mut left = frames;
+                while left > 0 {
+                    let count = if hold > 0 {
+                        left.min(hold as usize)
+                    } else {
+                        left
+                    };
+                    let looped = score.looped_frames();
+                    let lead = (latency <= RATE.get()).then_some(block as u64 + u64::from(latency));
+                    if let Some(lead) = lead {
+                        let window = lead + block as u64;
+                        let again = match &run {
+                            None => true,
+                            Some((run_latency, _)) if *run_latency != latency => true,
+                            Some((_, run_loop)) if *run_loop == looped => false,
+                            Some((_, run_loop)) => {
+                                let same =
+                                    same_path(run_loop.as_ref(), looped.as_ref(), position, window);
+                                if same {
+                                    new_loops.1 += 1;
+                                } else {
+                                    new_loops.0 += 1;
+                                }
+                                !same
+                            }
+                        };
+                        if again {
+                            quiet = lead.max(hold);
+                        }
+                        run = Some((latency, looped.clone()));
+                    } else {
+                        run = None;
+                    }
+                    let mut out = vec![[9.0; 2]; count];
+                    let live = score.live(0).unwrap();
+                    state.pull(live, &score, latency, position, hold, &mut out);
+                    for (index, frame) in out.iter().enumerate() {
+                        let heard = advance(position, looped.as_ref(), index as u64);
+                        let expected = if lead.is_none() || quiet > 0 {
+                            [0.0; 2]
+                        } else {
+                            [(heard + 1) as f32, 0.0]
+                        };
+                        if hold == 0 {
+                            prop_assert_eq!(
+                                *frame,
+                                expected,
+                                "{} into the pull at {}",
+                                index,
+                                position
+                            );
+                        }
+                        quiet = quiet.saturating_sub(1);
+                    }
+                    if hold > 0 {
+                        hold -= count as u64;
+                    } else {
+                        position = advance(position, looped.as_ref(), count as u64);
+                    }
+                    left -= count;
+                }
+            }
+        }
+    }
+    Ok(new_loops)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(96))]
+
+    /// Blocks start again only when they must, whatever happens to
+    /// playback.
+    #[test]
+    fn blocks_start_again_only_when_they_must((block, steps) in steps()) {
+        play_steps(block, &steps)?;
+    }
+}
+
+/// A new loop that jumps in the frames that went early starts the blocks
+/// again, and one that does not leaves them. At 8000 Hz and 120 BPM a beat
+/// has 4000 frames.
+#[test]
+fn a_new_loop_starts_the_blocks_again_only_if_they_went_another_way() {
+    let steps = [
+        Step::Play(3000),
+        // It ends at frame 3600, which the lead of 1024 frames reaches.
+        Step::Loop(Some((0, 864))),
+        Step::Play(2000),
+        // Frame 1400 is heard, and neither loop jumps by frame 2424.
+        Step::Loop(Some((0, 1200))),
+        Step::Play(2000),
+    ];
+    assert_eq!(play_steps(512, &steps).unwrap(), (1, 1));
 }
 
 /// 128 keys that each play four notes in the first block: 1024 events.
@@ -286,19 +508,18 @@ fn a_block_with_too_many_events_is_not_sent() {
         let project = dense(tempo);
         let score = Score::new(&project, RATE, &Assets::new()).unwrap();
         let (mut state, report, log) = live(512, 0);
-        pull(&mut state, &score, 0, 1024, &[1024]);
+        pull(&mut state, &score, 0, (0, 512), 1536, &[1536]);
         let log = log.lock().unwrap();
         let counts: Vec<_> = log.iter().map(|got| got.events.len()).collect();
         let stops: Vec<_> = log.iter().map(|got| got.before.stop_notes).collect();
         if tempo {
             assert_eq!(report.unsent(), 1);
-            assert_eq!(counts, [0]);
-            assert_eq!(stops, [true]);
-            assert!(log[0].before.reset);
+            assert_eq!(counts, [0, 0]);
+            assert_eq!(stops, [true, false]);
         } else {
             assert_eq!(report.unsent(), 0);
-            assert_eq!(counts, [1024, 0]);
-            assert_eq!(stops, [false, false]);
+            assert_eq!(counts, [1024, 0, 0]);
+            assert_eq!(stops, [false, false, false]);
         }
     }
 }
@@ -306,6 +527,7 @@ fn a_block_with_too_many_events_is_not_sent() {
 /// The report counts late and failed results and blocks that were not
 /// sent, and says when the host has ended. Each result is played in turn,
 /// whatever the lengths of the calls, and only the first call is a seek.
+/// Once the host has ended, the plugin is silent and gets no blocks.
 #[test]
 fn the_report_counts_what_went_wrong() {
     let exchanged = |taken, sent| Played::Exchanged(Exchanged { taken, sent });
@@ -329,7 +551,7 @@ fn the_report_counts_what_went_wrong() {
     };
     let mut state = LiveState::new(Box::new(link), format, report.clone());
     let score = Score::new(&project(&[], &[]), RATE, &Assets::new()).unwrap();
-    let played = pull(&mut state, &score, 0, 18, &[2, 5]);
+    let played = pull(&mut state, &score, 0, (0, 0), 18, &[2, 5]);
     let values: Vec<f32> = played.iter().map(|frame| frame[0]).collect();
     let expected: Vec<f32> = (1..=6).flat_map(|value| [value as f32; 3]).collect();
     assert_eq!(values, expected);
@@ -338,6 +560,9 @@ fn the_report_counts_what_went_wrong() {
     assert!(!report.has_ended());
     let seeks: Vec<bool> = calls.lock().unwrap().iter().map(|call| call.0).collect();
     assert_eq!(seeks, [true, false, false, false, false, false]);
-    pull(&mut state, &score, 0, 1, &[1]);
+    pull(&mut state, &score, 0, (18, 0), 3, &[3]);
     assert!(report.has_ended());
+    let played = pull(&mut state, &score, 0, (21, 0), 7, &[2, 5]);
+    assert_eq!(played, [[0.0; 2]; 7]);
+    assert_eq!(calls.lock().unwrap().len(), 7);
 }

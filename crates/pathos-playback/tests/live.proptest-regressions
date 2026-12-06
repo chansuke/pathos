@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 0fff765d7a1d6e02a165a584efba942aa816562a75d54014f0d829ee4017c059 # shrinks to notes = [], tempo = [], looped = None, start = 0, block = 1, callbacks = [1]
+cc b231cba4f480db339e7b91f015fb66c7be6f6b560bc8cded8a2bb382fe4c1a2e # shrinks to (block, steps) = (1, [Latency(8000), Play(1513), Loop(Some((252, 112))), Play(2269), Play(2243), Play(893), Play(1084)])

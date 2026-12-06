@@ -5,6 +5,7 @@
 
 #![allow(dead_code, reason = "each test binary uses a part of it")]
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use pathos_plugin_ipc::block::{Event, EventKind, Frame, Transport};
@@ -31,15 +32,17 @@ pub struct Fake {
 
 impl Fake {
     /// A host of blocks of up to `block` frames at `rate`, whose plugin
-    /// sounds `latency` frames late. It logs each block to `log`.
-    pub fn new(rate: u32, block: usize, latency: usize, log: Option<Log>) -> Self {
+    /// sounds as many frames late as `latency` says when it is reset. It
+    /// logs each block to `log`.
+    pub fn new(rate: u32, block: usize, latency: Arc<AtomicUsize>, log: Option<Log>) -> Self {
         let ring: Arc<Ring> = Arc::from(Ring::on_heap());
         Self {
             player: Player::new(ring.clone()),
             host: Receiver::new(ring, block),
             plugin: Plugin {
                 rate: f64::from(rate),
-                delay: vec![[0.0; 2]; latency],
+                latency,
+                delay: Vec::new(),
                 at: 0,
                 playing: false,
                 frame: 0,
@@ -56,12 +59,13 @@ impl Fake {
 /// of the song while it plays, and the sum of one more than each key that
 /// sounds.
 pub fn sound(frame: Option<u64>, keys: impl Iterator<Item = u8>) -> Frame {
-    let keys = keys.map(|key| f32::from(key) + 1.0).sum();
+    let keys = keys.fold(0.0, |sum, key| sum + f32::from(key) + 1.0);
     [frame.map_or(0.0, |frame| (frame + 1) as f32), keys]
 }
 
 struct Plugin {
     rate: f64,
+    latency: Arc<AtomicUsize>,
     /// The last frames of its sound, from `at` on, which it gives later.
     delay: Vec<Frame>,
     at: usize,
@@ -101,7 +105,10 @@ impl Plugin {
         events: &[Event],
     ) {
         if before.reset {
-            self.delay.fill([0.0; 2]);
+            self.delay.clear();
+            self.delay
+                .resize(self.latency.load(Ordering::Relaxed), [0.0; 2]);
+            self.at = 0;
             self.playing = false;
         }
         if before.reset || before.stop_notes {
