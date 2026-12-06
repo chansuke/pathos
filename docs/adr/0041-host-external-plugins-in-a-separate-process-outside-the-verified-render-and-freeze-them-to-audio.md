@@ -153,6 +153,18 @@ back. Any other change marks the track as modified, and its state is
 captured once the plugin has been quiet for a second, at most ten seconds
 after the change; a gesture that stays open that long is such a change too.
 
+The panel lists the parameters of a loaded plugin, which its run reads from
+the host when the window asks, with whether the plugin lets a host set each.
+A drag on the slider of one sends each value to the run as a group of
+values, one group at a time: while the plugin has not used one, only the
+newest value waits. The project gets nothing until the button is let go,
+which makes one `set-plugin-parameter` of the last value, unless the project
+has it. `Escape` ends the drag without an edit, and the plugin goes back to
+the project's voice, by the value that the project has, or else by a reload,
+since the value before may have come from a state. No state is captured
+during a drag, and an edit of the project during one keeps the dragged value
+in the plugin. A plugin that cannot save its state takes no drag.
+
 `tla/PluginEdits.tla` specifies how changes become edits. At its start, a run
 saves the state twice: if the bytes are the same, its saves compare. After
 each group of values the run saves the settled state again, unless the
@@ -480,6 +492,13 @@ reported track.
   rules on the session, and with the real host a run says whether its
   plugin's saves compare, stores a new state and finds a change from before
   a group of values.
+* Tests of `pathos-live` find that a drag of a parameter sends one group at
+  a time and then its newest value, makes one edit when it is let go, or none
+  if the project has the value, takes the plugin back with `Escape` by a
+  value or a reload, asks for no capture meanwhile, and is refused for a
+  plugin that cannot save. Tests of the window drag a slider, filter the list
+  and refuse a read-only parameter. With the real host, a run lists its
+  plugin's parameters with the values it has and which are read-only.
 * With the real host process, tests cancel a host that hangs at its start and
   one whose plugin hangs as it is loaded, and expect that no process is left.
   They check that a refused parameter leaves the plugin unchanged, that a

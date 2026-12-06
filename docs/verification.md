@@ -110,7 +110,10 @@ a lint or a CI step now catches the mistake on its own.
   invariant there must still fail in a deliberately wrong copy, as the pull
   request that added it showed. The window syncs the runs after each edit,
   so the session's voice is the project's when an answer comes; an edit path
-  that skips the sync breaks that.
+  that skips the sync breaks that. A value that the user drags is in the
+  plugin and not in the project until the button is let go, so nothing may
+  be captured meanwhile, or a capture would keep a value that `Escape` takes
+  back.
 - Basis: ADR 17, ADR 41.
 
 ### A new input of a plugin joins what the track plays

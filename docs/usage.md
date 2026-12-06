@@ -42,9 +42,10 @@ bottom, and the keys or the latest message at the bottom. Use `Cmd` instead of `
 Freezing with plugins is an early preview. It is not ready for real
 productions: opening a project still checks every freeze that it ever had, and
 converts its frozen audio before the window reacts. Three minutes take 69 MB,
-also for each freeze that was replaced. There are no windows of plugins and no
-parameters yet, so a plugin plays its state or parameters if the project has
-some, such as from a proposal of an agent, and otherwise its default sound.
+also for each freeze that was replaced. There are no windows of plugins yet,
+so a plugin plays its state or parameters if the project has some, such as
+from a proposal of an agent or a drag in the panel of a loaded plugin, and
+otherwise its default sound.
 
 - The control beside the name of a track shows `PLUGIN` without a plugin, and
   otherwise `NOT FROZEN`, `FREEZING` with the percentage, `SAVING` or
@@ -125,6 +126,16 @@ yet.
   `Unload` ends it at once, also while it loads.
 - The plugin plays what the project has: its state and parameters if the
   project has some, and otherwise its default sound.
+- While a plugin is loaded, its panel lists its parameters in place of the
+  instruments, with the name, the value as a number and a slider of each.
+  Type to filter them by name. Drag a slider to hear the value at once;
+  letting the button go keeps the last value as one edit, which an undo takes
+  back, and a click without a drag keeps nothing. `Esc` during a drag takes
+  the plugin back to the project's settings without an edit: if the project
+  has no value of that parameter, this loads the plugin again. A parameter
+  that the plugin does not let a host set shows `read-only`, and a plugin
+  that cannot save its state shows its values but takes no drag. Unload the
+  plugin to choose another instrument.
 - When the plugin reports a gesture that sets one parameter, from its start
   to its end, the project keeps the last value as one edit, which an undo
   takes back. A gesture to the value that the project has already, or one
