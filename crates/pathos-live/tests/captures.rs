@@ -455,3 +455,58 @@ fn a_new_run_forgets_what_was_not_kept() {
     assert!(!session.modified(TRACK));
     assert_eq!(session.keep(TRACK), None);
 }
+
+/// No capture is asked for while the plugin restarts, or while a reload of
+/// a new voice waits: it may not have the settings sent last.
+#[test]
+fn no_capture_while_the_plugin_restarts_or_reloads() {
+    let (mut session, run) = live(&[], Saves::Comparable);
+    other(&mut session, run, 0.0);
+    assert!(hear(&mut session, run, What::Restarting));
+    assert_eq!(session.next_capture(), None);
+    assert_eq!(session.poll(seconds(5.0)), []);
+    assert_eq!(session.keep(TRACK), None);
+    assert_eq!(session.capture_all(), []);
+    assert!(hear(&mut session, run, What::Restarted));
+    asked(&session.poll(seconds(5.0)), run);
+
+    let (mut session, run) = live(&[], Saves::Comparable);
+    other(&mut session, run, 0.0);
+    let reloaded = Voice {
+        state: Some(state(1)),
+        ..voice(&[])
+    };
+    let plans = session.sync(|_| Some(reloaded.clone()));
+    assert!(
+        matches!(plans[..], [Plan::Voice { number: 2, .. }]),
+        "{plans:?}"
+    );
+    assert_eq!(session.poll(seconds(5.0)), []);
+    assert_eq!(session.keep(TRACK), None);
+    // The reload replaced the change, and the saves still compare.
+    assert!(hear(&mut session, run, What::Done { number: 2 }));
+    assert_eq!(session.unkept(TRACK), None);
+    assert_eq!(change(&mut session, run, 2, Change::Other, 6.0), None);
+    assert_eq!(session.unkept(TRACK), Some(Unkept::Waiting));
+}
+
+/// Every capture has a new number, also one of `Keep` and one of a save,
+/// so an answer cannot be taken for another.
+#[test]
+fn each_capture_has_a_new_number() {
+    let (mut session, run) = live(&[], Saves::Comparable);
+    let mut asks = Vec::new();
+    for at in [0.0, 10.0, 20.0] {
+        other(&mut session, run, at);
+        let plans = match at as u32 {
+            0 => session.poll(seconds(at + 1.0)),
+            10 => session.keep(TRACK).into_iter().collect(),
+            _ => session.capture_all(),
+        };
+        let (ask, _) = asked(&plans, run);
+        asks.push(ask);
+        let answer = answer(run, ask, 1, None);
+        assert_eq!(session.captured(answer, false, seconds(at + 1.0)), None);
+    }
+    assert_eq!(asks, [1, 2, 3]);
+}
