@@ -132,9 +132,45 @@ the loop handles at most 64 events, as for X11. The wake-up pipe and the
 plugin's files end that wait with an event of the application. The host
 does not enter AppKit's `run`, which would keep the main thread until it
 stops, while the one loop of the host also answers requests and calls
-timers between events. While AppKit tracks a menu, a resize or a modal
-dialog in its own loop, that loop has the main thread, so requests and
-CLAP's timers wait until it ends.
+timers between events. Each round of that loop drains an autorelease pool
+of its own, which `run` would otherwise drain for each event.
+
+While AppKit runs a loop of its own inside the host's `sendEvent`, for a
+resize that the user drags or a modal dialog that the plugin opens, such as
+`runModal` of `NSOpenPanel`, that loop has the main thread. It runs only the
+sources of its own mode, and the wake-up pipe and the plugin's files are in
+the default mode only. So requests, the audio thread's answers to values,
+CLAP's timers and `on_main_thread` wait until it ends. The app ends a host
+that does not answer a request by its deadline, which is 10 seconds for a
+change of parameters, a save of the state and a window. A dialog that stays
+open that long while such a request waits therefore ends the run as one
+that hangs: a run that was live starts again in a new process, and what the
+plugin changed and did not report is lost. These limits stay as they are.
+The host does not yet serve requests from inside such a loop, because:
+
+* The loop starts inside a round of the host, which holds the host's state
+  and its plugin by a mutable borrow. A callback of the run loop can reach
+  them only once that state is in a cell that a round borrows, and the host
+  hands events to AppKit while it does not borrow it.
+* A dialog can also start inside a call into the plugin: a timer, a file,
+  `on_main_thread`, or the creation of its window. Before each answer the
+  host reads the values of the parameters that the plugin reported, which
+  calls the plugin. Doing that inside another of its main-thread calls
+  enters the plugin again, which CLAP does not define, while clack holds the
+  plugin mutably for the whole call.
+* CLAP's timers then need a timer of the run loop in the common modes, since
+  that loop does not use the host's limit for its wait, and the callbacks of
+  the files, which fire once, have to be enabled again inside that loop.
+* No Mac was at hand to try it: only CI's runner can run it, and a test
+  needs a plugin that opens a modal session from a click in its view and
+  ends it while a request waits.
+
+The change that fixes it keeps the host's state in that cell, adds its
+sources and a timer for the next CLAP timer to the common modes, and, when
+one of them fires inside a loop of AppKit while no round borrows the cell,
+does one round without events and without a wait, with the same code as
+every round. Inside a call into the plugin a round borrows the cell, so
+that case still waits.
 
 Every block carries its notes and parameter changes at exact frames:
 

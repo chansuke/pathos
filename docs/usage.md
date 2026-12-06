@@ -42,10 +42,10 @@ bottom, and the keys or the latest message at the bottom. Use `Cmd` instead of `
 Freezing with plugins is an early preview. It is not ready for real
 productions: opening a project still checks every freeze that it ever had, and
 converts its frozen audio before the window reacts. Three minutes take 69 MB,
-also for each freeze that was replaced. There are no windows of plugins yet,
-so a plugin plays its state or parameters if the project has some, such as
-from a proposal of an agent or a drag in the panel of a loaded plugin, and
-otherwise its default sound.
+also for each freeze that was replaced. A plugin plays its state or
+parameters if the project has some, such as from its own window, a proposal
+of an agent or a drag in the panel of a loaded plugin, and otherwise its
+default sound.
 
 - The control beside the name of a track shows `PLUGIN` without a plugin, and
   otherwise `NOT FROZEN`, `FREEZING` with the percentage, `SAVING` or
@@ -149,7 +149,13 @@ macOS has not yet been tried with a real plugin.
   and no menu. Some plugins have no window, or none for the display; the
   panel then says why, and the list of parameters still works. While a menu
   of the plugin is open, or its window is being resized or shows a dialog
-  on macOS, the plugin's other requests wait until it is done.
+  on macOS, the plugin's other requests, timers and work for its main
+  thread wait until it is done. If a change of a parameter, a save or a
+  window request waits more than 10 seconds then, pathos ends the plugin as
+  one that hangs and starts it again, and what was changed in the plugin
+  and not yet kept is lost. pathos can ask for a save by itself after the
+  plugin changed, so close such a dialog within a few seconds on macOS.
+  ADR 41 says why the host does not answer during it yet.
   The window's close button, `Esc` in it, and `Close window` in the panel
   close only the window, not the plugin or its sound. `Unload`, a restart of
   the plugin and a change that starts it again close it too. A knob turned
