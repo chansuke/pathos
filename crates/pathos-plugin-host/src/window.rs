@@ -1,12 +1,15 @@
 //! The rules for the plugin's own window (CLAP's `gui`, ADR 41): which kinds
 //! of window to try on this system, in which order, and which sizes the host
-//! takes. `plugin::gui` opens and serves the window with them.
+//! takes. `plugin::gui` opens and serves the window with them, and the window
+//! of the host is the system's: `x11` on Linux and `cocoa` on macOS.
 //!
-//! CLAP's Wayland API has floating windows only, and common plugins refuse a
-//! floating window, so the host first makes an X11 window of its own and
-//! embeds the plugin's in it, also through XWayland. A plugin that cannot be
-//! embedded gets a floating Wayland window, and then a floating X11 one. A
-//! window that fails after it was created is not followed by another kind.
+//! Common plugins refuse a floating window, so the host first makes a window
+//! of its own and embeds the plugin's in it. CLAP's Wayland API has floating
+//! windows only, so on Linux the host's window is an X11 one, also through
+//! XWayland, and a plugin that cannot be embedded gets a floating Wayland
+//! window, and then a floating X11 one. On macOS it is a Cocoa window, and
+//! then a floating Cocoa one. A window that fails after it was created is not
+//! followed by another kind.
 
 use std::ffi::OsString;
 
@@ -15,8 +18,8 @@ use clack_extensions::gui::{GuiApiType, GuiConfiguration, GuiSize};
 /// The smallest side of the host's window. A plugin's smaller window sits in
 /// its corner.
 #[cfg_attr(
-    not(any(target_os = "linux", test)),
-    expect(dead_code, reason = "only Linux embeds a plugin's window so far")
+    not(any(target_os = "linux", target_os = "macos", test)),
+    expect(dead_code, reason = "only Linux and macOS embed a plugin's window")
 )]
 pub const SMALLEST: u32 = 100;
 /// The largest side of a plugin's window that the host takes.
@@ -50,6 +53,9 @@ pub enum Kind {
     X11,
     WaylandFloating,
     X11Floating,
+    /// In a window of the host.
+    Cocoa,
+    CocoaFloating,
 }
 
 impl Kind {
@@ -58,6 +64,8 @@ impl Kind {
             Self::X11 => (GuiApiType::X11, false),
             Self::WaylandFloating => (GuiApiType::WAYLAND, true),
             Self::X11Floating => (GuiApiType::X11, true),
+            Self::Cocoa => (GuiApiType::COCOA, false),
+            Self::CocoaFloating => (GuiApiType::COCOA, true),
         };
         GuiConfiguration {
             api_type,
@@ -70,13 +78,24 @@ impl Kind {
             Self::X11 => "embedded X11",
             Self::WaylandFloating => "floating Wayland",
             Self::X11Floating => "floating X11",
+            Self::Cocoa => "embedded Cocoa",
+            Self::CocoaFloating => "floating Cocoa",
         }
+    }
+
+    /// Whether the plugin's window is embedded in one of the host.
+    pub fn is_embedded(self) -> bool {
+        !self.configuration().is_floating
     }
 }
 
-/// The kinds to try, in order, on the `screens` of this system. Only Linux
-/// has them so far.
+/// The kinds to try, in order, on the `screens` of this system: on Linux
+/// those of its displays, and on macOS both kinds of Cocoa, whose window
+/// server the host finds only once it opens a window.
 pub fn kinds(screens: &Screens) -> Vec<Kind> {
+    if cfg!(target_os = "macos") {
+        return vec![Kind::Cocoa, Kind::CocoaFloating];
+    }
     if !cfg!(target_os = "linux") {
         return Vec::new();
     }
@@ -96,8 +115,23 @@ pub fn no_kind() -> String {
     if cfg!(target_os = "linux") {
         "no display is named: neither DISPLAY nor WAYLAND_DISPLAY is set".to_owned()
     } else {
-        "a plugin's window opens only on Linux so far".to_owned()
+        "a plugin's window opens only on Linux and macOS".to_owned()
     }
+}
+
+/// What happened to the host's window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Event {
+    /// The user asked to close it, with the close button or Escape.
+    Close,
+    /// It has this size now.
+    Resized(GuiSize),
+    /// It, or the connection to the display, is gone.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(dead_code, reason = "only an X11 display can go away")
+    )]
+    Gone,
 }
 
 /// A size that the plugin gives or asks for, if neither side is 0 or over
@@ -110,8 +144,8 @@ pub fn asked(size: GuiSize) -> Option<GuiSize> {
 /// The size of the host's window around a plugin's window of `size`: at
 /// least [`SMALLEST`] on each side.
 #[cfg_attr(
-    not(any(target_os = "linux", test)),
-    expect(dead_code, reason = "only Linux embeds a plugin's window so far")
+    not(any(target_os = "linux", target_os = "macos", test)),
+    expect(dead_code, reason = "only Linux and macOS embed a plugin's window")
 )]
 pub fn around(size: GuiSize) -> GuiSize {
     GuiSize {
@@ -134,9 +168,12 @@ mod tests {
             x11: x11.map(str::to_owned),
             wayland,
         };
+        let cocoa = [Kind::Cocoa, Kind::CocoaFloating];
         let linux = |kinds: &[Kind]| {
             if cfg!(target_os = "linux") {
                 kinds.to_vec()
+            } else if cfg!(target_os = "macos") {
+                cocoa.to_vec()
             } else {
                 Vec::new()
             }
@@ -147,10 +184,12 @@ mod tests {
         assert_eq!(kinds(&screens(Some(":0"), false)), linux(&x11));
         let wayland = [Kind::WaylandFloating];
         assert_eq!(kinds(&screens(None, true)), linux(&wayland));
-        assert_eq!(kinds(&screens(None, false)), []);
-        for kind in all {
+        assert_eq!(kinds(&screens(None, false)), linux(&[]));
+        for kind in all.into_iter().chain(cocoa) {
             let floating = kind.configuration().is_floating;
-            assert_eq!(floating, kind != Kind::X11, "{kind:?}");
+            let embedded = matches!(kind, Kind::X11 | Kind::Cocoa);
+            assert_eq!(floating, !embedded, "{kind:?}");
+            assert_eq!(kind.is_embedded(), embedded, "{kind:?}");
             assert!(
                 kind.name()
                     .contains(if floating { "floating" } else { "embedded" })
@@ -159,6 +198,10 @@ mod tests {
         let wayland = Kind::WaylandFloating.configuration().api_type;
         assert_eq!(wayland, GuiApiType::WAYLAND);
         assert_eq!(Kind::X11Floating.configuration().api_type, GuiApiType::X11);
+        for kind in cocoa {
+            assert_eq!(kind.configuration().api_type, GuiApiType::COCOA);
+            assert!(kind.name().contains("Cocoa"));
+        }
     }
 
     #[test]
@@ -181,7 +224,7 @@ mod tests {
         assert!(no_kind().contains(if cfg!(target_os = "linux") {
             "DISPLAY"
         } else {
-            "Linux"
+            "Linux and macOS"
         }));
     }
 

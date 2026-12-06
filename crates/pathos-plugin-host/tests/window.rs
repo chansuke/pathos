@@ -1,9 +1,17 @@
 //! The plugin's own window, opened by the real host with the test plugin
-//! (ADR 41). Each test that needs a display starts a virtual X server of its
-//! own, gives its name only to its host, and stops it at its end; no test
-//! uses the display of the desktop. The test looks at the windows through a
-//! connection of its own, and acts as a user and a window manager would: it
-//! asks to close a window, presses Escape, resizes one and clicks in it.
+//! (ADR 41). On Linux, each test that needs a display starts a virtual X
+//! server of its own, gives its name only to its host, and stops it at its
+//! end; no test uses the display of the desktop. The test looks at the
+//! windows through a connection of its own, and acts as a user and a window
+//! manager would: it asks to close a window, presses Escape, resizes one and
+//! clicks in it.
+//!
+//! On macOS the windows open on the window server of the login session, as
+//! CI's runner has one. A test cannot look at another process's windows
+//! there, so the test plugin, inside the host, says what it sees of the
+//! window that holds its view and acts on it as a user would. A test whose
+//! host finds no window server says so and checks nothing more.
+//!
 //! The tests wait for events up to a deadline, and never for a time.
 
 #![expect(
@@ -17,10 +25,8 @@ use std::time::Duration;
 
 use pathos_plugin_ipc::app::{Host, HostError, HostProgram};
 use pathos_plugin_ipc::wait::Deadline;
-use pathos_test_plugin::window::WINDOW_NONE;
+use pathos_test_plugin::window::{TITLE, WINDOW_NONE};
 use pathos_test_plugin::{ID, MISTAKES, WINDOW, WINDOW_API};
-
-const TITLE: &str = "pathos test plugin - Track 2";
 
 /// Long enough for a busy machine. Only a failure waits for all of it.
 fn soon() -> Deadline {
@@ -53,7 +59,7 @@ fn value(host: &mut Host, id: u32) -> f64 {
 
 /// Waits until the news that the host sent since the last call has what
 /// `wanted` looks for, and returns all of it.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn wait_for(
     host: &mut Host,
     wanted: impl Fn(&pathos_plugin_ipc::app::News) -> bool,
@@ -83,26 +89,30 @@ fn refused(result: Result<(), HostError>) -> String {
     }
 }
 
-/// Without a display, or with a plugin that has no window for it, the window
-/// is refused with the reason, and the plugin goes on.
+/// Without a display on Linux, or with a plugin that has no window for the
+/// system, the window is refused with the reason, and the plugin goes on.
 #[test]
 fn a_window_that_cannot_open_says_why_and_the_plugin_goes_on() {
-    let mut host = load(None, false, 0);
-    let reason = refused(host.open_window(TITLE, soon()));
     if cfg!(target_os = "linux") {
+        let mut host = load(None, false, 0);
+        let reason = refused(host.open_window(TITLE, soon()));
         assert!(reason.contains("DISPLAY"), "{reason}");
-    } else {
-        assert!(reason.contains("Linux"), "{reason}");
+        host.close_window(soon()).unwrap();
     }
-    host.close_window(soon()).unwrap();
 
     let mut host = load(None, true, WINDOW_NONE);
     let reason = refused(host.open_window(TITLE, soon()));
     if cfg!(target_os = "linux") {
         assert!(reason.contains("floating Wayland"), "{reason}");
+    } else if cfg!(target_os = "macos") {
+        assert!(reason.contains("embedded Cocoa"), "{reason}");
+        assert!(reason.contains("floating Cocoa"), "{reason}");
+    } else {
+        assert!(reason.contains("Linux and macOS"), "{reason}");
     }
     assert_eq!(value(&mut host, WINDOW_API), 0.0, "none was created");
     assert_eq!(value(&mut host, MISTAKES), 0.0);
+    host.close_window(soon()).unwrap();
     host.shut_down(soon());
 }
 
@@ -579,6 +589,216 @@ mod x11 {
         screen.click(embedded, 3);
         let news = wait_for(&mut host, |news| !news.changes.is_empty());
         assert_eq!(news.changes, [Change::Other]);
+        assert_eq!(value(&mut host, MISTAKES), 0.0);
+        host.shut_down(soon());
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod cocoa {
+    use clack_extensions::gui::GuiSize;
+    use pathos_plugin_ipc::app::News;
+    use pathos_plugin_ipc::message::Change;
+    use pathos_test_plugin::window::{
+        ACT_CLICK, ACT_CLOSE, ACT_ESCAPE, ACT_SYNC, API_COCOA, API_COCOA_FLOATING, AROUND_CLOSABLE,
+        AROUND_HOLDS, AROUND_RESIZABLE, AROUND_SHOWN, AROUND_TITLED, ASKED, START, STEP, WIDEST,
+        WINDOW_ASKS, WINDOW_CLOSES, WINDOW_FIXED, WINDOW_FLOATING_ONLY, WINDOW_TELLS, packed,
+    };
+    use pathos_test_plugin::{
+        GAIN, GESTURE_GAIN, WINDOW_ACT, WINDOW_AROUND, WINDOW_AROUND_SIZE, WINDOW_DESTROYS,
+        WINDOW_SHOWN, WINDOW_SIZE,
+    };
+
+    use super::*;
+
+    /// What the plugin sees of the host's window while it is shown.
+    const SHOWN: u32 =
+        AROUND_SHOWN | AROUND_TITLED | AROUND_CLOSABLE | AROUND_RESIZABLE | AROUND_HOLDS;
+
+    fn size(width: u32, height: u32) -> f64 {
+        packed(GuiSize { width, height })
+    }
+
+    fn around(host: &mut Host) -> u32 {
+        value(host, WINDOW_AROUND) as u32
+    }
+
+    /// A host whose plugin has the window `mode` and has opened it, or
+    /// `None` if the host finds no window server, which it says.
+    fn opened(mode: u32) -> Option<Host> {
+        let mut host = load(None, false, mode);
+        match host.open_window(TITLE, soon()) {
+            Ok(()) => Some(host),
+            Err(HostError::Refused(reason)) if reason.contains("no window server") => {
+                eprintln!("skipped: the host cannot open a window here: {reason}");
+                host.shut_down(soon());
+                None
+            }
+            Err(error) => panic!("the window did not open: {error:?}"),
+        }
+    }
+
+    /// Makes the plugin act on its window as a user would, and waits until
+    /// it says that the host has had a round since. Returns the news after
+    /// the act.
+    fn act(host: &mut Host, act: f64) -> News {
+        host.set_parameters(&[(WINDOW_ACT, act)], soon()).unwrap();
+        let _before = host.take_news();
+        wait_for(host, |news| news.changes.contains(&Change::Other))
+    }
+
+    /// The plugin's view is in a window of the host, with the title, the
+    /// plugin's size, a close button and a border to resize it. Closing it
+    /// destroys the plugin's window once and closes the host's, and a
+    /// window opens again after that.
+    #[test]
+    fn an_embedded_window_opens_in_a_window_of_the_host() {
+        let Some(mut host) = opened(0) else {
+            return;
+        };
+        assert_eq!(value(&mut host, WINDOW_API), API_COCOA);
+        assert_eq!(around(&mut host), SHOWN);
+        let start = packed(START);
+        assert_eq!(value(&mut host, WINDOW_AROUND_SIZE), start);
+        assert_eq!(value(&mut host, WINDOW_SHOWN), 1.0);
+        // A second request shows the same window.
+        host.open_window(TITLE, soon()).unwrap();
+        assert_eq!(value(&mut host, WINDOW_DESTROYS), 0.0);
+        assert_eq!(around(&mut host), SHOWN);
+
+        host.close_window(soon()).unwrap();
+        let closed = SHOWN & !(AROUND_SHOWN | AROUND_HOLDS);
+        assert_eq!(around(&mut host), closed, "the host's window is closed");
+        assert_eq!(value(&mut host, WINDOW_DESTROYS), 1.0);
+        host.close_window(soon()).unwrap();
+        assert_eq!(value(&mut host, WINDOW_DESTROYS), 1.0, "once");
+        host.open_window(TITLE, soon()).unwrap();
+        assert_eq!(around(&mut host), SHOWN);
+        assert_eq!(value(&mut host, MISTAKES), 0.0);
+        host.shut_down(soon());
+    }
+
+    /// The close button and Escape close only the window: the host and its
+    /// plugin go on, and the app hears of it.
+    #[test]
+    fn the_close_button_and_escape_close_only_the_window() {
+        let Some(mut host) = opened(0) else {
+            return;
+        };
+        let news = act(&mut host, ACT_CLOSE);
+        assert!(news.window_closed, "{news:?}");
+        assert_eq!(around(&mut host) & AROUND_SHOWN, 0);
+        assert_eq!(value(&mut host, WINDOW_DESTROYS), 1.0);
+
+        host.open_window(TITLE, soon()).unwrap();
+        assert_eq!(around(&mut host), SHOWN);
+        let news = act(&mut host, ACT_ESCAPE);
+        assert!(news.window_closed, "{news:?}");
+        assert_eq!(around(&mut host) & AROUND_SHOWN, 0);
+        assert_eq!(value(&mut host, WINDOW_DESTROYS), 2.0);
+        assert_eq!(value(&mut host, MISTAKES), 0.0);
+        host.shut_down(soon());
+    }
+
+    /// A size that the user gives is adjusted by the plugin, and one that it
+    /// refuses gives back the last one. A plugin that cannot resize keeps
+    /// its size, and the user cannot resize its window.
+    #[test]
+    fn a_size_that_the_user_gives_is_the_plugins_to_take() {
+        let Some(mut host) = opened(WINDOW_TELLS) else {
+            return;
+        };
+        let adjusted = size(450 / STEP * STEP, 333 / STEP * STEP);
+        act(&mut host, size(455, 333));
+        assert_eq!(value(&mut host, WINDOW_SIZE), adjusted);
+        assert_eq!(value(&mut host, WINDOW_AROUND_SIZE), adjusted);
+        act(&mut host, size(WIDEST + 100, 300));
+        assert_eq!(value(&mut host, WINDOW_SIZE), adjusted, "refused");
+        assert_eq!(value(&mut host, WINDOW_AROUND_SIZE), adjusted);
+        assert_eq!(value(&mut host, MISTAKES), 0.0);
+        host.shut_down(soon());
+
+        let Some(mut host) = opened(WINDOW_FIXED) else {
+            return;
+        };
+        assert_eq!(around(&mut host), SHOWN & !AROUND_RESIZABLE);
+        act(&mut host, size(500, 500));
+        assert_eq!(value(&mut host, WINDOW_AROUND_SIZE), packed(START));
+        assert_eq!(value(&mut host, WINDOW_SIZE), packed(START));
+        assert_eq!(value(&mut host, MISTAKES), 0.0, "no size was set");
+        host.shut_down(soon());
+    }
+
+    /// A plugin that asks for another size while it is shown, and to be
+    /// hidden and shown from another thread, is answered after its call.
+    #[test]
+    fn what_a_plugin_asks_during_a_call_is_done_after_it() {
+        let Some(mut host) = opened(WINDOW_ASKS) else {
+            return;
+        };
+        act(&mut host, ACT_SYNC);
+        assert_eq!(value(&mut host, WINDOW_AROUND_SIZE), packed(ASKED));
+        assert_eq!(around(&mut host), SHOWN, "shown after it was hidden");
+        assert_eq!(value(&mut host, WINDOW_SHOWN), 1.0);
+        assert_eq!(value(&mut host, MISTAKES), 0.0);
+        host.shut_down(soon());
+    }
+
+    /// A plugin that cannot be embedded gets a window of its own that
+    /// floats, with the title; the host opens none. One that the plugin
+    /// closes and destroys from another thread is destroyed once.
+    #[test]
+    fn a_plugin_that_cannot_be_embedded_floats() {
+        let Some(mut host) = opened(WINDOW_FLOATING_ONLY) else {
+            return;
+        };
+        assert_eq!(value(&mut host, WINDOW_API), API_COCOA_FLOATING);
+        let own = AROUND_SHOWN | AROUND_TITLED | AROUND_HOLDS;
+        assert_eq!(around(&mut host), own, "the plugin's own window");
+        host.close_window(soon()).unwrap();
+        assert_eq!(around(&mut host) & AROUND_SHOWN, 0);
+        assert_eq!(value(&mut host, WINDOW_DESTROYS), 1.0);
+        host.shut_down(soon());
+
+        let Some(mut host) = opened(WINDOW_FLOATING_ONLY | WINDOW_CLOSES) else {
+            return;
+        };
+        wait_for(&mut host, |news| news.window_closed);
+        assert_eq!(value(&mut host, WINDOW_DESTROYS), 1.0);
+        host.close_window(soon()).unwrap();
+        assert_eq!(value(&mut host, WINDOW_DESTROYS), 1.0, "once");
+        assert_eq!(value(&mut host, MISTAKES), 0.0);
+        host.shut_down(soon());
+    }
+
+    /// A click in the plugin's view reaches it through the host's events,
+    /// and its gesture reaches the app as any other change of the plugin.
+    #[test]
+    fn a_click_in_the_window_is_told_as_any_change_of_the_plugin() {
+        let Some(mut host) = opened(0) else {
+            return;
+        };
+        let (_playback, _) = host.playback(48_000, 128, soon()).unwrap();
+        host.set_parameters(&[(WINDOW_ACT, ACT_CLICK)], soon())
+            .unwrap();
+        let _before = host.take_news();
+        let values = |news: &News| -> Vec<Change> {
+            let changes = news.changes.iter().copied();
+            changes.filter(|it| *it != Change::Other).collect()
+        };
+        let news = wait_for(&mut host, |news| values(news).len() >= 3);
+        let gesture = [
+            Change::Begin(GAIN),
+            Change::Value {
+                id: GAIN,
+                value: GESTURE_GAIN,
+            },
+            Change::End {
+                id: GAIN,
+                value: GESTURE_GAIN,
+            },
+        ];
+        assert_eq!(values(&news), gesture);
         assert_eq!(value(&mut host, MISTAKES), 0.0);
         host.shut_down(soon());
     }

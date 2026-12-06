@@ -19,8 +19,8 @@ use pathos_test_plugin::ports::NO_STATE;
 use pathos_test_plugin::{
     ACTIVE_FLUSHES, CALLBACKS, DEFAULT_GAIN, FAULT, FAULT_CRASH, FILE_CALLS, FLUSHES, GAIN, ID,
     LATENCY, MAIN_QUEUE_CALLS, MAX_LATENCY, MISTAKES, NO_RANGE, OFFLINE, PARAMETER_COUNT,
-    PROCESS_CALLS, REUSED, REVERSED_RANGE, TIMER_CALLS, WINDOW_API, WINDOW_DESTROYS, WINDOW_SHOWN,
-    WINDOW_SIZE, sample,
+    PROCESS_CALLS, REUSED, REVERSED_RANGE, TIMER_CALLS, WINDOW_API, WINDOW_AROUND,
+    WINDOW_AROUND_SIZE, WINDOW_DESTROYS, WINDOW_SHOWN, WINDOW_SIZE, sample,
 };
 use proptest::prelude::*;
 use proptest::test_runner::TestRunner;
@@ -122,7 +122,9 @@ fn the_list_says_which_parameters_are_read_only() {
             WINDOW_API,
             WINDOW_SIZE,
             WINDOW_SHOWN,
-            WINDOW_DESTROYS
+            WINDOW_DESTROYS,
+            WINDOW_AROUND,
+            WINDOW_AROUND_SIZE
         ]
     );
     let gain = parameters.iter().find(|it| it.id == GAIN).unwrap();

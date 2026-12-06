@@ -4239,7 +4239,10 @@ dependencies = [
  "clack-extensions",
  "clack-host",
  "libc",
+ "objc2",
+ "objc2-app-kit",
  "objc2-core-foundation",
+ "objc2-foundation",
  "pathos-assets",
  "pathos-core",
  "pathos-folder",
@@ -4305,6 +4308,9 @@ dependencies = [
  "clack-plugin",
  "dispatch2",
  "libc",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
  "x11rb",
 ]
 

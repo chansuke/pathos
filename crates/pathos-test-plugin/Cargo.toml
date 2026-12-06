@@ -22,9 +22,13 @@ libc = "0.2"
 [target.'cfg(target_os = "linux")'.dependencies]
 x11rb = "0.13.2"
 
-# To put work on the main queue (`main_loop`).
+# To put work on the main queue (`main_loop`), and its Cocoa window
+# (`window`).
 [target.'cfg(target_os = "macos")'.dependencies]
 dispatch2 = { version = "0.3.1", default-features = false, features = ["std"] }
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSEvent", "NSGraphics", "NSGraphicsContext", "NSResponder", "NSView", "NSWindow"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSGeometry", "NSString"] }
 
 [lints]
 workspace = true

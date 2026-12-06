@@ -155,6 +155,17 @@ pub const WINDOW_API: u32 = 34;
 pub const WINDOW_SIZE: u32 = 35;
 pub const WINDOW_SHOWN: u32 = 36;
 pub const WINDOW_DESTROYS: u32 = 37;
+/// On macOS, what the plugin sees of the window that holds its view, as
+/// `window::AROUND_` bits, and the size of its content as
+/// [`window::packed`] gives it. They cannot be set.
+pub const WINDOW_AROUND: u32 = 38;
+pub const WINDOW_AROUND_SIZE: u32 = 39;
+/// Set, it makes the plugin act on that window as a user would, on its main
+/// thread: one of the `window::ACT_` values, or a size that
+/// [`window::packed`] gives, to resize it to. In the main-thread callback
+/// after the one in which it acted, it says that its state changed, so a
+/// test knows that the host has handled what it did.
+pub const WINDOW_ACT: u32 = 40;
 
 pub const DEFAULT_GAIN: f64 = 0.5;
 pub const MAX_LATENCY: u32 = 4096;
@@ -236,7 +247,7 @@ pub fn sample(age: u64, rate: u32, key: u8, velocity: f64, gain: f64) -> f32 {
 
 /// Each parameter: its identifier, name, largest value and whether the host
 /// cannot set it. The smallest value is always 0.
-const PARAMETERS: [(u32, &str, f64, bool); 37] = [
+const PARAMETERS: [(u32, &str, f64, bool); 40] = [
     (GAIN, "Gain", 1.0, false),
     (LATENCY, "Latency", MAX_LATENCY as f64, false),
     (FAULT, "Fault", FAULT_PORTS, false),
@@ -270,10 +281,23 @@ const PARAMETERS: [(u32, &str, f64, bool); 37] = [
     (MISTAKES, "Mistakes", u32::MAX as f64, true),
     (REUSED, "Reused", 1.0, true),
     (WINDOW, "Window", window::WINDOW_ALL as f64, false),
-    (WINDOW_API, "Window API", window::API_X11_FLOATING, true),
+    (WINDOW_API, "Window API", window::API_COCOA_FLOATING, true),
     (WINDOW_SIZE, "Window size", u32::MAX as f64 * 65536.0, true),
     (WINDOW_SHOWN, "Window shown", 1.0, true),
     (WINDOW_DESTROYS, "Window destroys", u32::MAX as f64, true),
+    (
+        WINDOW_AROUND,
+        "Window around",
+        window::AROUND_ALL as f64,
+        true,
+    ),
+    (
+        WINDOW_AROUND_SIZE,
+        "Window around size",
+        u32::MAX as f64 * 65536.0,
+        true,
+    ),
+    (WINDOW_ACT, "Window act", u32::MAX as f64 * 65536.0, false),
 ];
 
 pub struct TestPlugin;
@@ -317,6 +341,11 @@ pub struct Shared<'a> {
     on_main: AtomicU32,
     /// The value of [`WINDOW`].
     window: AtomicU32,
+    /// The bits of the value of [`WINDOW_ACT`] to act on in the next
+    /// main-thread callback, or 0.
+    act: AtomicU64,
+    /// Whether the next main-thread callback says that it acted.
+    acted: AtomicBool,
     /// The saves that have not let a late block go on.
     saves: Mutex<u64>,
     saved: Condvar,
@@ -369,6 +398,11 @@ impl Shared<'_> {
             STATE_COUNTS => self.state_counts.store(value == 1.0, Ordering::Relaxed),
             GESTURE => self.gesture.store(value as u32, Ordering::Relaxed),
             WINDOW => self.window.store(value as u32, Ordering::Relaxed),
+            // Set in a flush on any thread, it is done on the main thread.
+            WINDOW_ACT if value != 0.0 => {
+                self.act.store(value.to_bits(), Ordering::Release);
+                self.host.request_callback();
+            }
             FAULT => return Some(value),
             _ => {}
         }
@@ -494,6 +528,15 @@ impl<'a> PluginMainThread<'a, Shared<'a>> for MainThread<'a> {
         }
         if self.shared.hang_main.load(Ordering::Acquire) {
             hang();
+        }
+        if self.shared.acted.swap(false, Ordering::AcqRel) {
+            self.acted();
+        }
+        let act = self.shared.act.swap(0, Ordering::AcqRel);
+        if act != 0 {
+            self.act(f64::from_bits(act));
+            self.shared.acted.store(true, Ordering::Release);
+            self.host.shared().request_callback();
         }
         let host = self.host.shared();
         match f64::from(self.shared.on_main.swap(0, Ordering::Relaxed)) {
@@ -649,6 +692,8 @@ fn new_shared(host: HostSharedHandle<'_>, layout: usize) -> Shared<'_> {
         gesture: AtomicU32::new(0),
         on_main: AtomicU32::new(0),
         window: AtomicU32::new(0),
+        act: AtomicU64::new(0),
+        acted: AtomicBool::new(false),
         saves: Mutex::new(0),
         saved: Condvar::new(),
         main: main_loop::this_thread(),
@@ -1029,6 +1074,9 @@ impl PluginMainThreadParams for MainThread<'_> {
             WINDOW_SIZE => Some(self.windows.size.get()),
             WINDOW_SHOWN => Some(f64::from(u8::from(self.windows.shown.get()))),
             WINDOW_DESTROYS => Some(f64::from(self.windows.destroys.get())),
+            WINDOW_AROUND => Some(f64::from(self.around())),
+            WINDOW_AROUND_SIZE => Some(self.around_size()),
+            WINDOW_ACT => Some(0.0),
             FAULT_FRAME => Some(count(&shared.fault_frame)),
             DRONE_START => Some(count(&shared.drone_start)),
             DRONE_END => Some(count(&shared.drone_end)),

@@ -5,7 +5,10 @@
 //! file of the plugin has an event or the limit passes; the main queue runs
 //! meanwhile. What has an event is then found by `files::poll`, as on Linux.
 //!
-//! It opens no window and starts no `NSApplication`.
+//! It opens no window and starts no `NSApplication`. Once the user has opened
+//! a plugin's window, the application has started, and the wait is its wait
+//! for an event (`cocoa::wait`), in the same mode, which an event of the
+//! window server or of `cocoa::wake` ends; each source here wakes it so.
 
 use std::ffi::c_void;
 use std::io;
@@ -31,9 +34,11 @@ fn default_mode() -> Option<&'static CFRunLoopMode> {
     unsafe { kCFRunLoopDefaultMode }
 }
 
-/// Only ends the run of the loop, which then returns, since it returns once
-/// it has handled a source.
-unsafe extern "C-unwind" fn woke(_: *mut CFFileDescriptor, _: CFOptionFlags, _: *mut c_void) {}
+/// Ends the run of the loop, which then returns, since it returns once it
+/// has handled a source; the application's wait for an event needs one.
+unsafe extern "C-unwind" fn woke(_: *mut CFFileDescriptor, _: CFOptionFlags, _: *mut c_void) {
+    crate::cocoa::wake();
+}
 
 /// A number in the run loop of the thread that made it, until it is dropped.
 struct Source {
@@ -134,6 +139,10 @@ impl RunLoop {
             if let Some(source) = source {
                 source.listen(events(watched.flags));
             }
+        }
+        if crate::cocoa::started() {
+            crate::cocoa::wait(limit);
+            return;
         }
         let seconds = limit.map_or(LONGEST, |limit| limit.min(LONGEST));
         CFRunLoop::run_in_mode(default_mode(), seconds.as_secs_f64(), true);

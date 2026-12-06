@@ -10,6 +10,8 @@
 
 mod audio;
 mod callbacks;
+#[cfg(target_os = "macos")]
+mod cocoa;
 mod files;
 mod main_loop;
 mod parameters;

@@ -4,13 +4,21 @@
 //! [`WINDOW`](crate::WINDOW) allows. Its X11 window is real, on the display
 //! that the host's environment names, and the plugin watches its connection
 //! as a file of CLAP's `posix-fd-support`, as real plugins do. Its Wayland
-//! window is only said to open, since no test has a Wayland server.
+//! window is only said to open, since no test has a Wayland server. On macOS
+//! it supports Cocoa, embedded or floating, with a real view.
 //!
 //! A click in the X11 window changes the plugin as a user would: the left
 //! button makes a gesture on the gain, which the plugin reports in its next
-//! block or flush, and the right one marks its state as changed. Each call
-//! that CLAP does not allow, such as one after `destroy`, is kept in
-//! [`MISTAKES`](crate::MISTAKES) as [`MISTAKE_WINDOW`].
+//! block or flush, and the right one marks its state as changed. A left
+//! click in the Cocoa view makes the gesture in the plugin's next
+//! main-thread callback. Each call that CLAP does not allow, such as one
+//! after `destroy`, or a call of Cocoa that is not on the process's main
+//! thread, is kept in [`MISTAKES`](crate::MISTAKES) as [`MISTAKE_WINDOW`].
+//!
+//! A test on macOS cannot look at the windows of another process, so the
+//! plugin says what it sees of the window that holds its view in
+//! [`WINDOW_AROUND`](crate::WINDOW_AROUND), and acts on it as a user would
+//! when [`WINDOW_ACT`](crate::WINDOW_ACT) asks.
 
 use std::cell::Cell;
 use std::os::fd::RawFd;
@@ -51,6 +59,29 @@ pub const WINDOW_ALL: u32 = (1 << 6) - 1;
 pub const API_X11: f64 = 1.0;
 pub const API_WAYLAND: f64 = 2.0;
 pub const API_X11_FLOATING: f64 = 3.0;
+pub const API_COCOA: f64 = 4.0;
+pub const API_COCOA_FLOATING: f64 = 5.0;
+
+/// The title that the tests give a window.
+pub const TITLE: &str = "pathos test plugin - Track 2";
+
+/// Bits of [`WINDOW_AROUND`](crate::WINDOW_AROUND), about the window that
+/// last held the plugin's view: it is shown, has [`TITLE`], has a close
+/// button, can be resized by the user, and holds the view now.
+pub const AROUND_SHOWN: u32 = 1 << 0;
+pub const AROUND_TITLED: u32 = 1 << 1;
+pub const AROUND_CLOSABLE: u32 = 1 << 2;
+pub const AROUND_RESIZABLE: u32 = 1 << 3;
+pub const AROUND_HOLDS: u32 = 1 << 4;
+pub const AROUND_ALL: u32 = (1 << 5) - 1;
+
+/// Values of [`WINDOW_ACT`](crate::WINDOW_ACT): click the close button of
+/// the window, press Escape in it, click in the plugin's view with the left
+/// button, or do nothing but say that the host has had a round since.
+pub const ACT_CLOSE: f64 = 1.0;
+pub const ACT_ESCAPE: f64 = 2.0;
+pub const ACT_CLICK: f64 = 3.0;
+pub const ACT_SYNC: f64 = 4.0;
 
 /// The size that the window starts with.
 pub const START: GuiSize = GuiSize {
@@ -79,6 +110,8 @@ pub struct Gui {
     shown: bool,
     #[cfg(target_os = "linux")]
     x11: Option<x11::X11>,
+    #[cfg(target_os = "macos")]
+    cocoa: cocoa::Cocoa,
 }
 
 /// What the main thread keeps of the window.
@@ -90,6 +123,10 @@ pub struct Windows {
     pub size: Cell<f64>,
     pub shown: Cell<bool>,
     pub destroys: Cell<u32>,
+    /// The window that last held the plugin's view, which it keeps to look
+    /// at after the view is gone.
+    #[cfg(target_os = "macos")]
+    pub around: std::cell::RefCell<Option<cocoa::Around>>,
 }
 
 impl MainThread<'_> {
@@ -168,6 +205,61 @@ impl MainThread<'_> {
         }
     }
 
+    /// Acts on the window that holds the view as [`WINDOW_ACT`] asks, as a
+    /// user would. Only macOS has acts; elsewhere the plugin only says that
+    /// it acted.
+    ///
+    /// [`WINDOW_ACT`]: crate::WINDOW_ACT
+    pub fn act(&self, act: f64) {
+        self.check_thread();
+        #[cfg(target_os = "macos")]
+        {
+            let around = self.windows.around.borrow();
+            let gui = self.windows.gui.borrow();
+            let view = gui.as_ref().map(|gui| &gui.cocoa);
+            let acted = around.as_ref().is_some_and(|it| it.act(act, view));
+            if !acted {
+                self.window_mistake();
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = act;
+    }
+
+    /// Says that the plugin acted, in the main-thread callback after the one
+    /// in which it did, once it has done what the clicks since asked.
+    pub fn acted(&self) {
+        #[cfg(target_os = "macos")]
+        if cocoa::take_clicks() & (1 << 1) != 0 {
+            self.clicked(1);
+        }
+        self.changed();
+    }
+
+    /// The `AROUND_` bits of the window that last held the view.
+    pub fn around(&self) -> u32 {
+        #[cfg(target_os = "macos")]
+        {
+            let around = self.windows.around.borrow();
+            let gui = self.windows.gui.borrow();
+            let view = gui.as_ref().map(|gui| &gui.cocoa);
+            around.as_ref().map_or(0, |it| it.bits(view))
+        }
+        #[cfg(not(target_os = "macos"))]
+        0
+    }
+
+    /// The size of the content of that window, as [`packed`] gives it.
+    pub fn around_size(&self) -> f64 {
+        #[cfg(target_os = "macos")]
+        {
+            let around = self.windows.around.borrow();
+            around.as_ref().map_or(0.0, |it| packed(it.size()))
+        }
+        #[cfg(not(target_os = "macos"))]
+        0.0
+    }
+
     /// Asks the host for what [`WINDOW_ASKS`] and [`WINDOW_CLOSES`] say, in
     /// the call that shows the window and from another thread.
     fn ask(&self, floating: bool) {
@@ -196,12 +288,19 @@ impl MainThread<'_> {
 }
 
 fn supports(mode: u32, configuration: GuiConfiguration) -> bool {
-    if mode & WINDOW_NONE != 0 || !cfg!(target_os = "linux") {
+    if mode & WINDOW_NONE != 0 {
         return false;
     }
     let api = configuration.api_type;
+    let embeds = configuration.is_floating || mode & WINDOW_FLOATING_ONLY == 0;
+    if cfg!(target_os = "macos") {
+        return api == GuiApiType::COCOA && embeds;
+    }
+    if !cfg!(target_os = "linux") {
+        return false;
+    }
     if api == GuiApiType::X11 {
-        configuration.is_floating || mode & WINDOW_FLOATING_ONLY == 0
+        embeds
     } else {
         api == GuiApiType::WAYLAND && configuration.is_floating
     }
@@ -215,8 +314,13 @@ impl PluginGuiImpl for MainThread<'_> {
 
     fn get_preferred_api(&self) -> Option<GuiConfiguration<'_>> {
         let floating = self.mode() & WINDOW_FLOATING_ONLY != 0;
+        let api_type = if cfg!(target_os = "macos") {
+            GuiApiType::COCOA
+        } else {
+            GuiApiType::X11
+        };
         Some(GuiConfiguration {
-            api_type: GuiApiType::X11,
+            api_type,
             is_floating: floating,
         })
     }
@@ -229,10 +333,17 @@ impl PluginGuiImpl for MainThread<'_> {
             return Err(PluginError::Message("cannot create the window"));
         }
         let floating = configuration.is_floating;
-        let api = match (configuration.api_type == GuiApiType::X11, floating) {
-            (true, false) => API_X11,
-            (true, true) => API_X11_FLOATING,
-            _ => API_WAYLAND,
+        let api_type = configuration.api_type;
+        let api = if api_type == GuiApiType::X11 {
+            if floating { API_X11_FLOATING } else { API_X11 }
+        } else if api_type == GuiApiType::COCOA {
+            if floating {
+                API_COCOA_FLOATING
+            } else {
+                API_COCOA
+            }
+        } else {
+            API_WAYLAND
         };
         let created = Gui {
             api,
@@ -244,7 +355,16 @@ impl PluginGuiImpl for MainThread<'_> {
             } else {
                 Some(x11::X11::connect(self, floating, START)?)
             },
+            #[cfg(target_os = "macos")]
+            cocoa: cocoa::Cocoa::new(floating, START).ok_or_else(|| {
+                self.window_mistake();
+                PluginError::Message("Cocoa is not on this thread")
+            })?,
         };
+        #[cfg(target_os = "macos")]
+        if floating {
+            *self.windows.around.borrow_mut() = created.cocoa.floating();
+        }
         self.windows.api.set(api);
         self.keep(&created);
         *gui = Some(created);
@@ -261,7 +381,11 @@ impl PluginGuiImpl for MainThread<'_> {
         if let Some(x11) = gui.and_then(|gui| gui.x11) {
             x11.close(self);
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        if let Some(gui) = gui {
+            gui.cocoa.close();
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let _ = gui;
         self.windows.shown.set(false);
         self.windows.destroys.set(self.windows.destroys.get() + 1);
@@ -316,6 +440,8 @@ impl PluginGuiImpl for MainThread<'_> {
             if let Some(x11) = &mut gui.x11 {
                 x11.resize(size);
             }
+            #[cfg(target_os = "macos")]
+            gui.cocoa.resize(size);
             Ok(true)
         });
         match done {
@@ -335,13 +461,23 @@ impl PluginGuiImpl for MainThread<'_> {
     }
 
     fn set_parent(&self, window: Window) -> Result<(), PluginError> {
-        let parent = window.as_x11_handle();
         let set = self.with_gui(|gui| {
             #[cfg(target_os = "linux")]
-            if let (Some(x11), Some(parent)) = (&mut gui.x11, parent) {
+            if let (Some(x11), Some(parent)) = (&mut gui.x11, window.as_x11_handle()) {
                 return gui.api == API_X11 && x11.embed(parent as u32);
             }
-            let _ = (gui, parent);
+            #[cfg(target_os = "macos")]
+            if let Some(parent) = window.as_cocoa_nsview()
+                && gui.api == API_COCOA
+            {
+                // SAFETY: CLAP gives the plugin a view of the host, which
+                // lives until the plugin's window is destroyed.
+                let around = unsafe { gui.cocoa.embed(parent) };
+                let embedded = around.is_some();
+                *self.windows.around.borrow_mut() = around;
+                return embedded;
+            }
+            let _ = (gui, &window);
             false
         });
         if set != Some(true) {
@@ -361,6 +497,8 @@ impl PluginGuiImpl for MainThread<'_> {
             if let Some(x11) = &mut gui.x11 {
                 x11.title(title);
             }
+            #[cfg(target_os = "macos")]
+            gui.cocoa.title(title);
             let _ = (gui, title);
         });
     }
@@ -373,8 +511,10 @@ impl PluginGuiImpl for MainThread<'_> {
             {
                 return None;
             }
+            #[cfg(target_os = "macos")]
+            gui.cocoa.show(true);
             gui.shown = true;
-            Some(gui.api != API_X11)
+            Some(gui.api != API_X11 && gui.api != API_COCOA)
         });
         let Some(Some(floating)) = floating else {
             self.window_mistake();
@@ -393,6 +533,8 @@ impl PluginGuiImpl for MainThread<'_> {
             if let Some(x11) = &mut gui.x11 {
                 x11.hide();
             }
+            #[cfg(target_os = "macos")]
+            gui.cocoa.show(false);
             gui.shown = false;
         });
         if let Some(gui) = &*self.windows.gui.borrow() {
@@ -565,6 +707,250 @@ mod x11 {
             if let Some(files) = main.host.shared().get_extension::<HostPosixFd>() {
                 let _ = files.unregister_fd(&main.host, self.fd());
             }
+        }
+    }
+}
+
+/// The plugin's Cocoa view, in the host's window or in one of its own that
+/// floats, and what a user would do with the window that holds it.
+#[cfg(target_os = "macos")]
+pub mod cocoa {
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use clack_extensions::gui::GuiSize;
+    use objc2::rc::Retained;
+    use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
+    use objc2_app_kit::{
+        NSApplication, NSBackingStoreType, NSEvent, NSEventModifierFlags, NSEventType, NSView,
+        NSWindow, NSWindowStyleMask,
+    };
+    use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+
+    use super::{
+        ACT_CLICK, ACT_CLOSE, ACT_ESCAPE, ACT_SYNC, AROUND_CLOSABLE, AROUND_HOLDS,
+        AROUND_RESIZABLE, AROUND_SHOWN, AROUND_TITLED, TITLE,
+    };
+
+    /// The key code of Escape.
+    const ESCAPE: u16 = 53;
+
+    /// The buttons that clicked in a view of the plugin since the last look,
+    /// as bits. A view cannot borrow the plugin, so this is the process's.
+    static CLICKS: AtomicU32 = AtomicU32::new(0);
+
+    /// The buttons that clicked since the last call.
+    pub fn take_clicks() -> u32 {
+        CLICKS.swap(0, Ordering::Relaxed)
+    }
+
+    define_class!(
+        // SAFETY: NSView has no rule for a subclass that this breaks, and
+        // `View` does not implement Drop.
+        #[unsafe(super(NSView))]
+        #[thread_kind = MainThreadOnly]
+        struct View;
+
+        impl View {
+            /// A click reaches the view also in a window that is not active.
+            #[unsafe(method(acceptsFirstMouse:))]
+            fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
+                true
+            }
+
+            #[unsafe(method(mouseDown:))]
+            fn mouse_down(&self, _event: &NSEvent) {
+                CLICKS.fetch_or(1 << 1, Ordering::Relaxed);
+            }
+        }
+    );
+
+    fn ns_size(size: GuiSize) -> NSSize {
+        NSSize::new(f64::from(size.width), f64::from(size.height))
+    }
+
+    /// The view, and the window of its own if it floats.
+    pub struct Cocoa {
+        view: Retained<View>,
+        floating: Option<Retained<NSWindow>>,
+    }
+
+    impl Cocoa {
+        /// A view of `size`, in a window of its own if `floating`, or `None`
+        /// off the process's main thread.
+        pub fn new(floating: bool, size: GuiSize) -> Option<Self> {
+            let mtm = MainThreadMarker::new()?;
+            let frame = NSRect::new(NSPoint::new(0.0, 0.0), ns_size(size));
+            // SAFETY: `initWithFrame:` is the initializer of NSView, which
+            // `View` keeps, and it takes a rectangle.
+            let view: Retained<View> = unsafe { msg_send![View::alloc(mtm), initWithFrame: frame] };
+            let floating = floating.then(|| {
+                let style = NSWindowStyleMask::Titled;
+                let buffered = NSBackingStoreType::Buffered;
+                // SAFETY: a new window, with a rectangle, a style and a
+                // kind of buffer that AppKit has.
+                let window = unsafe {
+                    NSWindow::initWithContentRect_styleMask_backing_defer(
+                        NSWindow::alloc(mtm),
+                        frame,
+                        style,
+                        buffered,
+                        false,
+                    )
+                };
+                // SAFETY: the plugin keeps the window until after it closes
+                // it, so closing it must not release it.
+                unsafe { window.setReleasedWhenClosed(false) };
+                window.setContentView(Some(&view));
+                window
+            });
+            Some(Self { view, floating })
+        }
+
+        /// The window that floats, if it does.
+        pub fn floating(&self) -> Option<Around> {
+            self.floating.clone().map(Around)
+        }
+
+        /// Puts the view into the host's view `parent`, and returns the
+        /// window that holds it.
+        ///
+        /// # Safety
+        ///
+        /// `parent` is null or an `NSView` that lives until [`Self::close`].
+        pub unsafe fn embed(&self, parent: *mut c_void) -> Option<Around> {
+            if self.floating.is_some() {
+                return None;
+            }
+            // SAFETY: the caller's.
+            let parent = unsafe { parent.cast::<NSView>().as_ref() }?;
+            parent.addSubview(&self.view);
+            parent.window().map(Around)
+        }
+
+        pub fn title(&self, title: &str) {
+            if let Some(window) = &self.floating {
+                window.setTitle(&NSString::from_str(title));
+            }
+        }
+
+        pub fn show(&self, shown: bool) {
+            match &self.floating {
+                Some(window) if shown => window.makeKeyAndOrderFront(None),
+                Some(window) => window.orderOut(None),
+                None => self.view.setHidden(!shown),
+            }
+        }
+
+        pub fn resize(&self, size: GuiSize) {
+            match &self.floating {
+                Some(window) => window.setContentSize(ns_size(size)),
+                None => self.view.setFrameSize(ns_size(size)),
+            }
+        }
+
+        /// Takes the view out of the host's window, or closes the window
+        /// that floats.
+        pub fn close(self) {
+            self.view.removeFromSuperview();
+            if let Some(window) = &self.floating {
+                window.close();
+            }
+        }
+    }
+
+    /// A window that held the plugin's view.
+    pub struct Around(Retained<NSWindow>);
+
+    impl Around {
+        /// The `AROUND_` bits of the window, whose view is in `cocoa`.
+        pub fn bits(&self, cocoa: Option<&Cocoa>) -> u32 {
+            let window = &*self.0;
+            let style = window.styleMask();
+            let holder = cocoa.and_then(|cocoa| cocoa.view.window());
+            let holds = holder.is_some_and(|holder| std::ptr::eq(&*holder, window));
+            let titled = window.title().to_string() == TITLE;
+            let each = [
+                (window.isVisible(), AROUND_SHOWN),
+                (titled, AROUND_TITLED),
+                (style.contains(NSWindowStyleMask::Closable), AROUND_CLOSABLE),
+                (
+                    style.contains(NSWindowStyleMask::Resizable),
+                    AROUND_RESIZABLE,
+                ),
+                (holds, AROUND_HOLDS),
+            ];
+            each.into_iter()
+                .filter(|(has, _)| *has)
+                .fold(0, |bits, (_, bit)| bits | bit)
+        }
+
+        /// The size of its content.
+        pub fn size(&self) -> GuiSize {
+            let content = self.0.contentRectForFrameRect(self.0.frame()).size;
+            GuiSize {
+                width: content.width.round() as u32,
+                height: content.height.round() as u32,
+            }
+        }
+
+        /// Acts as a user would with the window, whose view is in `cocoa`:
+        /// clicks its close button, presses Escape in it, clicks in the view
+        /// or gives it a size. Returns whether it could.
+        pub fn act(&self, act: f64, cocoa: Option<&Cocoa>) -> bool {
+            let Some(mtm) = MainThreadMarker::new() else {
+                return false;
+            };
+            let window = &*self.0;
+            let app = NSApplication::sharedApplication(mtm);
+            let number = window.windowNumber();
+            let none = NSEventModifierFlags::empty();
+            match act {
+                ACT_CLOSE => window.performClose(None),
+                ACT_ESCAPE => {
+                    let escape = NSString::from_str("\u{1b}");
+                    let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+                        NSEventType::KeyDown,
+                        NSPoint::new(0.0, 0.0),
+                        none,
+                        0.0,
+                        number,
+                        None,
+                        &escape,
+                        &escape,
+                        false,
+                        ESCAPE,
+                    );
+                    let Some(event) = event else {
+                        return false;
+                    };
+                    app.postEvent_atStart(&event, false);
+                }
+                ACT_CLICK => {
+                    let Some(cocoa) = cocoa else {
+                        return false;
+                    };
+                    let bounds = cocoa.view.bounds();
+                    let middle = NSPoint::new(bounds.size.width / 2.0, bounds.size.height / 2.0);
+                    let at = cocoa.view.convertPoint_toView(middle, None);
+                    for kind in [NSEventType::LeftMouseDown, NSEventType::LeftMouseUp] {
+                        let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+                            kind, at, none, 0.0, number, None, 0, 1, 1.0,
+                        );
+                        let Some(event) = event else {
+                            return false;
+                        };
+                        app.postEvent_atStart(&event, false);
+                    }
+                }
+                ACT_SYNC => {}
+                packed if packed >= 65536.0 => {
+                    let width = (packed / 65536.0).floor();
+                    window.setContentSize(NSSize::new(width, packed - width * 65536.0));
+                }
+                _ => return false,
+            }
+            true
         }
     }
 }

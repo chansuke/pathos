@@ -9,6 +9,9 @@
 //! The host's process owns the window in which it embeds the plugin's, so it
 //! closes with the process. A user closes it with its close button or
 //! Escape; that closes only the window, and the app hears of it.
+//!
+//! The window of the host is the system's (`system`): an X11 one on Linux
+//! and a Cocoa one on macOS. Everything else here is the same on both.
 
 use std::ffi::CString;
 use std::os::fd::BorrowedFd;
@@ -20,30 +23,24 @@ use pathos_plugin_ipc::message::Reply;
 
 use super::{Failure, Plugin};
 use crate::callbacks::{DESTROYED, HIDDEN, HIDE, SHOW};
-use crate::window::{self, Kind, Screens};
+#[cfg(target_os = "macos")]
+use crate::cocoa as system;
+use crate::window::{self, Event, Kind, Screens};
 #[cfg(target_os = "linux")]
-use crate::x11;
+use crate::x11 as system;
 
-/// The most events of the display that one round of the main loop reads, so
-/// that a busy display leaves room for the rest.
-#[cfg(target_os = "linux")]
+/// The most events of the system that one round of the main loop handles,
+/// so that a busy display leaves room for the rest.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const EVENTS_AT_ONCE: usize = 64;
 
 /// The host's window, in which the plugin's is embedded. It is destroyed
 /// when it is dropped, which is after the plugin's window.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 struct Own {
-    display: x11::Display,
-    window: u32,
-    /// Its size as the display last had it from the host or the user.
+    host: system::HostWindow,
+    /// Its size as the system last had it from the host or the user.
     size: GuiSize,
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for Own {
-    fn drop(&mut self) {
-        self.display.destroy(self.window);
-    }
 }
 
 /// A window that the plugin created and has not destroyed.
@@ -52,7 +49,7 @@ pub struct Open {
     size: GuiSize,
     resizable: bool,
     shown: bool,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     own: Option<Own>,
 }
 
@@ -65,20 +62,20 @@ impl Open {
             },
             resizable: false,
             shown: false,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             own: None,
         }
     }
 
     /// Lets the host's window go, once the plugin's window is destroyed.
     fn release(self) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let _destroyed_here = self.own;
     }
 
     /// Makes the host's window, and gives it to the plugin as the parent of
     /// its window.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn embed(
         &mut self,
         gui: PluginGui,
@@ -89,24 +86,17 @@ impl Open {
         let size = gui.get_size(handle).and_then(window::asked);
         self.size = size.ok_or("it gives no size, or one that is too large")?;
         self.resizable = gui.can_resize(handle);
-        let name = screens.x11.as_deref().ok_or_else(window::no_kind)?;
-        let mut display = x11::Display::connect(name)?;
         let outer = window::around(self.size);
-        let id = display.create(title, outer, self.resizable)?;
-        let own = self.own.insert(Own {
-            display,
-            window: id,
-            size: outer,
-        });
-        let parent = clack_extensions::gui::Window::from_x11_handle(id.into());
+        let host = system::HostWindow::open(screens, title, outer, self.resizable)?;
+        let own = self.own.insert(Own { host, size: outer });
         // SAFETY: the host's window lives until `Own` is dropped, which is
         // only after the plugin's window is destroyed (`destroy`).
-        unsafe { gui.set_parent(handle, parent) }.map_err(|error| error.to_string())?;
-        own.display.show(own.window);
+        unsafe { gui.set_parent(handle, own.host.parent()) }.map_err(|error| error.to_string())?;
+        own.host.show();
         Ok(())
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     fn embed(
         &mut self,
         _gui: PluginGui,
@@ -119,12 +109,12 @@ impl Open {
 
     /// Shows or hides the host's window.
     fn show_own(&self, shown: bool) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(own) = &self.own {
             if shown {
-                own.display.show(own.window);
+                own.host.show();
             } else {
-                own.display.hide(own.window);
+                own.host.hide();
             }
         }
         let _ = shown;
@@ -133,24 +123,32 @@ impl Open {
     /// Makes the host's window fit a plugin's window of `size`.
     fn fit(&mut self, size: GuiSize) {
         self.size = size;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(own) = &mut self.own {
             let outer = window::around(size);
             if outer != own.size {
                 own.size = outer;
-                own.display.resize(own.window, outer);
+                own.host.resize(outer);
             }
         }
     }
 
-    /// Returns once the display has shown the window.
+    /// Returns once the system has shown the window.
     fn sync(&self) -> Result<(), Failure> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(own) = &self.own {
-            own.display.sync()?;
+            own.host.sync()?;
         }
         Ok(())
     }
+}
+
+/// Readies the system for a window, before the plugin creates one.
+fn prepare() -> Result<(), Failure> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    return system::prepare();
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    Err(window::no_kind())
 }
 
 /// Opens a window of `kind`, which the plugin has created, and shows it. If
@@ -163,7 +161,7 @@ fn start(
     screens: &Screens,
 ) -> Result<Open, Failure> {
     let mut open = Open::new();
-    let started = if kind == Kind::X11 {
+    let started = if kind.is_embedded() {
         open.embed(gui, handle, title, screens)
     } else {
         if let Ok(title) = CString::new(title) {
@@ -197,6 +195,8 @@ impl Plugin {
     /// Opens the plugin's window with `title`, of the first kind that the
     /// plugin supports on `screens`, or shows it again. A kind whose window
     /// fails after the plugin created it is not followed by another one.
+    /// The system is prepared for windows only once the plugin supports one
+    /// of them, so a plugin without one starts nothing of the system.
     pub fn open_window(&mut self, title: &str, screens: &Screens) -> Result<(), Failure> {
         let gui = self.gui().ok_or("the plugin has no window of its own")?;
         if self.window.is_some() {
@@ -211,11 +211,15 @@ impl Plugin {
         self.asked.window.clear();
         let handle = self.instance.plugin_handle();
         let mut refused = Vec::new();
-        for kind in kinds {
-            let configuration = kind.configuration();
-            if !gui.is_api_supported(&handle, configuration)
-                || gui.create(&handle, configuration).is_err()
-            {
+        let (supported, unsupported): (Vec<_>, Vec<_>) = kinds
+            .into_iter()
+            .partition(|kind| gui.is_api_supported(&handle, kind.configuration()));
+        refused.extend(unsupported.into_iter().map(Kind::name));
+        if !supported.is_empty() {
+            prepare()?;
+        }
+        for kind in supported {
+            if gui.create(&handle, kind.configuration()).is_err() {
                 refused.push(kind.name());
                 continue;
             }
@@ -278,7 +282,8 @@ impl Plugin {
 
     /// Does what the plugin asked of its window, and what the user did with
     /// the host's window, and tells the app when the window closed. Returns
-    /// whether events of the display may still wait.
+    /// whether events of the system may still wait. On macOS they are the
+    /// process's, so they are handled also without a window.
     pub fn serve_window(&mut self, tell: &mut impl FnMut(Reply)) -> bool {
         let asked = &self.asked.window;
         let closed = asked.closed.swap(0, Ordering::AcqRel);
@@ -286,12 +291,12 @@ impl Plugin {
         let size = asked.size.swap(0, Ordering::AcqRel);
         let hints = asked.hints.swap(false, Ordering::AcqRel);
         let Some(open) = &mut self.window else {
-            return false;
+            return self.window_events(tell);
         };
         if closed == DESTROYED {
             self.window_destroyed();
             tell(Reply::WindowClosed);
-            return false;
+            return self.window_events(tell);
         }
         if closed == HIDDEN {
             // The plugin hid its window itself.
@@ -322,38 +327,38 @@ impl Plugin {
             return;
         };
         open.resizable = gui.can_resize(&self.instance.plugin_handle());
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(own) = &open.own {
-            let _ = own.display.limit(own.window, own.size, open.resizable);
+            let _ = own.host.limit(own.size, open.resizable);
         }
     }
 
-    #[cfg(target_os = "linux")]
+    /// Handles at most [`EVENTS_AT_ONCE`] events of the system, and does
+    /// what the user did with the host's window. Returns whether more
+    /// events may wait.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn window_events(&mut self, tell: &mut impl FnMut(Reply)) -> bool {
         let own = self.window.as_mut().and_then(|open| open.own.as_mut());
-        let Some(own) = own else {
-            return false;
-        };
-        let (events, more) = own.display.events(own.window, EVENTS_AT_ONCE);
+        let (events, more) = system::events(own.map(|own| &mut own.host), EVENTS_AT_ONCE);
         for event in events {
             match event {
-                x11::Event::Close => {
+                Event::Close => {
                     self.close_window();
                     tell(Reply::WindowClosed);
-                    return false;
+                    return more;
                 }
-                x11::Event::Gone => {
+                Event::Gone => {
                     self.window_destroyed();
                     tell(Reply::WindowClosed);
-                    return false;
+                    return more;
                 }
-                x11::Event::Resized(size) => self.resized(size),
+                Event::Resized(size) => self.resized(size),
             }
         }
         more
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     fn window_events(&mut self, _tell: &mut impl FnMut(Reply)) -> bool {
         false
     }
@@ -361,7 +366,7 @@ impl Plugin {
     /// The user gave the host's window the size `to`. The plugin adjusts it
     /// and takes it if it can resize; otherwise, or if it refuses, the
     /// window gets back the size of the plugin's.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn resized(&mut self, to: GuiSize) {
         let gui = self.gui();
         let handle = self.instance.plugin_handle();
@@ -385,24 +390,23 @@ impl Plugin {
         open.fit(open.size);
     }
 
-    /// The file of the display of the host's window, if one is open.
+    /// The file of the display of the host's window, if one is open and the
+    /// system has one: only X11 does.
     pub fn window_fd(&self) -> Option<BorrowedFd<'_>> {
-        #[cfg(target_os = "linux")]
-        return self
-            .window
-            .as_ref()?
-            .own
-            .as_ref()
-            .map(|own| own.display.fd());
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return system::fd(self.window.as_ref()?.own.as_ref().map(|own| &own.host));
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         None
     }
 }
 
 /// The test plugin in the process of the test, with a floating Wayland
 /// window, which needs no display: the plugin only says that it opens.
-/// `tests/window.rs` opens real X11 windows on a display of its own.
+/// `tests/window.rs` opens real X11 windows on a display of its own, and
+/// real Cocoa windows on macOS, which only the main thread of a process may
+/// open, so these run only on Linux.
 #[cfg(test)]
+#[cfg(target_os = "linux")]
 mod tests {
     use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
 
