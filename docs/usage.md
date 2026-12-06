@@ -114,9 +114,12 @@ inside a plugin are not saved, and no window of a plugin opens yet.
 - A plugin that ended after it played starts again after 1, 5 and 30 seconds,
   and then only with `Load again`. One that could not start needs
   `Load again` at once.
-- A change of the plugin's state or parameters, such as from an undo or a
-  proposal, starts the plugin again with them. Removing or changing the
-  plugin, or opening a project, ends it, and an undo does not start it again.
+- A change of the plugin's parameters, such as from an undo or a proposal,
+  reaches the playing plugin at the start of its next block of audio, without
+  a restart. The undo of a parameter's first value, and a change of the
+  state, start the plugin again with all of its settings. Removing or
+  changing the plugin, or opening a project, ends it, and an undo does not
+  start it again.
   `Unload` ends it at once, also while it loads.
 - The plugin plays what the project has: its state and parameters if the
   project has some, and otherwise its default sound. Since there is no window

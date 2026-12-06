@@ -2058,8 +2058,9 @@ mod tests {
 
     /// Playing, an agent's proposal, undo, redo and opening a project start
     /// no plugin. A plugin that is gone ends, and coming back does not start
-    /// it. A new voice of a loaded plugin starts it again with that voice,
-    /// and news of another document changes nothing.
+    /// it. A new voice of a loaded plugin whose run has no thread yet starts
+    /// it again with that voice, and news of another document changes
+    /// nothing.
     #[test]
     fn only_a_click_starts_a_plugin() {
         let scratch = Scratch::new("only-click");

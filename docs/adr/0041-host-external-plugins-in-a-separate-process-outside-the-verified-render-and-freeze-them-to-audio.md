@@ -184,9 +184,13 @@ still those of the click. `Load all` starts the unfrozen CLAP plugins that the
 project has at the click, one after another, and a failure does not stop the
 next. A frozen track is not loaded, and a freeze leaves a loaded plugin
 without blocks. A run that ended after it played starts again after 1, 5 and
-30 seconds; one that could not start waits for the user. Until a host can
-take new values, a change of the state or the parameters of a loaded plugin
-starts its run again from the same file. Nothing that changes inside a plugin
+30 seconds; one that could not start waits for the user. A change that only
+sets values of a loaded plugin goes to its run, which sends them to the
+host as one group, in the order of the edits, and says when the plugin has
+them; a run that cannot set them ends and starts again with the project's
+voice. Until a host can load a state while it plays, a change of the state,
+or one that removes a value, such as the undo of the first value of a
+parameter, starts the run again from the same file. Nothing that changes inside a plugin
 is saved yet, and the window says so. Each block of a live plugin is the
 fewest whole callbacks of the audio device that make at least 512 frames, or
 1024 frames while the length of a callback is not known; a device whose

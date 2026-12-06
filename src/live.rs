@@ -15,7 +15,7 @@ use std::time::Duration;
 use pathos_assets::AssetFolder;
 use pathos_core::Project;
 use pathos_live::session::{Click, News, NotLoaded, Plan, Session, Status, What};
-use pathos_live::voice::Voice;
+use pathos_live::voice::{Sync, Voice};
 use pathos_playback::live::{Format, LiveEnds, LiveReport, LiveState};
 use pathos_plugins::live::{LiveNews, LiveRun, LiveStart, Said};
 
@@ -170,22 +170,34 @@ impl Live {
         self.refused.clear();
     }
 
-    /// Brings each run to the voice of its track after an edit. Until a
-    /// host can take a new voice, a run whose voice changed starts again
-    /// with it, from the file of the run.
+    /// Brings each run to the voice of its track after an edit. A run whose
+    /// thread runs gets a change of values only. Until a host can load a
+    /// state, a run that needs more, or has no thread yet, starts again with
+    /// the new voice, from the file of the run.
     pub fn sync(
         &mut self,
         voice_of: impl FnMut(u64) -> Option<Voice>,
         folder: Option<&AssetFolder>,
     ) {
         for plan in self.session.sync(voice_of) {
-            let Plan::Voice { track, voice, .. } = plan else {
+            let Plan::Voice {
+                track,
+                number,
+                voice,
+                how,
+                ..
+            } = plan
+            else {
                 self.carry_out(plan, folder, None);
                 continue;
             };
             let Some(run) = self.runs.get(&track) else {
                 continue;
             };
+            if let (Sync::Change(values), Some(thread)) = (how, &run.thread) {
+                thread.set(number, values);
+                continue;
+            }
             let (file, format) = (run.file.clone(), run.format);
             self.session.unload(track);
             self.stop(track);
@@ -475,6 +487,7 @@ mod tests {
     use std::num::NonZeroU32;
 
     use pathos_core::{Document, Edit, PluginFormat};
+    use pathos_plugin_ipc::app::HostProgram;
     use pathos_plugin_ipc::block::{Event, Frame, Transport};
     use pathos_plugin_ipc::ring::{Exchanged, Taken};
     use pathos_plugin_ipc::ring::{Link, Played};
@@ -636,9 +649,9 @@ mod tests {
         assert_eq!(live.status(0), Status::Loading);
     }
 
-    /// A run whose voice changes starts again with it, from its file and
-    /// with its blocks, until a host takes a new voice. One that loses its
-    /// plugin ends, and a track that was not loaded starts nothing.
+    /// A run without a thread yet, whose voice changes, starts again with
+    /// it, from its file and with its blocks. One that loses its plugin
+    /// ends, and a track that was not loaded starts nothing.
     #[test]
     fn a_new_voice_starts_the_run_again() {
         let before = project(&TWO);
@@ -666,6 +679,52 @@ mod tests {
         assert_eq!(starts(&mut live), []);
         assert_eq!(live.status(0), Status::Off);
         assert_eq!(PluginFormat::Clap, voice(1).unwrap().format);
+    }
+
+    /// The run of a thread gets a change of values and plays on, also when
+    /// an undo takes a value back to one that the voice had. An undo of the
+    /// first value of a parameter reloads the whole voice, so the run starts
+    /// again with it.
+    #[test]
+    fn a_change_of_values_goes_to_the_running_plugin() {
+        let mut live = Live::default();
+        load(&mut live, &project(&TWO), 0);
+        let start = live.take_starts().remove(0);
+        let program = HostProgram::new("/nonexistent/pathos-plugin-host");
+        let thread = start.spawn(program, |_| {});
+        live.spawned(0, 1, thread, NOW);
+        assert!(live.ready(0, 0, 1, 0, NOW, end));
+        // A snapshot keeps the state of the run while it plays.
+        let _snapshot = live.ends().of(2);
+
+        let set = |value: f64| format!("set-plugin-parameter 0 3 {}", value.to_bits());
+        let with = |values: &[f64]| {
+            let lines = values.iter().map(|value| set(*value));
+            let lines: Vec<_> = TWO
+                .iter()
+                .map(|line| line.to_string())
+                .chain(lines)
+                .collect();
+            project(&lines.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        for values in [&[1.0][..], &[1.0, 0.5], &[1.0]] {
+            live.sync(|track| Voice::of(&with(values), track), None);
+            assert_eq!(starts(&mut live), [], "{values:?}");
+            assert_eq!(live.status(0), Status::Live);
+            assert_eq!(played(&mut live, 2), [true, false]);
+        }
+        let done = LiveNews {
+            document: 0,
+            track: 0,
+            run: 1,
+            said: Said::Done { number: 4 },
+        };
+        assert!(live.hear(done, NOW));
+        assert_eq!(live.status(0), Status::Live);
+
+        live.sync(|track| Voice::of(&with(&[]), track), None);
+        assert_eq!(starts(&mut live), [(0, 2, file(0))]);
+        assert_eq!(live.status(0), Status::Loading);
     }
 
     /// `Load all` starts each unfrozen CLAP plugin that is not loaded and
