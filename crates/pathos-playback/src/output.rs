@@ -4,19 +4,69 @@ use std::fmt;
 use std::num::NonZeroU32;
 #[cfg(not(loom))]
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[cfg(loom)]
 use loom::sync::Arc;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample, StreamConfig};
+use pathos_plugin_ipc::ring::MAX_FRAMES;
 
 use crate::engine::{Engine, Snapshot, Transport};
 use crate::handoff::{Publisher, handoff};
+use crate::live::Format;
 
 /// The samples converted at once from the engine's `f32` to the device's
 /// format, allocated before the stream starts.
 const BUFFER: usize = 8192;
+
+/// The fewest frames of a block of a live plugin: 10.7 ms at 48 kHz for the
+/// host to give its result (ADR 41).
+pub const SHORTEST_BLOCK: usize = 512;
+
+/// The frames of a block of a live plugin while the length of the device's
+/// callbacks is not known.
+pub const UNKNOWN_CALLBACK_BLOCK: usize = 1024;
+
+/// Why a live plugin cannot play on the device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TooLong {
+    /// The frames of the device's longest callback.
+    pub callback: usize,
+}
+
+impl fmt::Display for TooLong {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "the audio device asks for {} frames at once, and a live plugin can take at most {MAX_FRAMES}",
+            self.callback
+        )
+    }
+}
+
+impl std::error::Error for TooLong {}
+
+/// The frames of each block of a live plugin, for a device whose longest
+/// callback has `callback` frames, or `0` if it is not known: the shortest
+/// whole number of callbacks that is at least [`SHORTEST_BLOCK`], so that
+/// the host has time for each block, or [`UNKNOWN_CALLBACK_BLOCK`].
+pub fn live_block(callback: usize) -> Result<usize, TooLong> {
+    match callback {
+        0 => Ok(UNKNOWN_CALLBACK_BLOCK),
+        1..=MAX_FRAMES => Ok(callback * SHORTEST_BLOCK.div_ceil(callback)),
+        _ => Err(TooLong { callback }),
+    }
+}
+
+/// Keeps in `longest` the frames of the longest callback, of which this one
+/// has `samples` samples of `channels` channels.
+pub fn note_callback(longest: &AtomicUsize, samples: usize, channels: usize) {
+    if let Some(frames) = samples.checked_div(channels) {
+        longest.fetch_max(frames, Ordering::Relaxed);
+    }
+}
 
 #[derive(Debug)]
 pub struct OutputError(String);
@@ -40,6 +90,11 @@ pub struct Output {
     publisher: Publisher<Snapshot>,
     transport: Arc<Transport>,
     sample_rate: NonZeroU32,
+    /// The frames of each callback, as the device said before the first one.
+    /// It is a hint, and `0` if the device did not say.
+    callback: usize,
+    /// The frames of the longest callback so far.
+    longest: std::sync::Arc<AtomicUsize>,
 }
 
 impl Output {
@@ -57,19 +112,37 @@ impl Output {
         let (publisher, player) = handoff();
         let transport = Arc::new(Transport::default());
         let engine = Engine::new(player, transport.clone());
+        let longest = std::sync::Arc::new(AtomicUsize::new(0));
+        let measured = longest.clone();
         let stream = match sample_format {
-            SampleFormat::F32 => build::<f32>(&device, &config, engine),
-            SampleFormat::I16 => build::<i16>(&device, &config, engine),
-            SampleFormat::I32 => build::<i32>(&device, &config, engine),
-            SampleFormat::U16 => build::<u16>(&device, &config, engine),
+            SampleFormat::F32 => build::<f32>(&device, &config, engine, measured),
+            SampleFormat::I16 => build::<i16>(&device, &config, engine, measured),
+            SampleFormat::I32 => build::<i32>(&device, &config, engine, measured),
+            SampleFormat::U16 => build::<u16>(&device, &config, engine, measured),
             format => return Err(OutputError(format!("unsupported sample format {format}"))),
         }?;
+        // Before the first callback, so that it is the device's own hint.
+        let callback = stream.buffer_size().map_or(0, |frames| frames as usize);
         stream.play().map_err(error("cannot start the stream"))?;
         Ok(Self {
             _stream: stream,
             publisher,
             transport,
             sample_rate,
+            callback,
+            longest,
+        })
+    }
+
+    /// The rate and the block of a live plugin that starts now, for the
+    /// longest callback that the device said or had so far. A callback can
+    /// be longer later, and the blocks of a plugin that started before are
+    /// then late until it starts again.
+    pub fn live_format(&self) -> Result<Format, TooLong> {
+        let callback = self.callback.max(self.longest.load(Ordering::Relaxed));
+        Ok(Format {
+            rate: self.sample_rate,
+            block: live_block(callback)?,
         })
     }
 
@@ -136,6 +209,7 @@ fn build<T>(
     device: &cpal::Device,
     config: &StreamConfig,
     mut engine: Engine,
+    longest: std::sync::Arc<AtomicUsize>,
 ) -> Result<cpal::Stream, OutputError>
 where
     T: SizedSample + FromSample<f32>,
@@ -146,6 +220,9 @@ where
         .build_output_stream(
             *config,
             move |data: &mut [T], _| {
+                // Here, since the engine can be called more than once in a
+                // callback.
+                note_callback(&longest, data.len(), channels);
                 fill_device(data, &mut buffer, channels, |samples, channels| {
                     engine.fill(samples, channels);
                 });
@@ -290,6 +367,43 @@ mod tests {
         }
     }
 
+    /// A block is a whole number of callbacks and at least the shortest
+    /// block, and one callback if that is longer. It has the most frames
+    /// that the ring takes, and no longer callback can play live.
+    #[test]
+    fn a_block_is_the_fewest_callbacks_that_give_the_host_time() {
+        let blocks = [1, 2, 3, 100, 128, 256, 300, 511, 512, 513, 1000, 4096]
+            .map(|callback| live_block(callback).unwrap());
+        let expected = [
+            512, 512, 513, 600, 512, 512, 600, 1022, 512, 513, 1000, 4096,
+        ];
+        assert_eq!(blocks, expected);
+        for callback in 1..=MAX_FRAMES {
+            let block = live_block(callback).unwrap();
+            assert!(block >= SHORTEST_BLOCK && block.is_multiple_of(callback));
+            assert!(block < SHORTEST_BLOCK + callback && block <= MAX_FRAMES);
+        }
+        assert_eq!(live_block(0), Ok(UNKNOWN_CALLBACK_BLOCK));
+        let callback = MAX_FRAMES + 1;
+        assert_eq!(live_block(callback), Err(TooLong { callback }));
+        let said = "the audio device asks for 8193 frames at once, and a live plugin can take at most 8192";
+        assert_eq!(TooLong { callback }.to_string(), said);
+    }
+
+    /// The longest callback counts its frames, also of a device with no
+    /// channels, which plays nothing.
+    #[test]
+    fn the_longest_callback_is_kept() {
+        let longest = AtomicUsize::new(0);
+        for (samples, channels, frames) in [(0, 0, 0), (512, 2, 256), (300, 1, 300), (512, 2, 300)]
+        {
+            note_callback(&longest, samples, channels);
+            assert_eq!(longest.load(Ordering::Relaxed), frames);
+        }
+        note_callback(&longest, 900, 0);
+        assert_eq!(longest.load(Ordering::Relaxed), 300);
+    }
+
     /// A stream without an audio device. The test runs the engine instead.
     #[cfg(not(loom))]
     struct NoDevice;
@@ -313,6 +427,34 @@ mod tests {
         }
     }
 
+    /// A live plugin gets blocks for the longest callback that the device
+    /// said or had, at the device's rate.
+    #[cfg(not(loom))]
+    #[test]
+    fn a_live_plugin_gets_blocks_for_the_longest_callback() {
+        let (publisher, _player) = handoff();
+        let rate = NonZeroU32::new(44_100).unwrap();
+        let mut output = Output {
+            _stream: cpal::platform::CustomStream::from_stream(NoDevice).into(),
+            publisher,
+            transport: Arc::default(),
+            sample_rate: rate,
+            callback: 0,
+            longest: std::sync::Arc::default(),
+        };
+        let format = |block| Ok(Format { rate, block });
+        assert_eq!(output.live_format(), format(UNKNOWN_CALLBACK_BLOCK));
+        output.longest.store(300, Ordering::Relaxed);
+        assert_eq!(output.live_format(), format(600));
+        output.callback = 256;
+        assert_eq!(output.live_format(), format(600));
+        output.callback = 700;
+        assert_eq!(output.live_format(), format(700));
+        output.longest.store(MAX_FRAMES + 1, Ordering::Relaxed);
+        let callback = MAX_FRAMES + 1;
+        assert_eq!(output.live_format(), Err(TooLong { callback }));
+    }
+
     /// Each published snapshot is played from the next block on. Publishing
     /// one also frees the one before, so that the third is not held back.
     #[cfg(not(loom))]
@@ -327,6 +469,8 @@ mod tests {
             publisher,
             transport,
             sample_rate,
+            callback: 0,
+            longest: std::sync::Arc::default(),
         };
         output.transport().play();
         let mut states = crate::state::States::default();
