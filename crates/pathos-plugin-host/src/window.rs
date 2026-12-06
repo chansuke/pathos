@@ -14,6 +14,10 @@ use clack_extensions::gui::{GuiApiType, GuiConfiguration, GuiSize};
 
 /// The smallest side of the host's window. A plugin's smaller window sits in
 /// its corner.
+#[cfg_attr(
+    not(any(target_os = "linux", test)),
+    expect(dead_code, reason = "only Linux embeds a plugin's window so far")
+)]
 pub const SMALLEST: u32 = 100;
 /// The largest side of a plugin's window that the host takes.
 pub const LARGEST: u32 = 16_384;
@@ -105,6 +109,10 @@ pub fn asked(size: GuiSize) -> Option<GuiSize> {
 
 /// The size of the host's window around a plugin's window of `size`: at
 /// least [`SMALLEST`] on each side.
+#[cfg_attr(
+    not(any(target_os = "linux", test)),
+    expect(dead_code, reason = "only Linux embeds a plugin's window so far")
+)]
 pub fn around(size: GuiSize) -> GuiSize {
     GuiSize {
         width: size.width.max(SMALLEST),

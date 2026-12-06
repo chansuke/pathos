@@ -15,10 +15,10 @@ use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use pathos_plugin_ipc::app::{Host, HostError, HostProgram, News, Status};
-use pathos_plugin_ipc::wait::{Deadline, pipe};
-use pathos_test_plugin::window::{API_WAYLAND, WINDOW_FLOATING_ONLY, WINDOW_NONE};
-use pathos_test_plugin::{ID, MISTAKES, WINDOW, WINDOW_API, WINDOW_DESTROYS};
+use pathos_plugin_ipc::app::{Host, HostError, HostProgram};
+use pathos_plugin_ipc::wait::Deadline;
+use pathos_test_plugin::window::WINDOW_NONE;
+use pathos_test_plugin::{ID, MISTAKES, WINDOW, WINDOW_API};
 
 const TITLE: &str = "pathos test plugin - Track 2";
 
@@ -53,8 +53,14 @@ fn value(host: &mut Host, id: u32) -> f64 {
 
 /// Waits until the news that the host sent since the last call has what
 /// `wanted` looks for, and returns all of it.
-fn wait_for(host: &mut Host, wanted: impl Fn(&News) -> bool) -> News {
-    let (wake, _waker) = pipe().unwrap();
+#[cfg(target_os = "linux")]
+fn wait_for(
+    host: &mut Host,
+    wanted: impl Fn(&pathos_plugin_ipc::app::News) -> bool,
+) -> pathos_plugin_ipc::app::News {
+    use pathos_plugin_ipc::app::{News, Status};
+
+    let (wake, _waker) = pathos_plugin_ipc::wait::pipe().unwrap();
     let deadline = soon();
     let mut news = News::default();
     loop {
@@ -105,6 +111,9 @@ fn a_window_that_cannot_open_says_why_and_the_plugin_goes_on() {
 #[cfg(target_os = "linux")]
 #[test]
 fn wayland_alone_gets_a_floating_window() {
+    use pathos_test_plugin::WINDOW_DESTROYS;
+    use pathos_test_plugin::window::{API_WAYLAND, WINDOW_FLOATING_ONLY};
+
     let mut host = load(None, true, 0);
     host.open_window(TITLE, soon()).unwrap();
     assert_eq!(value(&mut host, WINDOW_API), API_WAYLAND);
@@ -127,9 +136,9 @@ mod x11 {
     use pathos_plugin_ipc::message::Change;
     use pathos_test_plugin::window::{
         API_X11, API_X11_FLOATING, ASKED, START, STEP, WIDEST, WINDOW_ASKS, WINDOW_CLOSES,
-        WINDOW_FIXED, WINDOW_TELLS, packed,
+        WINDOW_FIXED, WINDOW_FLOATING_ONLY, WINDOW_TELLS, packed,
     };
-    use pathos_test_plugin::{GAIN, GESTURE_GAIN, WINDOW_SHOWN, WINDOW_SIZE};
+    use pathos_test_plugin::{GAIN, GESTURE_GAIN, WINDOW_DESTROYS, WINDOW_SHOWN, WINDOW_SIZE};
     use x11rb::connection::Connection;
     use x11rb::properties::WmSizeHints;
     use x11rb::protocol::Event;

@@ -70,6 +70,12 @@ impl Open {
         }
     }
 
+    /// Lets the host's window go, once the plugin's window is destroyed.
+    fn release(self) {
+        #[cfg(target_os = "linux")]
+        let _destroyed_here = self.own;
+    }
+
     /// Makes the host's window, and gives it to the plugin as the parent of
     /// its window.
     #[cfg(target_os = "linux")]
@@ -177,7 +183,7 @@ fn start(
         Err(reason) => {
             gui.destroy(handle);
             // The host's window goes after the plugin's.
-            drop(open);
+            open.release();
             Err(format!("its {} window cannot open: {reason}", kind.name()))
         }
     }
@@ -235,7 +241,7 @@ impl Plugin {
             }
             gui.destroy(&handle);
         }
-        drop(open);
+        open.release();
     }
 
     /// Destroys the plugin's window, which it has destroyed or whose parent
@@ -247,7 +253,7 @@ impl Plugin {
         if let Some(gui) = self.gui() {
             gui.destroy(&self.instance.plugin_handle());
         }
-        drop(open);
+        open.release();
     }
 
     fn set_shown(&mut self, shown: bool) -> Result<(), Failure> {

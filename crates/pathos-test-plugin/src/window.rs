@@ -262,7 +262,7 @@ impl PluginGuiImpl for MainThread<'_> {
             x11.close(self);
         }
         #[cfg(not(target_os = "linux"))]
-        drop(gui);
+        let _ = gui;
         self.windows.shown.set(false);
         self.windows.destroys.set(self.windows.destroys.get() + 1);
         self.tell();
