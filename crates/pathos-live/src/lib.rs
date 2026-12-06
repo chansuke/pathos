@@ -3,5 +3,6 @@
 //! starts again. This crate starts no process, reads no clock and opens no
 //! file; the window does what it says.
 
+pub mod gesture;
 pub mod session;
 pub mod voice;
