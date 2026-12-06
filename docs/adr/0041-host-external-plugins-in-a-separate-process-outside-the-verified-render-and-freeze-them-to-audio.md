@@ -58,7 +58,10 @@ talks to it over a socket that the host inherits, since plugins print to the
 standard output. The messages have a version and a largest length, and neither
 process trusts what the other sends. The app ends a host that breaks the
 protocol, does not answer in time, or leaves a block of playback waiting for
-two seconds. The app can also cancel every wait for a host's messages, also
+two seconds. It also looks at the blocks every 100 ms while a request of
+playback waits, so that a long request cannot hide a hang. Each look counts
+at most 200 ms, so that a late look or a sleep of the system is not a hang by
+itself. The app can also cancel every wait for a host's messages, also
 while the host starts or its plugin hangs, and between messages that keep
 arriving. This kills the host with its process group, as a timeout does, but
 it is reported as a cancel. A host ends at once when the app does, even while
@@ -137,7 +140,11 @@ sides check these values. Playback can send a song, but the app's playback
 does not send one yet. This adds only data to the request and no step, so
 `tla/PluginBlocks.tla` needs no change. A restart that the plugin asks for
 during playback is done between blocks, and the app is told the new latency;
-during a freeze it is put off.
+during a freeze it is put off. The host says that it restarts before it
+deactivates the plugin. Until it says that it has, blocks may wait for two
+minutes instead of two seconds, since an activation can be slow. A host that
+says so twice, or says that it has restarted without saying that it
+restarts, breaks the protocol.
 
 `pathos-plugins` finds the installed plugins and freezes tracks, and only the
 window uses it. Plugin code runs only after the user has clicked a button that
