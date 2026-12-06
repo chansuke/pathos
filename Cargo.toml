@@ -36,6 +36,7 @@ members = [
     "crates/pathos-core",
     "crates/pathos-dsp",
     "crates/pathos-folder",
+    "crates/pathos-live",
     "crates/pathos-measure",
     "crates/pathos-playback",
     "crates/pathos-plugin-host",

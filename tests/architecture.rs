@@ -24,6 +24,10 @@ const CRATES: &[(&str, &[&str])] = &[
         &["pathos-assets", "pathos-core", "pathos-render"],
     ),
     ("pathos-measure", &["pathos-core", "pathos-render"]),
+    // The rules for live plugins: who starts them and what they are sent.
+    // It starts nothing, so the window and pathos-plugins may use it, and no
+    // agent can (ADR 41).
+    ("pathos-live", &["pathos-core"]),
     // It plays live plugins through a link, and starts no process.
     (
         "pathos-playback",
@@ -39,6 +43,7 @@ const CRATES: &[(&str, &[&str])] = &[
             "pathos-assets",
             "pathos-core",
             "pathos-folder",
+            "pathos-live",
             "pathos-plugin-ipc",
             "pathos-render",
         ],
@@ -59,6 +64,7 @@ const CRATES: &[(&str, &[&str])] = &[
             "pathos-assets",
             "pathos-core",
             "pathos-folder",
+            "pathos-live",
             "pathos-playback",
             "pathos-plugins",
             "pathos-render",

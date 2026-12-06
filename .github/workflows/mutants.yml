@@ -13,7 +13,8 @@ env:
   # A pull request mutates only the lines it changes, in the core, the
   # devices, the assets, the folder, the agent interface, the editor, the
   # measurements, the render, the exchange with the plugin host, the
-  # plugins and playback: one name and its paths per line. The schedule
+  # plugins, playback and the rules for live plugins: one name and its
+  # paths per line. The schedule
   # mutates the core, the agent interface and the editor in full (ADR 13).
   PARTS: |
     core crates/pathos-core
@@ -27,6 +28,7 @@ env:
     plugin-ipc crates/pathos-plugin-ipc
     plugins crates/pathos-plugins
     playback crates/pathos-playback
+    live crates/pathos-live
 
 jobs:
   # Whether there is anything to mutate, so that a pull request that changes
@@ -126,6 +128,8 @@ jobs:
               # Its tests play live plugins through a host in memory, so
               # they start no process (ADR 41).
               playback) package=pathos-playback ;;
+              # Its rules start no process, so its own tests are enough.
+              live) package=pathos-live ;;
               plugin-ipc | plugins)
                 package=pathos-$name
                 # The tests with the real process are in the host's crate.

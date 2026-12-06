@@ -41,13 +41,14 @@ covered by the suite. On a pull request it mutates only the lines changed in
 `crates/pathos-core`, `crates/pathos-dsp`, `crates/pathos-assets`,
 `crates/pathos-folder`, `crates/pathos-agent`, `src/editor.rs`,
 `crates/pathos-measure`, `crates/pathos-render`, `crates/pathos-plugin-ipc`,
-`crates/pathos-plugins` and `crates/pathos-playback` (matching
-`scripts/verify mutants`); on Mondays it mutates `pathos-core`,
+`crates/pathos-plugins`, `crates/pathos-playback` and `crates/pathos-live`
+(matching `scripts/verify mutants`); on Mondays it mutates `pathos-core`,
 `pathos-agent` and `src/editor.rs` in full. The mutants of the exchange
 with the plugin host and of the plugins also run the tests with the real
 host process. Those of playback run only the tests of `pathos-playback`,
 which play live plugins through a host in memory and start no process
-(ADR 41). It fails when a mutant is missed or times out and lists the
+(ADR 41). Those of the rules for live plugins run only the tests of
+`pathos-live`, which start no process either. It fails when a mutant is missed or times out and lists the
 missed mutants in the job summary. The mutants are tested in shards
 that run side by side, four on a pull request and eight on the schedule: each
 shard selects the same mutants with `cargo mutants --shard`, and a job named

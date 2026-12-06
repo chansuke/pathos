@@ -4202,6 +4202,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "pathos-live"
+version = "0.1.0"
+dependencies = [
+ "pathos-core",
+ "proptest",
+]
+
+[[package]]
 name = "pathos-measure"
 version = "0.1.0"
 dependencies = [
