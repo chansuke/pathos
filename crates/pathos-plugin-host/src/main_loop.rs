@@ -1,0 +1,145 @@
+//! Where the main thread waits: for a wake-up on its pipe, a file of the
+//! plugin, or its next timer. The control thread and every thread of the
+//! plugin wake it with one write to the pipe that does not wait.
+//!
+//! On Linux, it waits in poll(2). On macOS, it waits in the system's run
+//! loop, so that what a plugin puts on the main queue or into the run loop
+//! of its main thread also runs, and then looks at the files without a wait.
+
+#[cfg(target_os = "macos")]
+mod run_loop;
+
+use std::io;
+use std::os::fd::AsFd;
+use std::time::{Duration, Instant};
+
+use pathos_plugin_ipc::wait::{Sleeper, Waker, pipe};
+
+use crate::files::{self, Found, Watching};
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the timers of a plugin are due at a time, which only the clock says"
+)]
+pub fn now() -> Instant {
+    Instant::now()
+}
+
+pub struct MainLoop {
+    sleeper: Sleeper,
+    #[cfg(target_os = "macos")]
+    run_loop: run_loop::RunLoop,
+}
+
+impl MainLoop {
+    /// The loop, and the end of its pipe that wakes it.
+    pub fn new() -> io::Result<(Self, Waker)> {
+        let (sleeper, waker) = pipe()?;
+        let main_loop = Self {
+            #[cfg(target_os = "macos")]
+            run_loop: run_loop::RunLoop::new(sleeper.as_fd())?,
+            sleeper,
+        };
+        Ok((main_loop, waker))
+    }
+
+    /// Waits until the loop is woken, one of the files in `watching` has an
+    /// event, or `limit` passes, and returns those with an event. It takes
+    /// the bytes of a wake-up before it returns, so the work to look for
+    /// after it includes all that came before the bytes.
+    pub fn wait(&mut self, watching: &Watching, limit: Option<Duration>) -> io::Result<Found> {
+        #[cfg(target_os = "macos")]
+        let limit = {
+            self.run_loop.wait(watching, limit);
+            Some(Duration::ZERO)
+        };
+        let found = files::poll(self.sleeper.as_fd(), &watching.list, limit)?;
+        if found.woken && !self.sleeper.sleep()? {
+            return Err(io::Error::other("every waker of the main thread is closed"));
+        }
+        Ok(found)
+    }
+}
+
+/// How long the main thread may wait before the timer `due` next: none if
+/// there is work, no limit without a timer.
+pub fn limit(busy: bool, due: Option<Instant>, now: Instant) -> Option<Duration> {
+    if busy {
+        return Some(Duration::ZERO);
+    }
+    due.map(|due| due.saturating_duration_since(now))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::thread;
+
+    use super::*;
+
+    #[test]
+    fn the_wait_ends_at_the_next_timer_or_at_once_with_work() {
+        let start = now();
+        let ms = Duration::from_millis;
+        assert_eq!(limit(false, None, start), None);
+        assert_eq!(limit(true, None, start), Some(Duration::ZERO));
+        assert_eq!(limit(false, Some(start + ms(16)), start), Some(ms(16)));
+        assert_eq!(
+            limit(true, Some(start + ms(16)), start),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            limit(false, Some(start), start + ms(5)),
+            Some(Duration::ZERO)
+        );
+    }
+
+    #[test]
+    fn a_wake_up_ends_the_wait_and_its_bytes_are_taken() {
+        let (mut main_loop, waker) = MainLoop::new().unwrap();
+        let none = Watching::default();
+        let found = main_loop.wait(&none, Some(Duration::ZERO)).unwrap();
+        assert!(!found.woken);
+        for _ in 0..3 {
+            waker.wake();
+        }
+        let found = main_loop.wait(&none, None).unwrap();
+        assert!(found.woken);
+        let found = main_loop.wait(&none, Some(Duration::ZERO)).unwrap();
+        assert!(!found.woken, "the bytes were taken");
+        let wakes = thread::spawn(move || waker.wake());
+        assert!(main_loop.wait(&none, None).unwrap().woken);
+        wakes.join().unwrap();
+    }
+
+    #[test]
+    fn a_wait_ends_at_its_limit() {
+        let (mut main_loop, _waker) = MainLoop::new().unwrap();
+        let start = now();
+        let limit = Duration::from_millis(30);
+        let found = main_loop.wait(&Watching::default(), Some(limit)).unwrap();
+        assert!(!found.woken);
+        assert!(start.elapsed() >= limit);
+    }
+
+    #[test]
+    fn a_wait_ends_when_a_file_has_an_event() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+
+        use clack_extensions::posix_fd::FdFlags;
+
+        let (mut main_loop, _waker) = MainLoop::new().unwrap();
+        let (reader, mut writer) = io::pipe().unwrap();
+        let mut files = files::Files::default();
+        let fd = reader.as_raw_fd();
+        assert!(files.register(fd, FdFlags::READ, true));
+        let watching = files.watching().clone();
+        let found = main_loop.wait(&watching, Some(Duration::ZERO)).unwrap();
+        assert!(found.ready.is_empty());
+        let writes = thread::spawn(move || writer.write_all(&[1]).unwrap());
+        let found = main_loop.wait(&watching, None).unwrap();
+        assert_eq!(found.ready.len(), 1);
+        assert_eq!(found.ready[0].0.fd, fd);
+        writes.join().unwrap();
+    }
+}

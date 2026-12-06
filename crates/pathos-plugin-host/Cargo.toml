@@ -9,9 +9,15 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-clack-extensions = { version = "0.2.0", features = ["audio-ports", "clack-host", "latency", "note-ports", "params", "render", "state", "thread-check"] }
+clack-extensions = { version = "0.2.0", features = ["audio-ports", "clack-host", "latency", "note-ports", "params", "posix-fd", "render", "state", "thread-check", "timer"] }
 clack-host = "0.2.0"
+# poll(2) for the files of a plugin, which the host does not own.
+libc = "0.2"
 pathos-plugin-ipc = { path = "../pathos-plugin-ipc", version = "0.1.0" }
+
+# The main thread waits in the system's run loop on macOS (`main_loop`).
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFBase", "CFDate", "CFFileDescriptor", "CFRunLoop"] }
 
 [dev-dependencies]
 pathos-assets = { path = "../pathos-assets", version = "0.1.0" }

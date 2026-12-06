@@ -17,8 +17,9 @@ use pathos_plugin_ipc::message::{BadMessage, MAX_ITEMS};
 use pathos_plugin_ipc::wait::{Cancel, Deadline};
 use pathos_test_plugin::ports::NO_STATE;
 use pathos_test_plugin::{
-    ACTIVE_FLUSHES, CALLBACKS, DEFAULT_GAIN, FAULT, FAULT_CRASH, FLUSHES, GAIN, ID, LATENCY,
-    MAX_LATENCY, NO_RANGE, OFFLINE, PARAMETER_COUNT, PROCESS_CALLS, REVERSED_RANGE, sample,
+    ACTIVE_FLUSHES, CALLBACKS, DEFAULT_GAIN, FAULT, FAULT_CRASH, FILE_CALLS, FLUSHES, GAIN, ID,
+    LATENCY, MAIN_QUEUE_CALLS, MAX_LATENCY, MISTAKES, NO_RANGE, OFFLINE, PARAMETER_COUNT,
+    PROCESS_CALLS, REUSED, REVERSED_RANGE, TIMER_CALLS, sample,
 };
 use proptest::prelude::*;
 use proptest::test_runner::TestRunner;
@@ -106,7 +107,18 @@ fn the_list_says_which_parameters_are_read_only() {
     let ids: Vec<_> = read_only.iter().map(|it| it.id).collect();
     assert_eq!(
         ids,
-        [CALLBACKS, OFFLINE, FLUSHES, PROCESS_CALLS, ACTIVE_FLUSHES]
+        [
+            CALLBACKS,
+            OFFLINE,
+            FLUSHES,
+            PROCESS_CALLS,
+            ACTIVE_FLUSHES,
+            TIMER_CALLS,
+            FILE_CALLS,
+            MAIN_QUEUE_CALLS,
+            MISTAKES,
+            REUSED
+        ]
     );
     let gain = parameters.iter().find(|it| it.id == GAIN).unwrap();
     assert!(!gain.read_only);

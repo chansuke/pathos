@@ -4,10 +4,11 @@
 //! layout of audio ports in [`ports`], and they are the same but for those.
 //! It is never shipped.
 
+pub mod main_loop;
 pub mod ports;
 pub mod song;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::CStr;
 use std::fmt::Write as _;
 use std::io::{Read, Write as _};
@@ -28,8 +29,10 @@ use clack_extensions::params::{
     HostParams, ParamDisplayWriter, ParamInfo, ParamInfoFlags, ParamInfoWriter, ParamRescanFlags,
     PluginAudioProcessorParams, PluginMainThreadParams, PluginParams,
 };
+use clack_extensions::posix_fd::PluginPosixFd;
 use clack_extensions::render::{PluginRender, PluginRenderImpl, RenderMode};
 use clack_extensions::state::{HostState, PluginState, PluginStateImpl};
+use clack_extensions::timer::PluginTimer;
 use clack_plugin::entry::prelude::*;
 use clack_plugin::events::event_types::{
     ParamGestureBeginEvent, ParamGestureEndEvent, ParamValueEvent,
@@ -40,6 +43,7 @@ use clack_plugin::prelude::*;
 use clack_plugin::stream::{InputStream, OutputStream};
 use clack_plugin::utils::Cookie;
 
+use crate::main_loop::{Checks, Counts, MAIN_QUEUE_RUNS};
 use crate::ports::{LAYOUTS, Layout, Offline, layout};
 
 pub const ID: &str = "pathos.test-plugin";
@@ -116,6 +120,29 @@ pub const GESTURE: u32 = 22;
 /// If it is 1, each save ends with the number of saves before it, so that
 /// two saves of the same settings differ, as some plugins' do.
 pub const STATE_COUNTS: u32 = 23;
+/// Set in a flush on the main thread, it starts timers there: one of the
+/// `TIMERS_` values. [`main_loop`] says what each check does.
+pub const TIMERS: u32 = 24;
+/// The same, at 1, starts the check of files.
+pub const FILES: u32 = 25;
+/// The same, at 1, watches a file that is always ready for a write, and
+/// starts a timer that says when it is first called.
+pub const BUSY: u32 = 26;
+/// The same, at 1, puts work on the main queue, on macOS only.
+pub const MAIN_QUEUE: u32 = 27;
+/// How often the host called a timer, and how often it told of a file. They
+/// cannot be set.
+pub const TIMER_CALLS: u32 = 28;
+pub const FILE_CALLS: u32 = 29;
+/// How often the work on the main queue ran on the main thread. It cannot be
+/// set.
+pub const MAIN_QUEUE_CALLS: u32 = 30;
+/// What the host did wrong in a check, as `main_loop::MISTAKE_` bits. It
+/// cannot be set.
+pub const MISTAKES: u32 = 31;
+/// 1 once the check of files has registered a closed number again. It
+/// cannot be set.
+pub const REUSED: u32 = 32;
 
 pub const DEFAULT_GAIN: f64 = 0.5;
 pub const MAX_LATENCY: u32 = 4096;
@@ -165,6 +192,12 @@ pub const UNKNOWN: u32 = 999;
 /// More outputs than a host is likely to hold at once.
 pub const FLOOD: usize = 4096;
 
+/// Two timers due at once, of which the first removes the second and itself
+/// and adds one with a period that is too short.
+pub const TIMERS_CHECK: f64 = 1.0;
+/// A timer that hangs when it is called.
+pub const TIMERS_HANG: f64 = 2.0;
+
 /// In the flush of the parameters while the plugin is inactive, and in the
 /// activation.
 pub const HANG_IN_FLUSH: f64 = 1.0;
@@ -191,7 +224,7 @@ pub fn sample(age: u64, rate: u32, key: u8, velocity: f64, gain: f64) -> f32 {
 
 /// Each parameter: its identifier, name, largest value and whether the host
 /// cannot set it. The smallest value is always 0.
-const PARAMETERS: [(u32, &str, f64, bool); 23] = [
+const PARAMETERS: [(u32, &str, f64, bool); 32] = [
     (GAIN, "Gain", 1.0, false),
     (LATENCY, "Latency", MAX_LATENCY as f64, false),
     (FAULT, "Fault", FAULT_PORTS, false),
@@ -215,6 +248,15 @@ const PARAMETERS: [(u32, &str, f64, bool); 23] = [
     (ACTIVE_FLUSHES, "Active flushes", u32::MAX as f64, true),
     (GESTURE, "Gesture", GESTURE_RESCAN_TEXT, false),
     (STATE_COUNTS, "State counts", 1.0, false),
+    (TIMERS, "Timers", TIMERS_HANG, false),
+    (FILES, "Files", 1.0, false),
+    (BUSY, "Busy", 1.0, false),
+    (MAIN_QUEUE, "Main queue", 1.0, false),
+    (TIMER_CALLS, "Timer calls", u32::MAX as f64, true),
+    (FILE_CALLS, "File calls", u32::MAX as f64, true),
+    (MAIN_QUEUE_CALLS, "Main queue calls", u32::MAX as f64, true),
+    (MISTAKES, "Mistakes", u32::MAX as f64, true),
+    (REUSED, "Reused", 1.0, true),
 ];
 
 pub struct TestPlugin;
@@ -259,6 +301,9 @@ pub struct Shared<'a> {
     /// The saves that have not let a late block go on.
     saves: Mutex<u64>,
     saved: Condvar,
+    /// The host's main thread, which creates the plugin.
+    main: usize,
+    counts: Counts,
 }
 
 impl Shared<'_> {
@@ -370,6 +415,7 @@ pub struct MainThread<'a> {
     active_latency: AtomicU32,
     layout: Cell<usize>,
     is_active: Cell<bool>,
+    checks: RefCell<Checks>,
 }
 
 impl MainThread<'_> {
@@ -450,7 +496,9 @@ impl Plugin for TestPlugin {
             .register::<PluginLatency>()
             .register::<PluginNotePorts>()
             .register::<PluginParams>()
-            .register::<PluginRender>();
+            .register::<PluginPosixFd>()
+            .register::<PluginRender>()
+            .register::<PluginTimer>();
         if shared.is_none_or(|shared| shared.has_state) {
             builder.register::<PluginState>();
         }
@@ -528,6 +576,7 @@ impl PluginFactoryImpl for Factory {
                     active_latency: AtomicU32::new(0),
                     layout: Cell::new(layout),
                     is_active: Cell::new(false),
+                    checks: RefCell::default(),
                 })
             },
         ))
@@ -567,6 +616,8 @@ fn new_shared(host: HostSharedHandle<'_>, layout: usize) -> Shared<'_> {
         on_main: AtomicU32::new(0),
         saves: Mutex::new(0),
         saved: Condvar::new(),
+        main: main_loop::this_thread(),
+        counts: Counts::default(),
     }
 }
 
@@ -932,7 +983,12 @@ impl PluginMainThreadParams for MainThread<'_> {
         match id.get() {
             GAIN => Some(shared.gain()),
             LATENCY => Some(count(&shared.latency)),
-            FAULT | HANG | GESTURE => Some(0.0),
+            FAULT | HANG | GESTURE | TIMERS | FILES | BUSY | MAIN_QUEUE => Some(0.0),
+            TIMER_CALLS => Some(count(&shared.counts.timer_calls)),
+            FILE_CALLS => Some(count(&shared.counts.file_calls)),
+            MAIN_QUEUE_CALLS => Some(count(&MAIN_QUEUE_RUNS)),
+            MISTAKES => Some(shared.counts.mistakes().into()),
+            REUSED => Some(count(&shared.counts.reused)),
             FAULT_FRAME => Some(count(&shared.fault_frame)),
             DRONE_START => Some(count(&shared.drone_start)),
             DRONE_END => Some(count(&shared.drone_end)),
@@ -981,6 +1037,14 @@ impl PluginMainThreadParams for MainThread<'_> {
                 let fault = self.shared.set(id.get(), change.value());
                 if let Some(fault) = fault {
                     self.shared.fault.store(fault.to_bits(), Ordering::Relaxed);
+                }
+                match (id.get(), change.value()) {
+                    (_, 0.0) => {}
+                    (TIMERS, value) => self.start_timers(value),
+                    (FILES, _) => self.start_files(),
+                    (BUSY, _) => self.start_busy(),
+                    (MAIN_QUEUE, _) => self.start_main_queue(),
+                    _ => {}
                 }
             }
         }

@@ -4238,6 +4238,8 @@ version = "0.1.0"
 dependencies = [
  "clack-extensions",
  "clack-host",
+ "libc",
+ "objc2-core-foundation",
  "pathos-assets",
  "pathos-core",
  "pathos-folder",
@@ -4300,6 +4302,8 @@ version = "0.1.0"
 dependencies = [
  "clack-extensions",
  "clack-plugin",
+ "dispatch2",
+ "libc",
 ]
 
 [[package]]

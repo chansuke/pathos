@@ -3,22 +3,26 @@
 //! pipes. It is of no use alone.
 //!
 //! It has three threads. The main thread makes every call into the plugin
-//! that CLAP reserves for it. The audio thread processes the blocks. A third
-//! one reads the control channel and ends the process when the channel
-//! closes, so that a plugin that hangs cannot outlive the app.
+//! that CLAP reserves for it, in its main loop. The audio thread processes
+//! the blocks. A third one reads the control channel and ends the process
+//! when the channel closes, so that a plugin that hangs cannot outlive the
+//! app.
 
 mod audio;
 mod callbacks;
+mod files;
+mod main_loop;
 mod parameters;
 mod plugin;
 mod ports;
+mod timers;
 
 use std::os::fd::AsFd;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::mpsc::{self, TryRecvError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pathos_plugin_ipc::channel::{Channel, ChannelError};
 use pathos_plugin_ipc::memory::SharedRing;
@@ -30,6 +34,8 @@ use pathos_plugin_ipc::{output, values};
 
 use crate::audio::{Exchange, Values};
 use crate::callbacks::Asked;
+use crate::files::{Found, Watching};
+use crate::main_loop::{MainLoop, limit, now};
 use crate::plugin::{Failure, Plugin, failed};
 
 /// Ends the process when it is dropped, so that it does not go on without one
@@ -44,6 +50,11 @@ impl Drop for EndsWithThread {
 
 /// How long the app may take to read what the host sends.
 const SEND_LIMIT: Duration = Duration::from_secs(60);
+
+/// The most requests that the main thread answers before it serves the
+/// plugin, its timers and its files, so that none of them waits for the
+/// others.
+const REQUESTS_AT_ONCE: usize = 16;
 
 fn main() -> ExitCode {
     let started = inherit(std::env::args_os().skip(1)).and_then(Host::new);
@@ -65,6 +76,7 @@ struct Ends {
 
 struct Host {
     control: Channel,
+    main_loop: MainLoop,
     asked: Arc<Asked>,
     waker: Waker,
     ends: Option<Ends>,
@@ -77,7 +89,9 @@ impl Host {
     fn new(ends: HostEnds) -> std::io::Result<(Self, mpsc::Receiver<Request>)> {
         let mut requests = Channel::try_from(ends.control.as_fd().try_clone_to_owned()?)?;
         let (sender, receiver) = mpsc::channel();
-        let main = thread::current();
+        let (main_loop, wakes_main) = MainLoop::new()?;
+        let asked = Asked::new(wakes_main);
+        let main = asked.clone();
         thread::Builder::new()
             .name("control".to_owned())
             .spawn(move || {
@@ -89,7 +103,7 @@ impl Host {
                             if sender.send(request).is_err() {
                                 return;
                             }
-                            main.unpark();
+                            main.wake_main();
                         }
                         Err(ChannelError::TimedOut) => {}
                         // The app is gone, or it broke the protocol.
@@ -99,7 +113,8 @@ impl Host {
             })?;
         let host = Self {
             control: ends.control,
-            asked: Asked::new(),
+            main_loop,
+            asked,
             waker: ends.waker,
             ends: Some(Ends {
                 ring: ends.ring,
@@ -111,8 +126,15 @@ impl Host {
         Ok((host, receiver))
     }
 
+    /// The main loop. Each round answers what it can, then serves the
+    /// plugin, calls its due timers and tells its files what the last wait
+    /// found, and waits. The wait takes the bytes of a wake-up before this
+    /// looks for work again, so a wake-up that comes after a look ends the
+    /// next wait at once, and none is lost.
     fn run(mut self, requests: &mpsc::Receiver<Request>) -> ExitCode {
         self.send(&Reply::Ready);
+        let mut found = Found::default();
+        let mut answered = 0;
         loop {
             if let Some(answer) = self.plugin.as_mut().and_then(Plugin::answer) {
                 // The outputs from before the plugin had the values come
@@ -127,25 +149,49 @@ impl Host {
             } else {
                 requests.try_recv()
             };
-            match next {
+            let busy = match next {
                 Ok(Request::Shutdown) => return ExitCode::SUCCESS,
-                Ok(request) => match self.answer(request) {
-                    Ok(Some(reply)) => self.send(&reply),
-                    // The answer comes from the audio thread.
-                    Ok(None) => {}
-                    Err(reason) => self.send(&failed(&reason)),
-                },
-                // A wake-up that comes after the look above ends the next
-                // `park` at once, so none is lost.
-                Err(TryRecvError::Empty) => {
-                    if !self.serve() {
-                        return ExitCode::FAILURE;
+                Ok(request) => {
+                    match self.answer(request) {
+                        Ok(Some(reply)) => self.send(&reply),
+                        // The answer comes from the audio thread.
+                        Ok(None) => {}
+                        Err(reason) => self.send(&failed(&reason)),
                     }
-                    thread::park();
+                    answered += 1;
+                    if answered < REQUESTS_AT_ONCE {
+                        continue;
+                    }
+                    true
                 }
+                Err(TryRecvError::Empty) => false,
                 Err(TryRecvError::Disconnected) => return ExitCode::FAILURE,
+            };
+            answered = 0;
+            if !self.serve() {
+                return ExitCode::FAILURE;
             }
+            let (watching, due) = self.call_timers_and_files(&found);
+            found = match self.main_loop.wait(&watching, limit(busy, due, now())) {
+                Ok(found) => found,
+                Err(error) => {
+                    eprintln!("pathos-plugin-host: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
         }
+    }
+
+    /// Calls the plugin's timers that are due and tells its files what was
+    /// `found`. Returns the files and when the next timer is due, after
+    /// what these calls changed.
+    fn call_timers_and_files(&mut self, found: &Found) -> (Watching, Option<Instant>) {
+        let Some(plugin) = &mut self.plugin else {
+            return (Watching::default(), None);
+        };
+        plugin.call_timers(now());
+        plugin.call_files(&found.ready);
+        (plugin.watching(), plugin.next_timer())
     }
 
     /// Does what the plugin has asked for. Returns `false` if the plugin

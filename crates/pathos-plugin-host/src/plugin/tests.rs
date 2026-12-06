@@ -13,7 +13,7 @@ use pathos_plugin_ipc::block::{Event, EventKind, Frame, Transport};
 use pathos_plugin_ipc::memory::SharedRing;
 use pathos_plugin_ipc::ring::{Before, Receiver, Sender, Sent, Taken};
 use pathos_plugin_ipc::values::SLOTS;
-use pathos_plugin_ipc::wait::{Deadline, pipe};
+use pathos_plugin_ipc::wait::{Deadline, Sleeper, pipe};
 use pathos_test_plugin::ports::{
     INPUTS, MOST_CHANNELS, MOST_PORTS, NO_STATE, OUTPUTS, SURROUND, layout,
 };
@@ -51,6 +51,9 @@ struct Test {
     sender: Sender<SharedRing>,
     waker: Waker,
     done: mpsc::Receiver<()>,
+    /// What the plugin and the audio thread wake; the test serves the
+    /// plugin itself.
+    main: Sleeper,
     _alone: MutexGuard<'static, ()>,
 }
 
@@ -60,7 +63,8 @@ fn activate(id: &str, mode: Mode) -> Test {
     let file = std::env::current_exe().unwrap().with_file_name(name);
     let (sleeper, waker) = pipe().unwrap();
     let for_plugin = waker.as_fd().try_clone_to_owned().unwrap().into();
-    let mut plugin = Plugin::load(&file, id, Asked::new(), for_plugin).unwrap();
+    let (main, wakes_main) = pipe().unwrap();
+    let mut plugin = Plugin::load(&file, id, Asked::new(wakes_main), for_plugin).unwrap();
     let (done, host_is_done) = pipe().unwrap();
     let (sends, receives) = mpsc::channel();
     thread::spawn(move || while done.sleep().is_ok_and(|open| open) && sends.send(()).is_ok() {});
@@ -90,6 +94,7 @@ fn activate(id: &str, mode: Mode) -> Test {
         sender: Sender::new(ring),
         waker,
         done: receives,
+        main,
         _alone: alone,
     }
 }
@@ -195,7 +200,11 @@ impl Test {
             }
             assert!(self.plugin().waits());
             assert!(!deadline.has_passed(), "the audio thread did not answer");
-            thread::park_timeout(Duration::from_millis(100));
+            // The audio thread wakes the main thread once it has answered.
+            let limit = Some(Duration::from_millis(100));
+            if files::poll(self.main.as_fd(), &[], limit).unwrap().woken {
+                self.main.sleep().unwrap();
+            }
         }
     }
 

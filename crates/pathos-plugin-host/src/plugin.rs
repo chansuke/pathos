@@ -9,13 +9,16 @@ use std::ffi::CString;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 use clack_extensions::audio_ports::PluginAudioPorts;
 use clack_extensions::latency::PluginLatency;
 use clack_extensions::note_ports::{NoteDialect, NotePortInfoBuffer, PluginNotePorts};
 use clack_extensions::params::{ParamInfoBuffer, ParamInfoFlags, PluginParams};
+use clack_extensions::posix_fd::PluginPosixFd;
 use clack_extensions::render::{PluginRender, RenderMode};
 use clack_extensions::state::PluginState;
+use clack_extensions::timer::{PluginTimer, TimerId};
 use clack_host::plugin::features::INSTRUMENT;
 use clack_host::prelude::*;
 use pathos_plugin_ipc::message::{
@@ -29,6 +32,7 @@ use pathos_plugin_ipc::wait::Waker;
 
 use crate::audio::{AudioThread, Exchange, Form, Stopped};
 use crate::callbacks::{Asked, Callbacks, MainThread, Shared, take};
+use crate::files::{self, Watched, Watching};
 use crate::parameters::{self, Limits};
 use crate::ports::Layout;
 
@@ -133,10 +137,7 @@ impl Plugin {
         let for_shared = asked.clone();
         let instance = PluginInstance::new(
             move |_| Shared(for_shared),
-            move |_| MainThread {
-                asked: for_main,
-                activating: false.into(),
-            },
+            move |_| MainThread::new(for_main),
             &entry,
             &name,
             &info,
@@ -487,6 +488,60 @@ impl Plugin {
             })
         });
         parameters.collect()
+    }
+
+    /// When the plugin's next timer is due.
+    pub fn next_timer(&self) -> Option<Instant> {
+        self.instance
+            .access_handler(|main: &MainThread| main.timers.borrow().next_due())
+    }
+
+    /// The files that the plugin has registered.
+    pub fn watching(&self) -> Watching {
+        self.instance
+            .access_handler(|main: &MainThread| main.files.borrow().watching().clone())
+    }
+
+    /// Calls each timer that is due at `now` once, in the order of their
+    /// registration. A timer that a call before it removed is not called,
+    /// and one that it added waits for its time.
+    pub fn call_timers(&mut self, now: Instant) {
+        let extension = self.extension::<PluginTimer>();
+        let due = self
+            .instance
+            .access_handler(|main: &MainThread| main.timers.borrow().due(now));
+        for id in due {
+            let fire = |main: &MainThread| main.timers.borrow_mut().fire(id, now);
+            if self.instance.access_handler(fire)
+                && let Some(timer) = extension
+            {
+                timer.on_timer(&self.instance.plugin_handle(), TimerId(id));
+            }
+        }
+    }
+
+    /// Tells each file what `found` found for it, in the order of
+    /// `found`, if the plugin still has the same registration of its
+    /// number. One whose number is not open is forgotten first, and told of
+    /// an error once.
+    pub fn call_files(&mut self, found: &[(Watched, libc::c_short)]) {
+        let extension = self.extension::<PluginPosixFd>();
+        for &(watched, events) in found {
+            let told = |main: &MainThread| {
+                let mut files = main.files.borrow_mut();
+                let flags = files.current(watched)?;
+                if files::is_closed(events) {
+                    files.forget(watched);
+                }
+                Some(files::told(events, flags))
+            };
+            if let Some(told) = self.instance.access_handler(told)
+                && !told.is_empty()
+                && let Some(files) = extension
+            {
+                files.on_fd(&self.instance.plugin_handle(), watched.fd, told);
+            }
+        }
     }
 
     /// Calls `on_main_thread` if the plugin asked for it.

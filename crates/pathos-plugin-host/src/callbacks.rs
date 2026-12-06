@@ -1,11 +1,13 @@
 //! What the plugin may ask of the host. Each request only sets a flag and
 //! wakes the main thread, so it is safe on any thread, as CLAP requires, and
-//! nothing calls back into the plugin from within its own call.
+//! nothing calls back into the plugin from within its own call. Timers and
+//! files are registered only on the main thread, which calls them.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::os::fd::RawFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread::{self, Thread};
+use std::thread::{self, ThreadId};
 
 use clack_extensions::audio_ports::{AudioPortRescanFlags, HostAudioPorts, HostAudioPortsImpl};
 use clack_extensions::latency::{HostLatency, HostLatencyImpl};
@@ -15,9 +17,16 @@ use clack_extensions::note_ports::{
 use clack_extensions::params::{
     HostParams, HostParamsImplMainThread, HostParamsImplShared, ParamClearFlags, ParamRescanFlags,
 };
+use clack_extensions::posix_fd::{FdFlags, HostPosixFd, HostPosixFdImpl};
 use clack_extensions::state::{HostState, HostStateImpl};
 use clack_extensions::thread_check::{HostThreadCheck, HostThreadCheckImpl};
+use clack_extensions::timer::{HostTimer, HostTimerImpl, TimerId};
 use clack_host::prelude::*;
+use pathos_plugin_ipc::wait::Waker;
+
+use crate::files::{self, Files};
+use crate::main_loop::now;
+use crate::timers::Timers;
 
 thread_local! {
     static IS_AUDIO_THREAD: Cell<bool> = const { Cell::new(false) };
@@ -31,7 +40,9 @@ pub fn become_audio_thread() {
 /// What the plugin has asked for and the main thread has not handled.
 #[derive(Debug)]
 pub struct Asked {
-    main: Thread,
+    main: ThreadId,
+    /// Wakes the main loop.
+    waker: Waker,
     /// To call `on_main_thread`.
     pub callback: AtomicBool,
     /// To be deactivated and activated again.
@@ -47,10 +58,12 @@ pub struct Asked {
 }
 
 impl Asked {
-    /// The thread that calls this is the plugin's main thread.
-    pub fn new() -> Arc<Self> {
+    /// The thread that calls this is the plugin's main thread, and `waker`
+    /// wakes its loop.
+    pub fn new(waker: Waker) -> Arc<Self> {
         Arc::new(Self {
-            main: thread::current(),
+            main: thread::current().id(),
+            waker,
             callback: AtomicBool::new(false),
             restart: AtomicBool::new(false),
             flush: AtomicBool::new(false),
@@ -62,13 +75,17 @@ impl Asked {
 
     fn set(&self, flag: &AtomicBool) {
         flag.store(true, Ordering::Release);
-        self.main.unpark();
+        self.wake_main();
     }
 
-    /// Wakes the main thread, which then looks at the values that it sends.
-    /// Neither waits nor allocates, so the audio thread may call it.
+    /// Wakes the main thread, which then looks for work. Neither waits nor
+    /// allocates, so the audio thread may call it.
     pub fn wake_main(&self) {
-        self.main.unpark();
+        self.waker.wake();
+    }
+
+    fn is_main_thread(&self) -> bool {
+        thread::current().id() == self.main
     }
 }
 
@@ -101,7 +118,7 @@ impl HostParamsImplShared for Shared {
 
 impl HostThreadCheckImpl for Shared {
     fn is_main_thread(&self) -> bool {
-        thread::current().id() == self.0.main.id()
+        self.0.is_main_thread()
     }
 
     fn is_audio_thread(&self) -> bool {
@@ -115,9 +132,70 @@ pub struct MainThread {
     /// Whether the plugin is in its `activate`, the only time at which its
     /// latency may change.
     pub activating: Cell<bool>,
+    pub timers: RefCell<Timers>,
+    pub files: RefCell<Files>,
+}
+
+impl MainThread {
+    pub fn new(asked: Arc<Asked>) -> Self {
+        Self {
+            asked,
+            activating: false.into(),
+            timers: RefCell::default(),
+            files: RefCell::default(),
+        }
+    }
+
+    /// Refuses a call that CLAP allows only on the main thread, on another
+    /// one, since the lists are the main thread's.
+    fn on_main_thread(&self) -> Result<(), HostError> {
+        if self.asked.is_main_thread() {
+            Ok(())
+        } else {
+            Err(HostError::Message("not on the main thread"))
+        }
+    }
+}
+
+fn done(done: bool, refused: &'static str) -> Result<(), HostError> {
+    done.then_some(()).ok_or(HostError::Message(refused))
 }
 
 impl MainThreadHandler<'_> for MainThread {}
+
+impl HostTimerImpl for MainThread {
+    fn register_timer(&self, period_ms: u32) -> Result<TimerId, HostError> {
+        self.on_main_thread()?;
+        let id = self.timers.borrow_mut().register(period_ms, now());
+        id.map(TimerId).ok_or(HostError::Message("too many timers"))
+    }
+
+    fn unregister_timer(&self, TimerId(id): TimerId) -> Result<(), HostError> {
+        self.on_main_thread()?;
+        done(self.timers.borrow_mut().unregister(id), "no such timer")
+    }
+}
+
+impl HostPosixFdImpl for MainThread {
+    fn register_fd(&self, fd: RawFd, flags: FdFlags) -> Result<(), HostError> {
+        self.on_main_thread()?;
+        let registered = self
+            .files
+            .borrow_mut()
+            .register(fd, flags, files::is_open(fd));
+        done(registered, "the file cannot be registered")
+    }
+
+    fn modify_fd(&self, fd: RawFd, flags: FdFlags) -> Result<(), HostError> {
+        self.on_main_thread()?;
+        done(self.files.borrow_mut().modify(fd, flags), "no such file")
+    }
+
+    fn unregister_fd(&self, fd: RawFd) -> Result<(), HostError> {
+        self.on_main_thread()?;
+        done(self.files.borrow_mut().unregister(fd), "no such file")
+    }
+}
 
 impl HostLatencyImpl for MainThread {
     /// The host reads the latency after each activation, so a change during
@@ -192,8 +270,10 @@ impl HostHandlers for Callbacks {
             .register::<HostLatency>()
             .register::<HostNotePorts>()
             .register::<HostParams>()
+            .register::<HostPosixFd>()
             .register::<HostState>()
-            .register::<HostThreadCheck>();
+            .register::<HostThreadCheck>()
+            .register::<HostTimer>();
     }
 }
 
@@ -252,14 +332,84 @@ pub mod allocations {
 
 #[cfg(test)]
 mod tests {
+    use std::os::fd::{AsFd, AsRawFd};
+    use std::time::Duration;
+
+    use pathos_plugin_ipc::wait::{Sleeper, pipe};
+
     use super::*;
+
+    fn woken(sleeper: &Sleeper) -> bool {
+        let found = files::poll(sleeper.as_fd(), &[], Some(Duration::ZERO)).unwrap();
+        found.woken && sleeper.sleep().unwrap()
+    }
+
+    #[test]
+    fn each_request_and_a_wake_up_wake_the_main_loop() {
+        let (main, sleeper) = main_thread();
+        assert!(!woken(&sleeper));
+        let shared = Shared(main.asked.clone());
+        let requests: [(&dyn Fn(), &AtomicBool); 6] = [
+            (&|| shared.request_restart(), &main.asked.restart),
+            (&|| shared.request_callback(), &main.asked.callback),
+            (&|| shared.request_flush(), &main.asked.flush),
+            (
+                &|| HostStateImpl::mark_dirty(&main),
+                &main.asked.state_changed,
+            ),
+            (&|| HostLatencyImpl::changed(&main), &main.asked.restart),
+            (
+                &|| HostParamsImplMainThread::rescan(&main, ParamRescanFlags::TEXT),
+                &main.asked.parameters_changed,
+            ),
+        ];
+        for (index, (request, flag)) in requests.into_iter().enumerate() {
+            request();
+            assert!(take(flag), "{index}");
+            assert!(woken(&sleeper), "{index}");
+        }
+        main.asked.wake_main();
+        assert!(woken(&sleeper));
+        assert!(!woken(&sleeper), "once");
+    }
+
+    #[test]
+    fn timers_and_files_are_registered_only_on_the_main_thread() {
+        let (main, _sleeper) = main_thread();
+        let (reader, _writer) = std::io::pipe().unwrap();
+        let fd = reader.as_raw_fd();
+        let TimerId(id) = main.register_timer(33).unwrap();
+        main.register_fd(fd, FdFlags::READ).unwrap();
+        main.modify_fd(fd, FdFlags::WRITE).unwrap();
+        assert!(main.register_fd(fd, FdFlags::READ).is_err());
+        assert!(main.register_fd(-1, FdFlags::READ).is_err());
+
+        let (_other_sleeper, waker) = pipe().unwrap();
+        let elsewhere = std::thread::spawn(move || Asked::new(waker));
+        let other = MainThread::new(elsewhere.join().unwrap());
+        assert!(other.register_timer(33).is_err());
+        assert!(other.unregister_timer(TimerId(id)).is_err());
+        assert!(other.register_fd(fd, FdFlags::READ).is_err());
+        assert!(other.timers.borrow().next_due().is_none());
+        assert!(other.files.borrow().watching().list.is_empty());
+        assert!(!Shared(other.asked.clone()).is_main_thread());
+        assert!(Shared(main.asked.clone()).is_main_thread());
+
+        main.unregister_timer(TimerId(id)).unwrap();
+        assert!(main.unregister_timer(TimerId(id)).is_err());
+        main.unregister_fd(fd).unwrap();
+        assert!(main.unregister_fd(fd).is_err());
+        assert!(main.modify_fd(fd, FdFlags::READ).is_err());
+    }
+
+    fn main_thread() -> (MainThread, Sleeper) {
+        let (sleeper, waker) = pipe().unwrap();
+        (MainThread::new(Asked::new(waker)), sleeper)
+    }
 
     #[test]
     fn only_a_change_of_the_ports_that_needs_a_restart_is_kept() {
-        let main = MainThread {
-            asked: Asked::new(),
-            activating: false.into(),
-        };
+        let (main, _sleeper) = main_thread();
         let changed = || take(&main.asked.ports_changed);
         for flag in AudioPortRescanFlags::all().iter() {
             assert!(HostAudioPortsImpl::is_rescan_flag_supported(&main, flag));
