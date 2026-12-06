@@ -259,6 +259,7 @@ impl Live {
                 }
                 current
             }
+            Said::Done { number } => self.heard(document, track, run, What::Done { number }, now),
             Said::Ended(reason) => self.heard(document, track, run, What::Ended(reason), now),
             Said::Failed(reason) => self.heard(document, track, run, What::Failed(reason), now),
         }

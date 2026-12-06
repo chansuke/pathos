@@ -1,13 +1,15 @@
 //! A live run of a track's plugin, on a thread of its own (ADR 41). The
 //! thread owns the host: it prepares the plugin with the voice of the run,
 //! hands the audio thread's end to the window, and then looks at the host
-//! until it ends or the window drops the run. The window starts a run only
+//! until it ends or the window drops the run. Meanwhile it sends the plugin
+//! the values that the window gives the run. The window starts a run only
 //! for a `Plan::Start` of its `pathos_live` session, which only a user's
 //! click makes.
 
 use std::io;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
+use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
@@ -15,12 +17,18 @@ use pathos_assets::AssetFolder;
 use pathos_folder::load_state;
 use pathos_live::voice::Voice;
 use pathos_plugin_ipc::app::{CHECK_EVERY, Host, HostProgram, Playback, Status};
-use pathos_plugin_ipc::wait::{Cancel, Deadline, pipe};
+use pathos_plugin_ipc::wait::{Cancel, Deadline, Sleeper, Waker, pipe};
 
 use crate::freeze::{self, FreezeError, Step};
 
 /// How long each request may take while a run starts.
 const STARTUP: Duration = Duration::from_secs(120);
+
+/// How long a plugin that plays may take to get a group of values.
+const VALUES: Duration = Duration::from_secs(10);
+
+/// A group of values for the plugin, which are those of settings `number`.
+type Order = (u64, Vec<(u32, f64)>);
 
 /// What a run of a track's plugin starts with.
 pub struct LiveStart {
@@ -53,8 +61,11 @@ pub enum Said {
     Restarting,
     /// The plugin was activated again, with this latency.
     Restarted { latency: u32 },
-    /// The host ended or stopped answering after the plugin was ready, for
-    /// this reason. This is not said when the run was dropped.
+    /// The plugin has every group of values up to that of `number`.
+    Done { number: u64 },
+    /// The host ended or stopped answering after the plugin was ready, or
+    /// the plugin did not get a group of values, for this reason. This is
+    /// not said when the run was dropped.
     Ended(String),
     /// A step of the start failed, which would fail again.
     Failed(String),
@@ -64,11 +75,26 @@ pub enum Said {
 /// then ends with its processes, and the thread ends too.
 pub struct LiveRun {
     cancel: Cancel,
+    orders: mpsc::Sender<Order>,
+    /// Wakes the thread for an order.
+    waker: Waker,
 }
 
 impl Drop for LiveRun {
     fn drop(&mut self) {
         self.cancel.cancel();
+    }
+}
+
+impl LiveRun {
+    /// Sends `values`, which are those of settings `number`, to the plugin
+    /// after the values sent before. The run says [`Said::Done`] once the
+    /// plugin has them, and ends if it cannot get them. A run that has
+    /// ended takes no more.
+    pub fn set(&self, number: u64, values: Vec<(u32, f64)>) {
+        if self.orders.send((number, values)).is_ok() {
+            self.waker.wake();
+        }
     }
 }
 
@@ -81,15 +107,26 @@ impl LiveStart {
         say: impl Fn(LiveNews) + Send + 'static,
     ) -> io::Result<LiveRun> {
         let cancel = Cancel::new()?;
+        let (sleeper, waker) = pipe()?;
+        let (orders, taken) = mpsc::channel();
         let thread = thread::Builder::new().name(format!("live {}", self.track));
         let run = LiveRun {
             cancel: cancel.clone(),
+            orders,
+            waker,
         };
-        thread.spawn(move || self.run(&program, &cancel, say))?;
+        let orders = (sleeper, taken);
+        thread.spawn(move || self.run(&program, &cancel, &orders, say))?;
         Ok(run)
     }
 
-    fn run(self, program: &HostProgram, cancel: &Cancel, say: impl Fn(LiveNews)) {
+    fn run(
+        self,
+        program: &HostProgram,
+        cancel: &Cancel,
+        orders: &(Sleeper, mpsc::Receiver<Order>),
+        say: impl Fn(LiveNews),
+    ) {
         let (document, track, run) = (self.document, self.track, self.run);
         let say = |said| {
             say(LiveNews {
@@ -102,7 +139,7 @@ impl LiveStart {
         match self.prepare(program, cancel) {
             Ok((mut host, playback, latency)) => {
                 say(Said::Ready { playback, latency });
-                watch(&mut host, say);
+                watch(&mut host, orders, say);
             }
             Err(error) => say(Said::Failed(error.to_string())),
         }
@@ -132,16 +169,16 @@ impl LiveStart {
 }
 
 /// Looks at `host` until it ends, and says when the plugin restarts and why
-/// the host ended, unless the run was dropped.
-fn watch(host: &mut Host, say: impl Fn(Said)) {
-    // The window sends no orders yet, so nothing wakes this.
-    let (sleeper, _waker) = match pipe() {
-        Ok(pipe) => pipe,
-        Err(error) => return say(Said::Ended(error.to_string())),
-    };
+/// the host ended, unless the run was dropped. It sends the plugin each group
+/// of values that `orders` has, in order, and says when it has it.
+fn watch(
+    host: &mut Host,
+    (sleeper, orders): &(Sleeper, mpsc::Receiver<Order>),
+    say: impl Fn(Said),
+) {
     let mut restarting = false;
     loop {
-        match host.wait_and_check(&sleeper, CHECK_EVERY) {
+        match host.wait_and_check(sleeper, CHECK_EVERY) {
             Ok((_, Status::Running)) => {}
             Ok((_, Status::Cancelled)) => return,
             Ok((_, status)) => return say(Said::Ended(status.to_string())),
@@ -153,6 +190,12 @@ fn watch(host: &mut Host, say: impl Fn(Said)) {
         restarting = host.is_restarting();
         if let Some(latency) = host.take_news().restarted {
             say(Said::Restarted { latency });
+        }
+        for (number, values) in orders.try_iter() {
+            if let Err(error) = host.set_parameters(&values, Deadline::after(VALUES)) {
+                return say(Said::Ended(error.to_string()));
+            }
+            say(Said::Done { number });
         }
     }
 }

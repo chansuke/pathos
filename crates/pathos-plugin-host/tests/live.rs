@@ -138,6 +138,7 @@ fn describe(said: &Said) -> String {
         Said::Ready { latency, .. } => format!("ready with latency {latency}"),
         Said::Restarting => "restarting".to_owned(),
         Said::Restarted { latency } => format!("restarted with latency {latency}"),
+        Said::Done { number } => format!("done with {number}"),
         Said::Ended(reason) => format!("ended: {reason}"),
         Said::Failed(reason) => format!("failed: {reason}"),
     }
@@ -262,6 +263,78 @@ fn a_crash_ends_only_its_run() {
 fn a_plugin_that_is_too_slow_ends_only_its_run() {
     let reason = "the plugin host did not answer in time";
     only_the_faulty_run_ends("slow", FAULT_HANG, reason);
+}
+
+/// Plays blocks until the run says something, and gives that and the output
+/// of a block that was sent after it, unless the host ended.
+fn play_until_said(playback: &mut Playback, news: &Receiver<LiveNews>) -> (Said, Vec<Frame>) {
+    let deadline = soon();
+    loop {
+        assert!(!deadline.has_passed(), "the run said nothing");
+        if let Ok(heard) = news.try_recv() {
+            let mut out = Vec::new();
+            for _ in 0..2 {
+                if !playback.wait_until_ready(soon()).unwrap() {
+                    break;
+                }
+                out = exchange(playback, &[]).1;
+            }
+            return (heard.said, out);
+        }
+        if !playback.wait_until_ready(soon()).unwrap() {
+            // The host has ended, and the run says why.
+            let heard = news.recv_timeout(LIMIT).expect("the run said nothing");
+            return (heard.said, Vec::new());
+        }
+        exchange(playback, &[]);
+    }
+}
+
+/// A new group of values reaches the plugin of a run while it plays, in the
+/// order that they were sent, and the run says when it has each. Taking a
+/// value back, as an undo does, is a new group too. A group that the plugin
+/// cannot take ends the run.
+#[test]
+fn a_run_takes_new_values_while_it_plays() {
+    let mut live = Live::new("values");
+    let (run, news) = live.start(None, &[(GAIN, 0.75)]);
+    let (mut playback, _) = ready(&news, 1);
+    exchange(&mut playback, &[note_on()]);
+    let gain = |out: &[Frame]| out.iter().map(|it| it[0]).fold(0.0, f32::max);
+    run.set(2, vec![(GAIN, 0.25)]);
+    run.set(3, vec![(GAIN, 0.125)]);
+    let (said, _) = play_until_said(&mut playback, &news);
+    assert!(
+        matches!(said, Said::Done { number: 2 }),
+        "{}",
+        describe(&said)
+    );
+    let (said, quiet) = play_until_said(&mut playback, &news);
+    assert!(
+        matches!(said, Said::Done { number: 3 }),
+        "{}",
+        describe(&said)
+    );
+    run.set(4, vec![(GAIN, 0.75)]);
+    let (said, loud) = play_until_said(&mut playback, &news);
+    assert!(
+        matches!(said, Said::Done { number: 4 }),
+        "{}",
+        describe(&said)
+    );
+    // The ramp of a note at full velocity peaks at its gain times 61/1024.
+    assert_eq!(gain(&quiet), (0.125 * 61.0 / 1024.0) as f32);
+    assert_eq!(gain(&loud), (0.75 * 61.0 / 1024.0) as f32);
+
+    run.set(5, vec![(GAIN, 0.5), (999, 0.5)]);
+    let (said, _) = play_until_said(&mut playback, &news);
+    let Said::Ended(why) = &said else {
+        panic!("not ended: {}", describe(&said));
+    };
+    assert_eq!(why, "the plugin has no parameter 999");
+    ended(&news);
+    drop((run, playback));
+    live.close();
 }
 
 /// The plugin asks for a restart to change its latency, and the run says the
