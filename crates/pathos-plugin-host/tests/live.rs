@@ -19,7 +19,7 @@ use std::time::Duration;
 use pathos_assets::{AssetFolder, PluginState};
 use pathos_core::{ContentHash, Parameter, PluginFormat, PluginIdentifier};
 use pathos_live::voice::Voice;
-use pathos_plugin_ipc::app::Playback;
+use pathos_plugin_ipc::app::{CHECK_EVERY, Playback};
 use pathos_plugin_ipc::block::{Event, EventKind, Frame};
 use pathos_plugin_ipc::ring::{Played, Taken};
 use pathos_plugin_ipc::wait::Deadline;
@@ -289,6 +289,10 @@ fn a_restart_is_said_with_its_latency() {
     exchange(&mut playback, &[hangs, set(LATENCY, 64.0)]);
     let last = said(&news, 2);
     assert!(matches!(last, Said::Restarting), "{}", describe(&last));
+    // It says so once, although each look finds the restart. Nothing
+    // signals that a look said nothing, so this waits for a few of them.
+    let again = news.recv_timeout(CHECK_EVERY * 3);
+    assert!(again.is_err(), "{}", describe(&again.unwrap().said));
     drop(run);
     ended(&news);
     drop(playback);
