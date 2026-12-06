@@ -6,6 +6,7 @@ use std::fs;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use pathos_assets::{AssetFolder, PluginState};
 use pathos_core::{AssetRef, Document, Edit, Reference};
@@ -59,7 +60,13 @@ impl Studio {
             path,
             document: Document::default(),
             catalog: None,
-            limits: FreezeLimits::default(),
+            // A block of the test plugin takes milliseconds. A shorter limit
+            // than the default ends a freeze that waits for a block that never
+            // comes, such as one of a plugin that was not activated, in time.
+            limits: FreezeLimits {
+                render_block: Duration::from_secs(15),
+                ..FreezeLimits::default()
+            },
             cancel,
             watched,
         };
