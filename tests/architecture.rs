@@ -84,6 +84,12 @@ const PLUGIN_FORMATS: &[(&str, &[&str])] = &[
     ),
 ];
 
+/// The window systems that a crate may use directly, also in its tests, and
+/// the crates that may: the plugin host, which opens a plugin's window in
+/// its process, and the test plugin, whose window it opens (ADR 41).
+const WINDOW_SYSTEMS: &[&str] = &["x11rb", "objc2-app-kit"];
+const PLUGIN_WINDOWS: &[&str] = &["pathos-plugin-host", "pathos-test-plugin"];
+
 /// The modules of the app, lowest layer first. A module may use the modules
 /// of the layers before its own, never those of its own layer or later ones;
 /// `main.rs` is above all of them.
@@ -140,6 +146,12 @@ fn crates_depend_only_on_the_crates_below_them() {
                 problems.push(format!(
                     "{name} depends on {to}, which binds a plugin format. Only pathos-plugin-host loads plugins (ADR 41): \
                      put the code there, and reach it through pathos-plugin-ipc"
+                ));
+            }
+            if WINDOW_SYSTEMS.contains(&to) && !PLUGIN_WINDOWS.contains(&name) {
+                problems.push(format!(
+                    "{name} depends on {to}, a window system. Only pathos-plugin-host opens a plugin's window, in its \
+                     own process (ADR 41), and gpui draws the app's: ask the host through pathos-plugin-ipc"
                 ));
             }
             if dependency["kind"].as_str() == Some("dev") {
