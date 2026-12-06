@@ -241,3 +241,22 @@ fn a_known_plugin_needs_no_scan_and_a_missing_host_is_named() {
         assert_eq!(steps, [FreezeProgress::Scanning]);
     }
 }
+
+/// The file that was chosen for a voice is not looked for again: if it is
+/// gone, no host starts.
+#[test]
+fn a_voice_whose_file_is_gone_starts_no_host() {
+    let voice = Voice {
+        file: PathBuf::from("/nonexistent/a.clap"),
+        identifier: PluginIdentifier::new("a").unwrap(),
+        state: None,
+        parameters: Vec::new(),
+    };
+    let program = HostProgram::new("/nonexistent/pathos-plugin-host");
+    let cancel = Cancel::new().unwrap();
+    let prepared = voice.prepare(&program, &cancel, Duration::from_secs(1));
+    assert_eq!(
+        prepared.err().unwrap().to_string(),
+        "a in /nonexistent/a.clap: cannot load it: its file is gone"
+    );
+}

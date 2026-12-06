@@ -123,13 +123,17 @@ pub(crate) struct Voice {
 impl Voice {
     /// Starts a new host, which loads the plugin, then its state and then
     /// every value, while the plugin is inactive. Each request has `limit`.
-    /// The caller activates it in its own mode.
+    /// The caller activates it in its own mode. A file that is gone is not
+    /// looked for again, since another copy could sound different.
     pub(crate) fn prepare(
         &self,
         program: &HostProgram,
         cancel: &Cancel,
         limit: Duration,
     ) -> Result<Host, FreezeError> {
+        if !self.file.exists() {
+            return Err(self.failed(Step::Load, PluginFailure::Gone));
+        }
         let request = || Deadline::after(limit);
         let mut host = start(program, cancel, request())?;
         host.load(&self.file, &self.identifier.to_string(), request())
