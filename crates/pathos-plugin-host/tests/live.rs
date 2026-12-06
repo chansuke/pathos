@@ -27,13 +27,13 @@ use pathos_plugin_ipc::ring::{Played, Taken};
 use pathos_plugin_ipc::wait::Deadline;
 use pathos_plugins::live::{LiveNews, LiveRun, LiveStart, NO_FOLDER, Said};
 use pathos_test_plugin::ports::NO_STATE;
-#[cfg(target_os = "linux")]
-use pathos_test_plugin::window::{WINDOW_CLOSES, WINDOW_FLOATING_ONLY};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use pathos_test_plugin::window::{WINDOW_CLOSES, WINDOW_FLOATING_ONLY, WINDOW_NONE};
 use pathos_test_plugin::{
     FAULT, FAULT_CRASH, FAULT_HANG, GAIN, GESTURE, GESTURE_CLEAN, GESTURE_GAIN, GESTURE_MARK, HANG,
     HANG_IN_ACTIVATION, ID, LATENCY, PROCESS_CALLS, STATE_COUNTS, sample,
 };
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use pathos_test_plugin::{WINDOW, WINDOW_DESTROYS};
 
 use crate::watched::Watched;
@@ -419,20 +419,30 @@ fn a_run_lists_the_parameters_of_its_plugin() {
 /// A run opens its plugin's window and closes it as the window asks, and
 /// says when the plugin closed it. A window that cannot open says why, and
 /// the run goes on. The test plugin's floating Wayland window needs no
-/// display, and its hosts have no X11 display. Only the Linux host opens a
-/// window so far.
-#[cfg(target_os = "linux")]
+/// display, and its hosts have no X11 display. On macOS, a plugin without a
+/// window is refused, and the window is Cocoa's; a host that finds no window
+/// server says so, and the test checks no more.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_run_opens_and_closes_its_plugins_window() {
     let mut live = Live::new("window");
     let (run, news) = live.start(None, &[]);
     let (playback, _) = ready(&news, 1);
+    if cfg!(target_os = "macos") {
+        run.set(1, vec![(WINDOW, f64::from(WINDOW_NONE))]);
+        done(&news, 1, 1);
+    }
     run.open_window("pathos test plugin - Track 1".to_owned());
     let refused = match said(&news, 1) {
         Said::Window(Err(reason)) => reason,
         other => panic!("not refused: {}", describe(&other)),
     };
-    assert!(refused.contains("no display is named"), "{refused}");
+    let why = if cfg!(target_os = "linux") {
+        "no display is named"
+    } else {
+        "floating Cocoa"
+    };
+    assert!(refused.contains(why), "{refused}");
     drop(run);
     ended(&news);
     drop(playback);
@@ -442,7 +452,18 @@ fn a_run_opens_and_closes_its_plugins_window() {
     let (run, news) = live.start(None, &[]);
     let (playback, _) = ready(&news, 2);
     run.open_window("pathos test plugin - Track 1".to_owned());
-    assert!(matches!(said(&news, 2), Said::Window(Ok(()))));
+    match said(&news, 2) {
+        Said::Window(Ok(())) => {}
+        Said::Window(Err(reason)) if reason.contains("no window server") => {
+            eprintln!("skipped: the host cannot open a window here: {reason}");
+            drop(run);
+            ended(&news);
+            drop(playback);
+            live.close();
+            return;
+        }
+        other => panic!("not opened: {}", describe(&other)),
+    }
     run.close_window();
     assert!(matches!(said(&news, 2), Said::WindowClosed));
     run.set(2, vec![(WINDOW, closes)]);
