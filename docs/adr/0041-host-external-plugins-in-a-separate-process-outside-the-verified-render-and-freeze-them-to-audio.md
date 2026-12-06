@@ -152,6 +152,16 @@ searches or freezes: opening a project or the panel, or accepting a proposal
 of an agent, starts nothing, and an agent cannot start a freeze. One search or
 freeze runs at a time, on a thread of its own.
 
+A live run of a track's plugin has a thread of its own, which owns its host,
+so a plugin that hangs or crashes stops no other one. Each run starts a new
+host and prepares it as a freeze does, from the file that was chosen when the
+user allowed the run: the plugin, its state and then every value. If that
+file is gone, no other copy is tried. A failure there ends the run, since it
+would fail again. Then the thread hands the audio thread's end to the window,
+looks at the host every 100 ms, and says when the plugin restarts and when
+the host ends. Dropping the run ends its host. The window does not start a
+run yet.
+
 A search looks in the folders of `CLAP_PATH`, then in the user's and then in
 the system's CLAP folder. The CLAP headers name these folders, but their order
 is our choice, so that a user can replace a plugin of the system. The search
