@@ -18,7 +18,7 @@ use pathos_plugin_ipc::wait::{Cancel, Deadline};
 use pathos_test_plugin::ports::NO_STATE;
 use pathos_test_plugin::{
     ACTIVE_FLUSHES, CALLBACKS, DEFAULT_GAIN, FAULT, FAULT_CRASH, FLUSHES, GAIN, ID, LATENCY,
-    MAX_LATENCY, NO_RANGE, OFFLINE, PARAMETER_COUNT, REVERSED_RANGE, sample,
+    MAX_LATENCY, NO_RANGE, OFFLINE, PARAMETER_COUNT, PROCESS_CALLS, REVERSED_RANGE, sample,
 };
 use proptest::prelude::*;
 use proptest::test_runner::TestRunner;
@@ -94,6 +94,25 @@ fn check(out: &[Frame], latency: usize, gain: f64) {
         };
         assert_eq!(*out, [left, left * -0.5], "{frame}");
     }
+}
+
+/// The list says which parameters a host may not set, such as a count that
+/// the plugin keeps, with the range, the default and the value of each.
+#[test]
+fn the_list_says_which_parameters_are_read_only() {
+    let mut host = load();
+    let parameters = host.parameters(soon()).unwrap();
+    let read_only: Vec<_> = parameters.iter().filter(|it| it.read_only).collect();
+    let ids: Vec<_> = read_only.iter().map(|it| it.id).collect();
+    assert_eq!(
+        ids,
+        [CALLBACKS, OFFLINE, FLUSHES, PROCESS_CALLS, ACTIVE_FLUSHES]
+    );
+    let gain = parameters.iter().find(|it| it.id == GAIN).unwrap();
+    assert!(!gain.read_only);
+    assert_eq!(gain.name, "Gain");
+    let range = (gain.min, gain.max, gain.default, gain.value);
+    assert_eq!(range, (0.0, 1.0, DEFAULT_GAIN, DEFAULT_GAIN));
 }
 
 #[test]

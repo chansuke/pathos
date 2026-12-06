@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 /// The version of the messages and of the shared memory. Change it with
 /// either.
-pub const VERSION: u16 = 8;
+pub const VERSION: u16 = 9;
 /// The largest body of a message. The state of a plugin is the largest one.
 pub const MAX_BODY: usize = 64 << 20;
 pub(crate) const HEADER: usize = 8;
@@ -57,6 +57,8 @@ pub struct Parameter {
     pub max: f64,
     pub default: f64,
     pub value: f64,
+    /// Whether the plugin lets no host set it, as for a meter.
+    pub read_only: bool,
 }
 
 /// What the app asks. The host answers each one with one [`Reply`].
@@ -407,6 +409,7 @@ impl Message for Reply {
                     body.f64(parameter.max);
                     body.f64(parameter.default);
                     body.f64(parameter.value);
+                    body.bool(parameter.read_only);
                     Ok(())
                 })?;
                 105
@@ -468,6 +471,7 @@ impl Message for Reply {
                     max: body.f64()?,
                     default: body.f64()?,
                     value: body.f64()?,
+                    read_only: body.bool()?,
                 })
             })?),
             106 => Self::Latency(body.u32()?),
@@ -569,13 +573,18 @@ mod tests {
             max: 2.0,
             default: 0.5,
             value: 0.25,
+            read_only: false,
+        };
+        let meter = Parameter {
+            read_only: true,
+            ..parameter.clone()
         };
         for reply in [
             Reply::Ready,
             Reply::Done,
             Reply::Plugins(vec![plugin, effect]),
             Reply::State(Vec::new()),
-            Reply::Parameters(vec![parameter]),
+            Reply::Parameters(vec![parameter, meter]),
             Reply::Latency(64),
             Reply::Failed("no".to_owned()),
             Reply::Restarting,
@@ -606,6 +615,30 @@ mod tests {
         assert_eq!(unknown, BadMessage::UnknownKind(99));
     }
 
+    /// The body of a list of one parameter without a name, whose last byte
+    /// says whether it is read-only.
+    fn read_only(flag: u8) -> Vec<u8> {
+        let mut body = [1, 7, 0].map(u32::to_le_bytes).concat();
+        for value in [0.0, 1.0, 0.5, 0.25] {
+            body.extend(f64::to_le_bytes(value));
+        }
+        body.push(flag);
+        body
+    }
+
+    #[test]
+    fn a_parameter_says_whether_it_is_read_only() {
+        for (flag, read_only) in [(0, false), (1, true)] {
+            let body = self::read_only(flag);
+            let bytes = bytes(VERSION, 105, body.len() as u32, &body);
+            let Ok(Some((Reply::Parameters(parameters), _))) = Reply::from_bytes(&bytes) else {
+                panic!("not a list of parameters");
+            };
+            assert_eq!(parameters[0].read_only, read_only);
+            assert_eq!((parameters[0].id, parameters[0].value), (7, 0.25));
+        }
+    }
+
     #[test]
     fn a_bad_body_is_refused() {
         let too_long = (MAX_TEXT as u32 + 1).to_le_bytes();
@@ -616,6 +649,8 @@ mod tests {
             (103, &too_many),
             (103, &[1, 0, 0, 0]),
             (103, &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]),
+            (105, &read_only(2)[..]),
+            (105, &read_only(0)[..44]),
             (107, &too_long),
             (107, &[2, 0, 0, 0, b'a']),
             (107, &[1, 0, 0, 0, 0xff]),

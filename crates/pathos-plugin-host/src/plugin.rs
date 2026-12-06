@@ -13,7 +13,7 @@ use std::sync::atomic::Ordering;
 use clack_extensions::audio_ports::PluginAudioPorts;
 use clack_extensions::latency::PluginLatency;
 use clack_extensions::note_ports::{NoteDialect, NotePortInfoBuffer, PluginNotePorts};
-use clack_extensions::params::{ParamInfoBuffer, PluginParams};
+use clack_extensions::params::{ParamInfoBuffer, ParamInfoFlags, PluginParams};
 use clack_extensions::render::{PluginRender, RenderMode};
 use clack_extensions::state::PluginState;
 use clack_host::plugin::features::INSTRUMENT;
@@ -483,6 +483,7 @@ impl Plugin {
                 max: info.max_value,
                 default: info.default_value,
                 value: params.get_value(&handle, info.id)?,
+                read_only: info.flags.contains(ParamInfoFlags::IS_READONLY),
             })
         });
         parameters.collect()
