@@ -51,7 +51,9 @@ some, such as from a proposal of an agent, and otherwise its default sound.
   `FROZEN`. `NOT FROZEN` stands out when the track would be heard but is
   silent. A click opens the panel of its plugin, and `Esc` closes it. The
   percentage is that of the longest possible sound, so it can end early.
-- Plugin code runs only when you click `Search`, `Rescan` or `Freeze`.
+- Plugin code runs only when you click `Search`, `Rescan`, `Freeze`, `Load`
+  or `Load all plugins`. Opening a project or the panel, playing, undo, redo
+  and the proposals of an agent start none.
   `Search` lists the installed CLAP instruments. Type to filter them, and
   click one to set it, which is one step of undo and starts it without a
   state, parameters or a freeze. `Remove plugin` brings the built-in
@@ -80,7 +82,51 @@ some, such as from a proposal of an agent, and otherwise its default sound.
   frozen with parameters that the project has set, since CLAP does not let a
   host restore them.
 - If the program `pathos-plugin-host` is missing beside `pathos`, everything
-  but searching and freezing still works, and the bottom shows its path.
+  but searching, freezing and loading still works, and the bottom shows its
+  path.
+
+### Live plugins
+
+Playing a plugin live is an early preview too. It plays, but changes made
+inside a plugin are not saved, and no window of a plugin opens yet.
+
+- `Load` in the panel starts the plugin of the track in a host process of its
+  own, so that the track plays it live. It needs an audio device. If no
+  search has listed the plugins yet, `Load` searches first and then starts
+  the plugin that it found, unless the project or the plugin changed
+  meanwhile. It does not start while another search or a freeze runs; wait or
+  cancel it. A frozen track plays its frozen audio and cannot be loaded.
+- `Load all plugins` with their number starts every unfrozen CLAP plugin of
+  the project that is not loaded, one after another, so that they do not all
+  load at once. One that fails does not stop the next. A plugin that is set
+  later does not start.
+- The panel says `Not loaded`, `Waits to load`, `Loading`, `Live`,
+  `Restarting`, `Plugin ended - starts again in 5 s` or `Failed`, with why it
+  ended, and counts the blocks of audio that came late or failed. The control
+  beside the name of the track says `LOADING`, `LIVE`, `LATE` for two seconds
+  after a late block, `RESTARTING`, `ENDED` or `FAILED`. A frozen track says
+  `FROZEN`, also while its plugin is live.
+- A plugin is heard one block of audio, at least 512 frames, plus its own
+  delay after the notes are sent, so playback waits that long in silence at
+  its start and after a jump. Other tracks are not delayed. An edit of the
+  notes or the tempo is heard on a live track up to that much later than on
+  the others.
+- A plugin that ended after it played starts again after 1, 5 and 30 seconds,
+  and then only with `Load again`. One that could not start needs
+  `Load again` at once.
+- A change of the plugin's state or parameters, such as from an undo or a
+  proposal, starts the plugin again with them. Removing or changing the
+  plugin, or opening a project, ends it, and an undo does not start it again.
+  `Unload` ends it at once, also while it loads.
+- The plugin plays what the project has: its state and parameters if the
+  project has some, and otherwise its default sound. Since there is no window
+  of a plugin yet, nothing inside it can change, but what changes there later
+  is not saved until a later version of pathos.
+- A device that asks for more than 8192 frames at once cannot play a live
+  plugin. A plugin that was loaded while the device asked for fewer gets late
+  blocks; `Unload` and `Load` it again. pathos does not notice a plugin
+  whose main thread hangs while playback is stopped, since it asks nothing
+  of it then; its blocks are checked during playback.
 
 ## Playback
 

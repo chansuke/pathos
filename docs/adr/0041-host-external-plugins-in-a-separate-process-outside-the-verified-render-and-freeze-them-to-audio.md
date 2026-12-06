@@ -136,8 +136,8 @@ before it. A beat is a quarter note. The plugin gets the start and the number
 of the bar, in 4/4 until a project has another meter. CLAP holds a position
 as a signed 64-bit number with 31 bits after the binary point, so a position
 is at least 0 and less than 2^32. The tempo is finite and more than 0. Both
-sides check these values. Playback can send a song, but the app's playback
-does not send one yet. This adds only data to the request and no step, so
+sides check these values. Playback sends the song with every block of a live
+plugin. This adds only data to the request and no step, so
 `tla/PluginBlocks.tla` needs no change. A restart that the plugin asks for
 during playback is done between blocks, and the app is told the new latency;
 during a freeze it is put off. The host says that it restarts before it
@@ -148,9 +148,10 @@ restarts, breaks the protocol.
 
 `pathos-plugins` finds the installed plugins and freezes tracks, and only the
 window uses it. Plugin code runs only after the user has clicked a button that
-searches or freezes: opening a project or the panel, or accepting a proposal
-of an agent, starts nothing, and an agent cannot start a freeze. One search or
-freeze runs at a time, on a thread of its own.
+searches, freezes or loads a plugin: opening a project or the panel, playing,
+undo, redo, or accepting a proposal of an agent, starts nothing, and an agent
+cannot start a freeze or a live run. One search or freeze runs at a time, on a
+thread of its own.
 
 A live run of a track's plugin has a thread of its own, which owns its host,
 so a plugin that hangs or crashes stops no other one. Each run starts a new
@@ -159,8 +160,26 @@ user allowed the run: the plugin, its state and then every value. If that
 file is gone, no other copy is tried. A failure there ends the run, since it
 would fail again. Then the thread hands the audio thread's end to the window,
 looks at the host every 100 ms, and says when the plugin restarts and when
-the host ends. Dropping the run ends its host. The window does not start a
-run yet.
+the host ends. Dropping the run ends its host.
+
+The window starts a run only after the user clicks `Load` for a track, or
+`Load all`, in this session. The permission belongs to the document, the
+place of the track, the plugin and the file chosen then, and ends with
+`Unload`, another plugin or none on the track, and another document; an undo
+does not give it back. If no search has listed the plugins, the click
+searches first, and the run starts only if the document and the plugin are
+still those of the click. `Load all` starts the unfrozen CLAP plugins that the
+project has at the click, one after another, and a failure does not stop the
+next. A frozen track is not loaded, and a freeze leaves a loaded plugin
+without blocks. A run that ended after it played starts again after 1, 5 and
+30 seconds; one that could not start waits for the user. Until a host can
+take new values, a change of the state or the parameters of a loaded plugin
+starts its run again from the same file. Nothing that changes inside a plugin
+is saved yet, and the window says so. Each block of a live plugin is the
+fewest whole callbacks of the audio device that make at least 512 frames, or
+1024 frames while the length of a callback is not known; a device whose
+callback is longer than 8192 frames cannot play one. A callback that is longer
+than the block of a run makes its blocks late until it is loaded again.
 
 A search looks in the folders of `CLAP_PATH`, then in the user's and then in
 the system's CLAP folder. The CLAP headers name these folders, but their order
