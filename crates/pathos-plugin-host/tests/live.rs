@@ -24,7 +24,9 @@ use pathos_plugin_ipc::block::{Event, EventKind, Frame};
 use pathos_plugin_ipc::ring::{Played, Taken};
 use pathos_plugin_ipc::wait::Deadline;
 use pathos_plugins::live::{LiveNews, LiveRun, LiveStart, Said};
-use pathos_test_plugin::{GAIN, ID, sample};
+use pathos_test_plugin::{
+    FAULT, FAULT_CRASH, FAULT_HANG, GAIN, HANG, HANG_IN_ACTIVATION, ID, LATENCY, sample,
+};
 
 use crate::watched::Watched;
 
@@ -127,8 +129,70 @@ fn said(news: &Receiver<LiveNews>, run: u64) -> Said {
 fn ready(news: &Receiver<LiveNews>, run: u64) -> (Playback, u32) {
     match said(news, run) {
         Said::Ready { playback, latency } => (playback, latency),
-        Said::Failed(reason) => panic!("{reason}"),
+        other => panic!("not ready: {}", describe(&other)),
     }
+}
+
+fn describe(said: &Said) -> String {
+    match said {
+        Said::Ready { latency, .. } => format!("ready with latency {latency}"),
+        Said::Restarting => "restarting".to_owned(),
+        Said::Restarted { latency } => format!("restarted with latency {latency}"),
+        Said::Ended(reason) => format!("ended: {reason}"),
+        Said::Failed(reason) => format!("failed: {reason}"),
+    }
+}
+
+fn set(id: u32, value: f64) -> Event {
+    let kind = EventKind::Parameter { id, value };
+    Event { frame: 0, kind }
+}
+
+/// Plays `playback` with a note until `faulty` says something, and gives
+/// that. Each block after the first must have sound.
+fn play_until(playback: &mut Playback, faulty: &Receiver<LiveNews>, run: u64) -> Said {
+    exchange(playback, &[note_on()]);
+    let deadline = soon();
+    loop {
+        assert!(!deadline.has_passed(), "the faulty run said nothing");
+        if let Ok(news) = faulty.try_recv() {
+            assert_eq!((news.document, news.track, news.run), (1, 0, run));
+            return news.said;
+        }
+        assert!(playback.wait_until_ready(soon()).unwrap(), "no sound");
+        let (taken, out) = exchange(playback, &[]);
+        assert_eq!(taken, Taken::Sound);
+        assert_ne!(out, vec![[0.0; 2]; BLOCK]);
+    }
+}
+
+/// A run whose plugin does `fault` in a block ends with `reason`, and another
+/// run plays on meanwhile and afterwards.
+fn only_the_faulty_run_ends(name: &str, fault: f64, reason: &str) {
+    let mut live = Live::new(name);
+    let (faulty_run, faulty) = live.start(None, &[]);
+    let (mut faulty_playback, _) = ready(&faulty, 1);
+    let (other_run, other) = live.start(None, &[]);
+    let (mut playback, _) = ready(&other, 2);
+
+    exchange(&mut faulty_playback, &[set(FAULT, fault)]);
+    let last = play_until(&mut playback, &faulty, 1);
+    let Said::Ended(why) = &last else {
+        panic!("not ended: {}", describe(&last));
+    };
+    assert!(why.starts_with(reason), "{why}");
+    ended(&faulty);
+    drop(faulty_run);
+
+    let mut out = [[9.0; 2]; BLOCK];
+    let played = faulty_playback.exchange(&[], None, false, &mut out);
+    assert_eq!((played, out), (Played::Ended, [[0.0; 2]; BLOCK]));
+    assert!(playback.wait_until_ready(soon()).unwrap());
+    assert_eq!(exchange(&mut playback, &[]).0, Taken::Sound);
+    drop(other_run);
+    ended(&other);
+    drop((faulty_playback, playback));
+    live.close();
 }
 
 /// Waits until the thread of a run has ended.
@@ -181,6 +245,50 @@ fn a_run_plays_its_voice_and_ends_when_it_is_dropped() {
     });
     assert_eq!(out, expected.collect::<Vec<_>>());
 
+    drop(run);
+    ended(&news);
+    drop(playback);
+    live.close();
+}
+
+#[test]
+fn a_crash_ends_only_its_run() {
+    only_the_faulty_run_ends("crash", FAULT_CRASH, "the plugin host ended: ");
+}
+
+/// A block that is not done for two seconds ends the run, although its
+/// thread waits for no request.
+#[test]
+fn a_plugin_that_is_too_slow_ends_only_its_run() {
+    let reason = "the plugin host did not answer in time";
+    only_the_faulty_run_ends("slow", FAULT_HANG, reason);
+}
+
+/// The plugin asks for a restart to change its latency, and the run says the
+/// new one. A restart may be over before the run looks, so it need not say
+/// that it restarts.
+#[test]
+fn a_restart_is_said_with_its_latency() {
+    let mut live = Live::new("restart");
+    let (run, news) = live.start(None, &[]);
+    let (mut playback, _) = ready(&news, 1);
+    exchange(&mut playback, &[set(LATENCY, 64.0)]);
+    let last = match said(&news, 1) {
+        Said::Restarting => said(&news, 1),
+        other => other,
+    };
+    let restarted = matches!(last, Said::Restarted { latency: 64 });
+    assert!(restarted, "{}", describe(&last));
+    drop(run);
+    ended(&news);
+
+    // This restart never ends, so the run says that it restarts.
+    let (run, news) = live.start(None, &[]);
+    let (mut playback, _) = ready(&news, 2);
+    let hangs = set(HANG, HANG_IN_ACTIVATION);
+    exchange(&mut playback, &[hangs, set(LATENCY, 64.0)]);
+    let last = said(&news, 2);
+    assert!(matches!(last, Said::Restarting), "{}", describe(&last));
     drop(run);
     ended(&news);
     drop(playback);

@@ -49,6 +49,13 @@ pub enum Said {
     /// The plugin plays the voice of its start. The window moves
     /// `playback` to the audio thread, and drops it on another thread.
     Ready { playback: Playback, latency: u32 },
+    /// The plugin asked to restart, and its host does it.
+    Restarting,
+    /// The plugin was activated again, with this latency.
+    Restarted { latency: u32 },
+    /// The host ended or stopped answering after the plugin was ready, for
+    /// this reason. This is not said when the run was dropped.
+    Ended(String),
     /// A step of the start failed, which would fail again.
     Failed(String),
 }
@@ -95,7 +102,7 @@ impl LiveStart {
         match self.prepare(program, cancel) {
             Ok((mut host, playback, latency)) => {
                 say(Said::Ready { playback, latency });
-                watch(&mut host);
+                watch(&mut host, say);
             }
             Err(error) => say(Said::Failed(error.to_string())),
         }
@@ -124,13 +131,30 @@ impl LiveStart {
     }
 }
 
-/// Looks at `host` until it ends.
-fn watch(host: &mut Host) {
+/// Looks at `host` until it ends, and says when the plugin restarts and why
+/// the host ended, unless the run was dropped.
+fn watch(host: &mut Host, say: impl Fn(Said)) {
     // The window sends no orders yet, so nothing wakes this.
-    let Ok((sleeper, _waker)) = pipe() else {
-        return;
+    let (sleeper, _waker) = match pipe() {
+        Ok(pipe) => pipe,
+        Err(error) => return say(Said::Ended(error.to_string())),
     };
-    while let Ok((_, Status::Running)) = host.wait_and_check(&sleeper, CHECK_EVERY) {}
+    let mut restarting = false;
+    loop {
+        match host.wait_and_check(&sleeper, CHECK_EVERY) {
+            Ok((_, Status::Running)) => {}
+            Ok((_, Status::Cancelled)) => return,
+            Ok((_, status)) => return say(Said::Ended(status.to_string())),
+            Err(error) => return say(Said::Ended(error.to_string())),
+        }
+        if host.is_restarting() && !restarting {
+            say(Said::Restarting);
+        }
+        restarting = host.is_restarting();
+        if let Some(latency) = host.take_news().restarted {
+            say(Said::Restarted { latency });
+        }
+    }
 }
 
 #[cfg(test)]
