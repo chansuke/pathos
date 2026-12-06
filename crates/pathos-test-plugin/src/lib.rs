@@ -25,13 +25,17 @@ use clack_extensions::note_ports::{
     PluginNotePortsImpl,
 };
 use clack_extensions::params::{
-    ParamDisplayWriter, ParamInfo, ParamInfoFlags, ParamInfoWriter, PluginAudioProcessorParams,
-    PluginMainThreadParams, PluginParams,
+    HostParams, ParamDisplayWriter, ParamInfo, ParamInfoFlags, ParamInfoWriter, ParamRescanFlags,
+    PluginAudioProcessorParams, PluginMainThreadParams, PluginParams,
 };
 use clack_extensions::render::{PluginRender, PluginRenderImpl, RenderMode};
-use clack_extensions::state::{PluginState, PluginStateImpl};
+use clack_extensions::state::{HostState, PluginState, PluginStateImpl};
 use clack_plugin::entry::prelude::*;
+use clack_plugin::events::event_types::{
+    ParamGestureBeginEvent, ParamGestureEndEvent, ParamValueEvent,
+};
 use clack_plugin::events::spaces::CoreEventSpace;
+use clack_plugin::events::{Event, EventFlags, Match, Pckn, UnknownEvent};
 use clack_plugin::prelude::*;
 use clack_plugin::stream::{InputStream, OutputStream};
 use clack_plugin::utils::Cookie;
@@ -104,6 +108,11 @@ pub const PROCESS_CALLS: u32 = 20;
 /// How often the host flushed the parameters while the plugin was active.
 /// It cannot be set.
 pub const ACTIVE_FLUSHES: u32 = 21;
+/// What the plugin reports about its parameters in its next block or flush
+/// while it is active, as if a user had changed it in its window: one of the
+/// `GESTURE_` values. Activated with one set, it asks for a flush, so it
+/// reports before its first block.
+pub const GESTURE: u32 = 22;
 
 pub const DEFAULT_GAIN: f64 = 0.5;
 pub const MAX_LATENCY: u32 = 4096;
@@ -125,6 +134,33 @@ pub const HANGS: &str = "the plugin hangs";
 /// The plugin changes to the ports of [`ports::INPUTS`] while it is active,
 /// as with [`PORTS_NOW`]. The block is done once the host was told.
 pub const FAULT_PORTS: f64 = 7.0;
+
+/// The gain that a gesture sets.
+pub const GESTURE_GAIN: f64 = 0.25;
+/// The start of a gesture on the gain, its value and its end.
+pub const GESTURE_CLEAN: f64 = 1.0;
+/// The same without a value: the gain is set before the end.
+pub const GESTURE_NO_VALUE: f64 = 2.0;
+/// A value of the gain with CLAP's flag `DONT_RECORD`.
+pub const GESTURE_NOT_RECORDED: f64 = 3.0;
+/// A value of the read-only parameter [`PROCESS_CALLS`], as a meter has, and
+/// one of the gain for one key only.
+pub const GESTURE_IGNORED: f64 = 4.0;
+/// Values that are not valid: the gain above its range, the gain as a NaN,
+/// and a parameter that the plugin does not have.
+pub const GESTURE_INVALID: f64 = 5.0;
+/// [`FLOOD`] values of [`PROCESS_CALLS`].
+pub const GESTURE_FLOOD: f64 = 6.0;
+/// On its main thread, the plugin says that its state changed.
+pub const GESTURE_MARK: f64 = 7.0;
+/// On its main thread, the plugin says that the values, or only the texts,
+/// of its parameters changed.
+pub const GESTURE_RESCAN_VALUES: f64 = 8.0;
+pub const GESTURE_RESCAN_TEXT: f64 = 9.0;
+/// The parameter that a gesture names but the plugin does not have.
+pub const UNKNOWN: u32 = 999;
+/// More outputs than a host is likely to hold at once.
+pub const FLOOD: usize = 4096;
 
 /// In the flush of the parameters while the plugin is inactive, and in the
 /// activation.
@@ -152,7 +188,7 @@ pub fn sample(age: u64, rate: u32, key: u8, velocity: f64, gain: f64) -> f32 {
 
 /// Each parameter: its identifier, name, largest value and whether the host
 /// cannot set it. The smallest value is always 0.
-const PARAMETERS: [(u32, &str, f64, bool); 21] = [
+const PARAMETERS: [(u32, &str, f64, bool); 22] = [
     (GAIN, "Gain", 1.0, false),
     (LATENCY, "Latency", MAX_LATENCY as f64, false),
     (FAULT, "Fault", FAULT_PORTS, false),
@@ -174,6 +210,7 @@ const PARAMETERS: [(u32, &str, f64, bool); 21] = [
     (STATE_IGNORES_ERRORS, "State ignores errors", 1.0, false),
     (PROCESS_CALLS, "Process calls", u32::MAX as f64, true),
     (ACTIVE_FLUSHES, "Active flushes", u32::MAX as f64, true),
+    (GESTURE, "Gesture", GESTURE_RESCAN_TEXT, false),
 ];
 
 pub struct TestPlugin;
@@ -208,6 +245,10 @@ pub struct Shared<'a> {
     changed: AtomicBool,
     /// Whether the next `on_main_thread` hangs.
     hang_main: AtomicBool,
+    /// The gesture to report on the audio thread, and then on the main
+    /// thread, as the value of [`GESTURE`], or 0.
+    gesture: AtomicU32,
+    on_main: AtomicU32,
     /// The saves that have not let a late block go on.
     saves: Mutex<u64>,
     saved: Condvar,
@@ -254,6 +295,7 @@ impl Shared<'_> {
             STATE_IGNORES_ERRORS => self
                 .state_ignores_errors
                 .store(value == 1.0, Ordering::Relaxed),
+            GESTURE => self.gesture.store(value as u32, Ordering::Relaxed),
             FAULT => return Some(value),
             _ => {}
         }
@@ -267,6 +309,47 @@ impl Shared<'_> {
             .wait_while(saves, |saves| *saves == 0)
             .unwrap_or_else(PoisonError::into_inner);
         *saves -= 1;
+    }
+
+    /// Reports the gesture that was asked for, on the audio thread. What is
+    /// for the main thread is done there.
+    fn report(&self, output: &mut OutputEvents) {
+        let gesture = f64::from(self.gesture.swap(0, Ordering::Relaxed));
+        let gain = ClapId::new(GAIN);
+        let value = |id, value| ParamValueEvent::new(0, ClapId::new(id), Pckn::match_all(), value);
+        // After an event that does not fit, the rest are not sent, as a
+        // plugin may do. The host must survive it.
+        let mut push = |event: &dyn AsRef<UnknownEvent>| output.try_push(event).is_ok();
+        let _all_sent = match gesture {
+            GESTURE_CLEAN | GESTURE_NO_VALUE => {
+                self.gain.store(GESTURE_GAIN.to_bits(), Ordering::Relaxed);
+                push(&ParamGestureBeginEvent::new(0, gain))
+                    && (gesture == GESTURE_NO_VALUE || push(&value(GAIN, GESTURE_GAIN)))
+                    && push(&ParamGestureEndEvent::new(0, gain))
+            }
+            GESTURE_NOT_RECORDED => {
+                let mut event = value(GAIN, 0.75);
+                event.header_mut().set_flags(EventFlags::DONT_RECORD);
+                push(&event)
+            }
+            GESTURE_IGNORED => {
+                let one_key = Pckn::new(0u16, 0u16, 60u16, Match::All);
+                push(&value(PROCESS_CALLS, 1.0))
+                    && push(&ParamValueEvent::new(0, gain, one_key, 0.75))
+            }
+            GESTURE_INVALID => {
+                push(&value(GAIN, 2.0))
+                    && push(&value(GAIN, f64::NAN))
+                    && push(&value(UNKNOWN, 0.5))
+            }
+            GESTURE_FLOOD => (0..FLOOD).all(|count| push(&value(PROCESS_CALLS, count as f64))),
+            GESTURE_MARK | GESTURE_RESCAN_VALUES | GESTURE_RESCAN_TEXT => {
+                self.on_main.store(gesture as u32, Ordering::Relaxed);
+                self.host.request_callback();
+                true
+            }
+            _ => true,
+        };
     }
 }
 
@@ -325,6 +408,25 @@ impl<'a> PluginMainThread<'a, Shared<'a>> for MainThread<'a> {
         }
         if self.shared.hang_main.load(Ordering::Acquire) {
             hang();
+        }
+        let host = self.host.shared();
+        match f64::from(self.shared.on_main.swap(0, Ordering::Relaxed)) {
+            GESTURE_MARK => {
+                if let Some(state) = host.get_extension::<HostState>() {
+                    state.mark_dirty(&self.host);
+                }
+            }
+            gesture @ (GESTURE_RESCAN_VALUES | GESTURE_RESCAN_TEXT) => {
+                let flags = if gesture == GESTURE_RESCAN_VALUES {
+                    ParamRescanFlags::VALUES
+                } else {
+                    ParamRescanFlags::TEXT
+                };
+                if let Some(params) = host.get_extension::<HostParams>() {
+                    params.rescan(&self.host, flags);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -451,6 +553,8 @@ fn new_shared(host: HostSharedHandle<'_>, layout: usize) -> Shared<'_> {
         change_now: AtomicBool::new(false),
         changed: AtomicBool::new(false),
         hang_main: AtomicBool::new(false),
+        gesture: AtomicU32::new(0),
+        on_main: AtomicU32::new(0),
         saves: Mutex::new(0),
         saved: Condvar::new(),
     }
@@ -557,6 +661,11 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, MainThread<'a>> for Processor<'a> 
         if let Some(id) = main_thread.layout().becomes_later {
             shared.set(PORTS_NOW, layout(id) as f64);
         }
+        if shared.gesture.load(Ordering::Relaxed) != 0
+            && let Some(params) = main_thread.host.shared().get_extension::<HostParams>()
+        {
+            params.request_flush(&main_thread.host.shared());
+        }
         main_thread.is_active.set(true);
         Ok(Self {
             shared,
@@ -616,6 +725,7 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, MainThread<'a>> for Processor<'a> 
                 }
             }
         }
+        self.shared.report(events.output);
         if self.shared.plays_song.load(Ordering::Relaxed)
             && let Some(left) = channels.iter_mut().next()
         {
@@ -808,7 +918,7 @@ impl PluginMainThreadParams for MainThread<'_> {
         match id.get() {
             GAIN => Some(shared.gain()),
             LATENCY => Some(count(&shared.latency)),
-            FAULT | HANG => Some(0.0),
+            FAULT | HANG | GESTURE => Some(0.0),
             FAULT_FRAME => Some(count(&shared.fault_frame)),
             DRONE_START => Some(count(&shared.drone_start)),
             DRONE_END => Some(count(&shared.drone_end)),
@@ -861,7 +971,7 @@ impl PluginMainThreadParams for MainThread<'_> {
 }
 
 impl PluginAudioProcessorParams for Processor<'_> {
-    fn flush(&mut self, input: &InputEvents, _output: &mut OutputEvents) {
+    fn flush(&mut self, input: &InputEvents, output: &mut OutputEvents) {
         self.shared.active_flushes.fetch_add(1, Ordering::Relaxed);
         for event in input {
             match self.handle(event) {
@@ -870,6 +980,7 @@ impl PluginAudioProcessorParams for Processor<'_> {
                 _ => {}
             }
         }
+        self.shared.report(output);
     }
 }
 
