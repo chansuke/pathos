@@ -369,7 +369,9 @@ mod tests {
 
     /// A block is a whole number of callbacks and at least the shortest
     /// block, and one callback if that is longer. It has the most frames
-    /// that the ring takes, and no longer callback can play live.
+    /// that the ring takes, and no longer callback can play live. Under
+    /// loom the ring takes one frame, so the blocks are those of a real ring.
+    #[cfg(not(loom))]
     #[test]
     fn a_block_is_the_fewest_callbacks_that_give_the_host_time() {
         let blocks = [1, 2, 3, 100, 128, 256, 300, 511, 512, 513, 1000, 4096]
