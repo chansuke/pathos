@@ -87,8 +87,9 @@ some, such as from a proposal of an agent, and otherwise its default sound.
 
 ### Live plugins
 
-Playing a plugin live is an early preview too. It plays, but changes made
-inside a plugin are not saved, and no window of a plugin opens yet.
+Playing a plugin live is an early preview too. It plays, and keeps one kind
+of change that the plugin makes by itself, but no window of a plugin opens
+yet.
 
 - `Load` in the panel starts the plugin of the track in a host process of its
   own, so that the track plays it live. It needs an audio device. If no
@@ -103,9 +104,9 @@ inside a plugin are not saved, and no window of a plugin opens yet.
 - The panel says `Not loaded`, `Waits to load`, `Loading`, `Live`,
   `Restarting`, `Plugin ended - starts again in 5 s` or `Failed`, with why it
   ended, and counts the blocks of audio that came late or failed. The control
-  beside the name of the track says `LOADING`, `LIVE`, `LATE` for two seconds
-  after a late block, `RESTARTING`, `ENDED` or `FAILED`. A frozen track says
-  `FROZEN`, also while its plugin is live.
+  beside the name of the track says `LOADING`, `LIVE`, `MODIFIED`, `LATE` for
+  two seconds after a late block, `RESTARTING`, `ENDED` or `FAILED`. A frozen
+  track says `FROZEN`, also while its plugin is live.
 - A plugin is heard one block of audio, at least 512 frames, plus its own
   delay after the notes are sent, so playback waits that long in silence at
   its start and after a jump. Other tracks are not delayed. An edit of the
@@ -122,9 +123,18 @@ inside a plugin are not saved, and no window of a plugin opens yet.
   start it again.
   `Unload` ends it at once, also while it loads.
 - The plugin plays what the project has: its state and parameters if the
-  project has some, and otherwise its default sound. Since there is no window
-  of a plugin yet, nothing inside it can change, but what changes there later
-  is not saved until a later version of pathos.
+  project has some, and otherwise its default sound.
+- When the plugin reports a gesture that sets one parameter, from its start
+  to its end, the project keeps the last value as one edit, which an undo
+  takes back. A gesture to the value that the project has already, or one
+  that a newer change of the project overtook, makes no edit. Anything else
+  that the plugin changes by itself, such as two gestures at once, a preset,
+  a value that it does not let a host record, or more changes than the host
+  can hold, is not saved: the track says `MODIFIED` and the panel says
+  `changed in the plugin, not saved in the project` until the plugin starts
+  again with the project's settings. A plugin without CLAP's state extension
+  keeps none of its changes, since CLAP does not let a host restore its
+  values; they are lost when it is unloaded.
 - A device that asks for more than 8192 frames at once cannot play a live
   plugin. A plugin that was loaded while the device asked for fewer gets late
   blocks; `Unload` and `Load` it again. pathos does not notice a plugin

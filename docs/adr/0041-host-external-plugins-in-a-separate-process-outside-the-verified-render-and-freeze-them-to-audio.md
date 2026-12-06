@@ -128,6 +128,30 @@ value. A block that fails with the group gives a refusal instead, and a crash
 or a hang ends the host, so neither is `Done`. A restart keeps what the audio
 thread has of the group.
 
+What an active plugin reports about its parameters in a block or a flush goes
+the other way, through a second queue of the same kind. The audio thread
+copies only the start and the end of a gesture and each value for every note
+and channel, with its flag `DONT_RECORD`, and reads no parameter. An output
+that does not fit is refused, as CLAP lets a host do, and so is every one
+after it until the main thread has taken the loss, which it gives after the
+outputs before it. The main thread knows the parameters, and reads them
+again after a rescan. It drops the values of a read-only parameter, which can
+be a meter, and reads the value of a parameter at the end of its gesture. A
+value that may not be recorded or is outside its range, a parameter that the
+plugin does not describe, a loss, a mark of the state and a rescan of the
+values, the ranges or the list are another change for the app. So is every
+change of a plugin without the state extension. The host tells all of these
+in order and before the answer to the next group of values, so the live run
+says each with the settings that the plugin had then. A rescan of the whole
+list while the plugin is active, which CLAP forbids, restarts it.
+
+A gesture is clean if it starts while none is open, has only values of its
+own parameter and ends, all with the same settings. If those are the latest
+that the app sent, the project keeps its last value, or the one at its end,
+as one `set-plugin-parameter`, and the run keeps it too, so it is not sent
+back. Any other change marks the track as modified until the plugin starts
+again with the project's settings; a later step saves its state.
+
 CLAP says that a host should not save and restore the values of a plugin
 without its state extension. The values of a project would do that, so the
 host refuses them for such a plugin, and the freeze fails with that reason.
@@ -405,7 +429,17 @@ reported track.
   a block gets its own song position or none, and its own songs as events.
   They also check the host's queue of values: no value is torn, lost, seen
   twice or out of order, a full queue frees its slots, and a group is
-  answered only once the plugin has its values.
+  answered only once the plugin has its values. In the queue of outputs, the
+  main thread that has an answer has the loss before it too, and gets a loss
+  after the outputs before it and before those after it.
+* In the host's process, tests find that the audio thread copies a gesture in
+  a block or a flush, and a flood of outputs, without an allocation, that
+  meters are dropped and invalid values, a loss, a mark of the state and a
+  rescan of the values are other changes, and that a plugin without state
+  has only other changes. With the real host, a live run says each change
+  with the settings that the plugin had, also one before its first block and
+  one before a group of values. Generated gestures in all orders find that a
+  clean one ends once with its last value and anything inside it is unclear.
 * With the real host process, tests cancel a host that hangs at its start and
   one whose plugin hangs as it is loaded, and expect that no process is left.
   They check that a refused parameter leaves the plugin unchanged, that a
