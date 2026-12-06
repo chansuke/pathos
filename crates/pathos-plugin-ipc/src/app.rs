@@ -26,7 +26,7 @@ use crate::memory::SharedRing;
 use crate::message::{Activation, BadMessage, Mode, Parameter, PluginInfo, Reply, Request};
 use crate::process::{Inherited, Process};
 use crate::ring::{Before, Link, MAX_FRAMES, NotSent, Played, Player, Sender, Taken};
-use crate::wait::{Cancel, Deadline, Sleeper, Waker, pipe, wait};
+use crate::wait::{Cancel, Deadline, Sleeper, Stopwatch, Waker, pipe, wait};
 
 /// The name of the host's program.
 pub const PROGRAM: &str = "pathos-plugin-host";
@@ -141,6 +141,18 @@ pub struct News {
     pub state_changed: bool,
 }
 
+/// What ended a [`Host::wait_and_check`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wake {
+    /// The thread was woken, so it has orders to look for.
+    Order,
+    /// The host sent something or closed its channel, or the wait was
+    /// cancelled.
+    Host,
+    /// The limit passed.
+    Limit,
+}
+
 /// Finds out whether the host has stopped doing blocks.
 #[derive(Debug, Default)]
 struct Watch {
@@ -241,6 +253,8 @@ pub struct Host {
     /// What [`restart`](Self::restart) loads again.
     loaded: Option<(PathBuf, String)>,
     state: Option<Vec<u8>>,
+    /// The time since the host was last looked at.
+    clock: Stopwatch,
 }
 
 impl Host {
@@ -274,6 +288,7 @@ impl Host {
             news: News::default(),
             loaded: None,
             state: None,
+            clock: Stopwatch::start(),
         };
         host.start_run(deadline)?;
         Ok(host)
@@ -358,6 +373,38 @@ impl Host {
             self.end(Status::Hung);
         }
         &self.status
+    }
+
+    /// Waits until `wake` is woken, the host sends something or closes its
+    /// channel, the wait is cancelled, or `limit` passes. Then it takes the
+    /// wake-ups of `wake` and [`check`](Self::check)s the host with the time
+    /// since it was last looked at, which counts at most
+    /// [`MOST_PER_LOOK`](crate::wait::MOST_PER_LOOK). A host that exits and
+    /// leaves its channel open is found at the limit.
+    pub fn wait_and_check(
+        &mut self,
+        wake: &Sleeper,
+        limit: Duration,
+    ) -> io::Result<(Wake, &Status)> {
+        // A host that has ended has nothing to wait for.
+        let (control, cancel) = match &self.run {
+            Some(run) => {
+                let control = run.control.as_fd();
+                (control, self.cancel.as_ref().map_or(control, AsFd::as_fd))
+            }
+            None => (wake.as_fd(), wake.as_fd()),
+        };
+        let files = [wake.as_fd(), control, cancel].map(|file| (file, PollFlags::IN));
+        let woke = match wait(files, Deadline::after(limit))? {
+            Some(0) => {
+                wake.sleep()?;
+                Wake::Order
+            }
+            Some(_) => Wake::Host,
+            None => Wake::Limit,
+        };
+        let elapsed = self.clock.lap();
+        Ok((woke, self.check(elapsed)))
     }
 
     /// Lists the plugins in one file.
@@ -858,6 +905,7 @@ impl Offline {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wait::{MOST_PER_LOOK, now};
 
     #[test]
     fn a_host_hangs_once_a_block_has_waited_for_the_limit() {
@@ -958,6 +1006,7 @@ mod tests {
             news: News::default(),
             loaded: None,
             state: None,
+            clock: Stopwatch::start(),
         };
         let raw = theirs.try_clone().unwrap();
         (host, Channel::new(theirs).unwrap(), raw)
@@ -1225,6 +1274,69 @@ mod tests {
             assert_eq!(*host.check(HANG), expected);
             assert_eq!(ends.ended.load(Ordering::Acquire), hangs);
         }
+    }
+
+    /// Long enough for a busy machine, and short enough that a wait that is
+    /// not woken fails the test soon.
+    const WOKEN: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn a_wait_ends_at_an_order_at_news_or_at_its_limit_and_then_checks_the_host() {
+        let (mut host, mut control, _raw) = fake();
+        let (sleeper, waker) = pipe().unwrap();
+        let short = Duration::from_millis(20);
+        let running = &Status::Running;
+        let waited = host.wait_and_check(&sleeper, short).unwrap();
+        assert_eq!(waited, (Wake::Limit, running));
+        waker.wake();
+        waker.wake();
+        let waited = host.wait_and_check(&sleeper, WOKEN).unwrap();
+        assert_eq!(waited, (Wake::Order, running));
+        let waited = host.wait_and_check(&sleeper, short).unwrap();
+        assert_eq!(waited, (Wake::Limit, running), "the wake-ups were taken");
+        // Only a check finds that this is not news.
+        control.send(&Reply::Done, soon()).unwrap();
+        let (woke, status) = host.wait_and_check(&sleeper, WOKEN).unwrap();
+        assert_eq!(woke, Wake::Host);
+        assert!(is_broken(status), "{status}");
+    }
+
+    #[test]
+    fn a_cancel_ends_the_wait_and_the_host() {
+        let cancel = Cancel::new().unwrap();
+        let (mut host, _control, _raw) = cancellable_fake(&cancel);
+        let (sleeper, _waker) = pipe().unwrap();
+        cancel.cancel();
+        let waited = host.wait_and_check(&sleeper, WOKEN).unwrap();
+        assert_eq!(waited, (Wake::Host, &Status::Cancelled));
+        let short = Duration::from_millis(20);
+        let waited = host.wait_and_check(&sleeper, short).unwrap();
+        assert_eq!(
+            waited,
+            (Wake::Limit, &Status::Cancelled),
+            "a host that has ended does not wake it"
+        );
+    }
+
+    /// The thread that looks can be late, or the system can sleep, while a
+    /// block waits.
+    #[test]
+    fn a_late_look_counts_only_its_limit_towards_a_hang() {
+        let (mut host, mut control, _raw) = fake();
+        control.send(&Reply::Latency(0), soon()).unwrap();
+        let ends = host.activate(48_000, 4, Mode::Playback, soon()).unwrap().0;
+        let mut sender = Sender::new(ends.ring.clone());
+        sender.send(4, &[], None, Before::default()).unwrap();
+        let (sleeper, _waker) = pipe().unwrap();
+        let looks = HANG.div_duration_f64(MOST_PER_LOOK) as u32;
+        for look in 1..looks {
+            host.clock = Stopwatch(now().checked_sub(HANG * 5).unwrap());
+            let waited = host.wait_and_check(&sleeper, Duration::ZERO).unwrap();
+            assert_eq!(waited, (Wake::Limit, &Status::Running), "{look}");
+        }
+        host.clock = Stopwatch(now().checked_sub(HANG * 5).unwrap());
+        let waited = host.wait_and_check(&sleeper, Duration::ZERO).unwrap();
+        assert_eq!(waited, (Wake::Limit, &Status::Hung));
     }
 
     #[test]
