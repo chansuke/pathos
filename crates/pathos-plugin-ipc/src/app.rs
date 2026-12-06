@@ -23,7 +23,7 @@ use rustix::event::PollFlags;
 use crate::block::{Event, Frame, Transport};
 use crate::channel::{Channel, ChannelError};
 use crate::memory::SharedRing;
-use crate::message::{Activation, BadMessage, Mode, Parameter, PluginInfo, Reply, Request};
+use crate::message::{Activation, BadMessage, Change, Mode, Parameter, PluginInfo, Reply, Request};
 use crate::process::{Inherited, Process};
 use crate::ring::{Before, Link, MAX_FRAMES, NotSent, Played, Player, Sender, Taken};
 use crate::wait::{Cancel, Deadline, Sleeper, Stopwatch, Waker, pipe, wait};
@@ -141,12 +141,14 @@ impl fmt::Display for HostError {
 impl std::error::Error for HostError {}
 
 /// What a host reported by itself since the last [`Host::take_news`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct News {
     /// The plugin was activated again, with this latency in frames.
     pub restarted: Option<u32>,
     pub parameters_changed: bool,
-    pub state_changed: bool,
+    /// What the plugin changed by itself, in the order that the host sent
+    /// it. All of it came before the answer that the host sent next.
+    pub changes: Vec<Change>,
 }
 
 /// What ended a [`Host::wait_and_check`].
@@ -672,8 +674,8 @@ impl Host {
                 self.news.parameters_changed = true;
                 true
             }
-            Reply::StateChanged => {
-                self.news.state_changed = true;
+            Reply::Changed(change) => {
+                self.news.changes.push(change);
                 true
             }
             _ => false,
@@ -693,7 +695,7 @@ impl Host {
             Reply::Restarting
             | Reply::Restarted(_)
             | Reply::ParametersChanged
-            | Reply::StateChanged => "news",
+            | Reply::Changed(_) => "news",
         };
         self.end(Status::Broken(format!("it answered with {kind}")))
     }
@@ -978,6 +980,9 @@ mod tests {
     use super::*;
     use crate::wait::{MOST_PER_LOOK, now};
 
+    /// News that the host may send at any time.
+    const CHANGED: Reply = Reply::Changed(Change::Other);
+
     #[test]
     fn a_host_hangs_once_a_block_has_waited_for_the_limit() {
         let step = HANG / 2;
@@ -1126,7 +1131,7 @@ mod tests {
             let cancel = Cancel::new().unwrap();
             let (mut host, mut control, _raw) = cancellable_fake(&cancel);
             let ended = host.run.as_ref().map(|run| run.ended.clone()).unwrap();
-            control.send(&Reply::StateChanged, soon()).unwrap();
+            control.send(&CHANGED, soon()).unwrap();
             control.send(&Reply::Latency(5), soon()).unwrap();
             cancel.cancel();
             assert_eq!(ask(&mut host), Some(Status::Cancelled));
@@ -1145,11 +1150,11 @@ mod tests {
         let sends = std::thread::spawn(move || {
             // The socket does not hold this many, so some have been read.
             for _ in 0..100_000 {
-                control.send(&Reply::StateChanged, soon()).unwrap();
+                control.send(&CHANGED, soon()).unwrap();
             }
             cancel.cancel();
             // The host can end before it has taken these.
-            for reply in [Reply::StateChanged, Reply::Latency(5)] {
+            for reply in [CHANGED, Reply::Latency(5)] {
                 let _ = control.send(&reply, soon());
             }
         });
@@ -1162,7 +1167,7 @@ mod tests {
     fn news_is_not_read_on_and_on_after_the_deadline() {
         let (mut host, mut control, _raw) = fake();
         for _ in 0..100 {
-            control.send(&Reply::StateChanged, soon()).unwrap();
+            control.send(&CHANGED, soon()).unwrap();
         }
         control.send(&Reply::Latency(5), soon()).unwrap();
         let error = host.latency(passed());
@@ -1176,14 +1181,14 @@ mod tests {
     fn a_shutdown_does_not_read_on_and_on_after_the_deadline() {
         let (mut host, mut control, _raw) = fake();
         for _ in 0..100 {
-            control.send(&Reply::StateChanged, soon()).unwrap();
+            control.send(&CHANGED, soon()).unwrap();
         }
         let Some(run) = &mut host.run else {
             panic!("it runs");
         };
         assert!(run.ask_to_shut_down(passed()));
         let left = run.control.receive::<Reply>(passed());
-        assert!(matches!(left, Ok(Reply::StateChanged)), "{left:?}");
+        assert!(matches!(left, Ok(CHANGED)), "{left:?}");
     }
 
     #[test]
@@ -1313,20 +1318,32 @@ mod tests {
         assert_eq!(*host.check(Duration::ZERO), Status::Running);
     }
 
+    /// News is kept whether or not an answer is due, and the changes keep
+    /// their order.
     #[test]
     fn news_is_kept_whether_or_not_an_answer_is_due() {
         let (mut host, mut control, _raw) = fake();
+        let changes = [
+            Change::Begin(2),
+            Change::Value { id: 2, value: 0.5 },
+            Change::End { id: 2, value: 0.5 },
+            Change::Other,
+        ];
         control.send(&Reply::Restarting, soon()).unwrap();
         control.send(&Reply::Restarted(7), soon()).unwrap();
+        control.send(&Reply::Changed(changes[0]), soon()).unwrap();
         control.send(&Reply::ParametersChanged, soon()).unwrap();
+        control.send(&Reply::Changed(changes[1]), soon()).unwrap();
         control.send(&Reply::Latency(5), soon()).unwrap();
         assert_eq!(host.latency(soon()).unwrap(), 5);
-        control.send(&Reply::StateChanged, soon()).unwrap();
+        for change in &changes[2..] {
+            control.send(&Reply::Changed(*change), soon()).unwrap();
+        }
         assert_eq!(*host.check(Duration::ZERO), Status::Running);
         let news = News {
             restarted: Some(7),
             parameters_changed: true,
-            state_changed: true,
+            changes: changes.to_vec(),
         };
         assert_eq!(host.take_news(), news);
         assert_eq!(host.take_news(), News::default());
@@ -1503,7 +1520,7 @@ mod tests {
     #[test]
     fn a_restart_out_of_order_breaks_the_protocol() {
         let twice = [Reply::Restarting, Reply::Restarting];
-        let not_begun = [Reply::Restarted(0), Reply::StateChanged];
+        let not_begun = [Reply::Restarted(0), CHANGED];
         for (index, replies) in [twice, not_begun].into_iter().enumerate() {
             let (mut host, mut control, _raw) = fake();
             for reply in &replies {

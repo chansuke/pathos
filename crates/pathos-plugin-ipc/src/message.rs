@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 /// The version of the messages and of the shared memory. Change it with
 /// either.
-pub const VERSION: u16 = 7;
+pub const VERSION: u16 = 8;
 /// The largest body of a message. The state of a plugin is the largest one.
 pub const MAX_BODY: usize = 64 << 20;
 pub(crate) const HEADER: usize = 8;
@@ -101,10 +101,29 @@ pub enum Reply {
     Restarting,
     /// News: the plugin was activated again, with this latency in frames.
     Restarted(u32),
-    /// News: the values or the list of the parameters changed.
+    /// News: the names, the texts, the ranges or the list of the parameters
+    /// changed.
     ParametersChanged,
-    /// News: the state changed, so a saved one is out of date.
-    StateChanged,
+    /// News: the plugin changed something by itself.
+    Changed(Change),
+}
+
+/// What the plugin changed by itself, as the host's main thread found it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Change {
+    /// The start of a gesture on a parameter that the host may set.
+    Begin(u32),
+    /// A value of such a parameter in its range, which may be recorded.
+    Value { id: u32, value: f64 },
+    /// The end of the gesture, with the value that the plugin's main thread
+    /// then gave, which is in the range.
+    End { id: u32, value: f64 },
+    /// Anything else that may change what the plugin plays: a value that may
+    /// not be recorded or is not valid, a parameter that it does not
+    /// describe, a mark of its state, a rescan of its values, or an output
+    /// that was lost. For a plugin without the state extension, every
+    /// change is this, since no value of it may be kept in a project.
+    Other,
 }
 
 /// Why bytes are not a message.
@@ -405,7 +424,26 @@ impl Message for Reply {
                 108
             }
             Self::ParametersChanged => 109,
-            Self::StateChanged => 110,
+            Self::Changed(change) => {
+                match *change {
+                    Change::Begin(id) => {
+                        body.u32(0);
+                        body.u32(id);
+                    }
+                    Change::Value { id, value } => {
+                        body.u32(1);
+                        body.u32(id);
+                        body.f64(value);
+                    }
+                    Change::End { id, value } => {
+                        body.u32(2);
+                        body.u32(id);
+                        body.f64(value);
+                    }
+                    Change::Other => body.u32(3),
+                }
+                110
+            }
             Self::Restarting => 111,
         })
     }
@@ -436,7 +474,19 @@ impl Message for Reply {
             107 => Self::Failed(body.text()?),
             108 => Self::Restarted(body.u32()?),
             109 => Self::ParametersChanged,
-            110 => Self::StateChanged,
+            110 => Self::Changed(match body.u32()? {
+                0 => Change::Begin(body.u32()?),
+                1 => Change::Value {
+                    id: body.u32()?,
+                    value: body.f64()?,
+                },
+                2 => Change::End {
+                    id: body.u32()?,
+                    value: body.f64()?,
+                },
+                3 => Change::Other,
+                _ => return Err(BadMessage::BadBody),
+            }),
             111 => Self::Restarting,
             _ => return Err(BadMessage::UnknownKind(kind)),
         })
@@ -531,7 +581,13 @@ mod tests {
             Reply::Restarting,
             Reply::Restarted(32),
             Reply::ParametersChanged,
-            Reply::StateChanged,
+            Reply::Changed(Change::Begin(u32::MAX)),
+            Reply::Changed(Change::Value { id: 3, value: -0.5 }),
+            Reply::Changed(Change::End {
+                id: 0,
+                value: f64::MAX,
+            }),
+            Reply::Changed(Change::Other),
         ] {
             round_trip(&reply);
         }
@@ -563,6 +619,10 @@ mod tests {
             (107, &too_long),
             (107, &[2, 0, 0, 0, b'a']),
             (107, &[1, 0, 0, 0, 0xff]),
+            (110, &[4, 0, 0, 0]),
+            (110, &[0, 0, 0, 0]),
+            (110, &[3, 0, 0, 0, 0]),
+            (110, &[2, 0, 0, 0, 1, 0, 0, 0]),
         ] {
             let bytes = bytes(VERSION, kind, body.len() as u32, body);
             assert_eq!(Reply::from_bytes(&bytes), Err(BadMessage::BadBody));

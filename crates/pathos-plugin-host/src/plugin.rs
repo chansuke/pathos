@@ -18,7 +18,7 @@ use clack_extensions::state::PluginState;
 use clack_host::plugin::features::INSTRUMENT;
 use clack_host::prelude::*;
 use pathos_plugin_ipc::message::{
-    Activation, MAX_ITEMS, MAX_TEXT, Mode, Parameter, PluginInfo, Reply,
+    Activation, Change, MAX_ITEMS, MAX_TEXT, Mode, Parameter, PluginInfo, Reply,
 };
 use pathos_plugin_ipc::ring::MAX_FRAMES;
 use pathos_plugin_ipc::state::LimitedState;
@@ -480,7 +480,7 @@ impl Plugin {
             tell(Reply::ParametersChanged);
         }
         if take(&self.asked.state_changed) {
-            tell(Reply::StateChanged);
+            tell(Reply::Changed(Change::Other));
         }
         Ok(())
     }
