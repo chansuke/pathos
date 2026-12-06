@@ -387,6 +387,9 @@ reported track.
   note-off for good, and a host that has not stopped does every block. The
   loom tests of `pathos-plugin-ipc` check the ring on weak memory, also that
   a block gets its own song position or none, and its own songs as events.
+  They also check the host's queue of values: no value is torn, lost, seen
+  twice or out of order, a full queue frees its slots, and a group is
+  answered only once the plugin has its values.
 * With the real host process, tests cancel a host that hangs at its start and
   one whose plugin hangs as it is loaded, and expect that no process is left.
   They check that a refused parameter leaves the plugin unchanged, that a

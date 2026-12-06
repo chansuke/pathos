@@ -15,5 +15,6 @@ pub mod process;
 pub mod ring;
 #[cfg(not(loom))]
 pub mod state;
+pub mod values;
 #[cfg(not(loom))]
 pub mod wait;

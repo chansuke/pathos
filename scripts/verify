@@ -215,7 +215,7 @@ check() {
     cargo test --locked -p pathos-core
   step regressions "commit the new seeds in the *.proptest-regressions files the log lists" \
     regressions_committed
-  step loom "the hand-off or a state broke an invariant of tla/SnapshotHandoff.tla, or the ring one of tla/PluginBlocks.tla; fix handoff.rs or state.rs in crates/pathos-playback/src (ADR 18, ADR 39) or crates/pathos-plugin-ipc/src/ring.rs (ADR 41)" \
+  step loom "the hand-off or a state broke an invariant of tla/SnapshotHandoff.tla, the ring one of tla/PluginBlocks.tla, or the host's queue of values lost, tore or answered a value too early; fix handoff.rs or state.rs in crates/pathos-playback/src (ADR 18, ADR 39), or ring.rs or values.rs in crates/pathos-plugin-ipc/src (ADR 41)" \
     env RUSTFLAGS="${RUSTFLAGS:-} --cfg loom" \
     cargo test --locked -p pathos-playback -p pathos-plugin-ipc --release --target-dir target/loom
   step adr "fix the ADR adrs doctor names, or regenerate the index with adrs generate toc > docs/adr/README.md" \
