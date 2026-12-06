@@ -27,11 +27,14 @@ use pathos_plugin_ipc::ring::{Played, Taken};
 use pathos_plugin_ipc::wait::Deadline;
 use pathos_plugins::live::{LiveNews, LiveRun, LiveStart, NO_FOLDER, Said};
 use pathos_test_plugin::ports::NO_STATE;
+#[cfg(target_os = "linux")]
 use pathos_test_plugin::window::{WINDOW_CLOSES, WINDOW_FLOATING_ONLY};
 use pathos_test_plugin::{
     FAULT, FAULT_CRASH, FAULT_HANG, GAIN, GESTURE, GESTURE_CLEAN, GESTURE_GAIN, GESTURE_MARK, HANG,
-    HANG_IN_ACTIVATION, ID, LATENCY, PROCESS_CALLS, STATE_COUNTS, WINDOW, WINDOW_DESTROYS, sample,
+    HANG_IN_ACTIVATION, ID, LATENCY, PROCESS_CALLS, STATE_COUNTS, sample,
 };
+#[cfg(target_os = "linux")]
+use pathos_test_plugin::{WINDOW, WINDOW_DESTROYS};
 
 use crate::watched::Watched;
 
@@ -416,7 +419,9 @@ fn a_run_lists_the_parameters_of_its_plugin() {
 /// A run opens its plugin's window and closes it as the window asks, and
 /// says when the plugin closed it. A window that cannot open says why, and
 /// the run goes on. The test plugin's floating Wayland window needs no
-/// display, and its hosts have no X11 display.
+/// display, and its hosts have no X11 display. Only the Linux host opens a
+/// window so far.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_run_opens_and_closes_its_plugins_window() {
     let mut live = Live::new("window");
