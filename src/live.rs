@@ -284,7 +284,7 @@ impl Live {
                     number,
                     change: from_host(change),
                 };
-                self.edits.extend(self.session.changed(changed));
+                self.edits.extend(self.session.changed(changed, now));
                 false
             }
             Said::Ended(reason) => self.heard(document, track, run, What::Ended(reason), now),
@@ -493,8 +493,9 @@ impl Live {
                 });
             }
             Plan::Stop { track, .. } => self.stop(track),
-            // A new voice is a new run: see `sync`.
-            Plan::Voice { .. } => {}
+            // A new voice is a new run: see `sync`. No run says yet that its
+            // saves are comparable, so none is asked for a capture.
+            Plan::Voice { .. } | Plan::Capture { .. } => {}
         }
     }
 

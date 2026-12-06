@@ -9,10 +9,28 @@ use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use pathos_core::{Command, Parameter, PluginFormat, PluginIdentifier, Project};
+use pathos_core::{Command, ContentHash, Parameter, PluginFormat, PluginIdentifier, Project};
 
 use crate::gesture::{Change, Gesture, Gestures};
+use crate::settled::Saves;
 use crate::voice::{Sync, Voice, sync};
+
+/// How long a plugin is quiet after a change before its state is captured.
+pub const QUIET: Duration = Duration::from_secs(1);
+
+/// How long a change waits for quiet, and a gesture stays open, at most
+/// before the state is captured.
+pub const LONGEST_WAIT: Duration = Duration::from_secs(10);
+
+/// The waits after a change, once three checks in a row found the state
+/// that the plugin had settled on, until one finds another.
+pub const SLOWER_CHECKS: [Duration; 5] = [
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+    Duration::from_secs(16),
+    Duration::from_secs(30),
+];
 
 /// The waits before the automatic starts of a run that was live and then
 /// ended. After the last one, the user starts it again.
@@ -48,6 +66,15 @@ pub enum Plan {
     },
     /// End the host of `run`.
     Stop { track: u64, run: u64 },
+    /// Save the state of the plugin of `run` and store it, unless `compare`
+    /// is set and it is the state that the plugin settled on. Its answer
+    /// has the number `ask`.
+    Capture {
+        track: u64,
+        run: u64,
+        ask: u64,
+        compare: bool,
+    },
 }
 
 /// A user's click on `Load` or `Load all` for a track's plugin, as the
@@ -124,6 +151,51 @@ pub enum What {
     /// A step failed that would fail again if it were repeated: loading the
     /// plugin, its settings, its ports or its activation.
     Failed(String),
+    /// Whether two saves of the plugin's state, once it was ready, gave the
+    /// same bytes.
+    Saves(Saves),
+    /// Capture `ask` stored nothing, for this reason.
+    NotCaptured {
+        ask: u64,
+        reason: String,
+    },
+}
+
+/// The answer to capture `ask` of a run, taken while the plugin had the
+/// settings `number`: the state that it stored, or none if it was the one
+/// that the plugin had settled on.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Captured {
+    pub document: u64,
+    pub track: u64,
+    pub run: u64,
+    pub ask: u64,
+    pub number: u64,
+    pub state: Option<ContentHash>,
+}
+
+/// Why the window offers `Keep settings` for what a plugin changed, instead
+/// of keeping it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Offer {
+    /// Keeping it would take away a redo.
+    Redo,
+    /// Two saves of the same settings differ, so a check cannot tell a
+    /// change from an echo.
+    Differ,
+    /// The plugin could not save or store its state, for this reason.
+    Failed(String),
+}
+
+/// What a track's plugin changed that the project does not have yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unkept {
+    /// It is captured once the plugin is quiet.
+    Waiting,
+    /// A capture of it goes on.
+    Checking,
+    /// Only `Keep settings` keeps it, for this reason.
+    Offered(Offer),
 }
 
 /// What a run's plugin changed by itself, while its host had the settings
@@ -190,9 +262,67 @@ struct Track {
     errors: Vec<String>,
     /// The gesture of its run's plugin that is open.
     gestures: Gestures,
-    /// Whether the plugin of its run changed something by itself that the
-    /// project does not have.
-    modified: bool,
+    /// What its run's plugin changed by itself that the project does not
+    /// have.
+    kept: Kept,
+}
+
+/// What a run's plugin changed by itself that the project does not have,
+/// and its capture (`tla/PluginEdits.tla`).
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Kept {
+    /// Whether the saves of the plugin are comparable, once the run said.
+    saves: Option<Saves>,
+    /// When the first and the last change came that a capture waits for.
+    pending: Option<(Duration, Duration)>,
+    /// When the gesture that is open began.
+    gesture: Option<Duration>,
+    /// The number of the capture that is asked for, and whether the user
+    /// asked for it with `Keep`.
+    asked: Option<(u64, bool)>,
+    /// Whether the next capture stores the state without a comparison,
+    /// since the host may have settled on a state that the project lacks.
+    force: bool,
+    offer: Option<Offer>,
+    /// The checks in a row that found the settled state.
+    same: usize,
+}
+
+impl Kept {
+    /// A change at `now` that one value cannot say: a capture waits for it,
+    /// or only `Keep` can keep it.
+    fn unsure(&mut self, now: Duration) {
+        match &self.saves {
+            Some(Saves::Comparable) => {
+                let first = self.pending.map_or(now, |(first, _)| first);
+                self.pending = Some((first, now));
+            }
+            Some(Saves::Failed(reason)) => self.offer = Some(Offer::Failed(reason.clone())),
+            _ => self.offer = Some(Offer::Differ),
+        }
+    }
+
+    /// When the change that waits is to be captured: after a quiet second,
+    /// at most ten seconds after the first change, and later once checks
+    /// keep finding the settled state. Not while a gesture is open or a
+    /// capture goes on.
+    fn due(&self) -> Option<Duration> {
+        if self.gesture.is_some() || self.asked.is_some() {
+            return None;
+        }
+        let (first, last) = self.pending?;
+        Some(match self.same.checked_sub(3) {
+            None => (last + QUIET).min(first + LONGEST_WAIT),
+            Some(slower) => first + SLOWER_CHECKS[slower.min(SLOWER_CHECKS.len() - 1)],
+        })
+    }
+
+    /// When the window has to look again: for a capture, or a gesture
+    /// that has been open too long.
+    fn wake(&self) -> Option<Duration> {
+        let gesture = self.gesture.map(|at| at + LONGEST_WAIT);
+        self.due().into_iter().chain(gesture).min()
+    }
 }
 
 impl Track {
@@ -202,6 +332,31 @@ impl Track {
             self.host,
             Host::Loading | Host::Live { .. } | Host::Restarting { .. }
         )
+    }
+
+    /// Whether its plugin plays the voice that was sent last, so that it can
+    /// be captured.
+    fn live(&self) -> bool {
+        matches!(self.host, Host::Live { .. }) && self.reload.is_none()
+    }
+
+    /// Asks for capture number `ask` of its run's plugin, which stores the
+    /// state without a comparison if the user asked with `Keep`.
+    fn ask(&mut self, track: u64, ask: u64, keep: bool) -> Plan {
+        let kept = &mut self.kept;
+        let compare = !keep && !kept.force;
+        kept.asked = Some((ask, keep));
+        kept.pending = None;
+        kept.force = false;
+        if keep {
+            kept.offer = None;
+        }
+        Plan::Capture {
+            track,
+            run: self.run,
+            ask,
+            compare,
+        }
     }
 
     fn start(&self, document: u64, track: u64) -> Plan {
@@ -263,9 +418,10 @@ impl Track {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Session {
     document: u64,
-    /// The last run and settings numbers given.
+    /// The last run, settings and capture numbers given.
     runs: u64,
     numbers: u64,
+    asks: u64,
     tracks: BTreeMap<u64, Track>,
 }
 
@@ -329,7 +485,7 @@ impl Session {
             retries: 0,
             errors: Vec::new(),
             gestures: Gestures::default(),
-            modified: false,
+            kept: Kept::default(),
         };
         let plan = allowed.start(self.document, track);
         self.tracks.insert(track, allowed);
@@ -405,7 +561,24 @@ impl Session {
                 // A reload replaced what the plugin had changed.
                 if allowed.reload.is_some_and(|reload| number >= reload) {
                     allowed.reload = None;
-                    allowed.modified = false;
+                    let saves = allowed.kept.saves.take();
+                    allowed.kept = Kept {
+                        saves,
+                        ..Kept::default()
+                    };
+                }
+                host
+            }
+            (What::Saves(saves), host) => {
+                allowed.kept.saves = Some(saves);
+                host
+            }
+            (What::NotCaptured { ask, reason }, host) => {
+                let kept = &mut allowed.kept;
+                if kept.asked.is_some_and(|(asked, _)| asked == ask) {
+                    kept.asked = None;
+                    kept.offer = Some(Offer::Failed(reason));
+                    kept.force = true;
                 }
                 host
             }
@@ -433,10 +606,11 @@ impl Session {
     /// that keeps it in the project: that of a clean gesture of one value,
     /// made while the host had the latest settings that were sent to it.
     /// Its voice has the value from then on, so the value is not sent back.
-    /// Any other change of a current run marks its track as modified, as
-    /// does a gesture that ends on older settings, since the plugin may
-    /// have lost a newer value. News of an old run changes nothing.
-    pub fn changed(&mut self, changed: Changed) -> Option<Command> {
+    /// Any other change of a current run at `now`, and a gesture that ends
+    /// on older settings, since the plugin may have lost a newer value, is
+    /// captured once the plugin is quiet, or offered to keep. News of an old
+    /// run changes nothing.
+    pub fn changed(&mut self, changed: Changed, now: Duration) -> Option<Command> {
         let Changed {
             document,
             track,
@@ -445,13 +619,19 @@ impl Session {
             change,
         } = changed;
         let allowed = self.current(document, track, run)?;
-        match allowed.gestures.take(number, change) {
-            Gesture::Open => None,
+        let gesture = allowed.gestures.take(number, change);
+        let kept = &mut allowed.kept;
+        if gesture == Gesture::Open {
+            kept.gesture.get_or_insert(now);
+            return None;
+        }
+        kept.gesture = None;
+        match gesture {
             Gesture::Ended { id, value } if number == allowed.number => {
                 allowed.keep(track, id, value)
             }
-            Gesture::Ended { .. } | Gesture::Unclear => {
-                allowed.modified = true;
+            _ => {
+                kept.unsure(now);
                 None
             }
         }
@@ -460,12 +640,110 @@ impl Session {
     /// Whether the plugin of `track`'s run changed something by itself that
     /// the project does not have.
     pub fn modified(&self, track: u64) -> bool {
-        self.tracks
-            .get(&track)
-            .is_some_and(|allowed| allowed.modified)
+        self.unkept(track).is_some()
     }
 
-    /// Starts each run whose wait has ended at `now`.
+    /// What the plugin of `track`'s run changed that the project does not
+    /// have, if anything.
+    pub fn unkept(&self, track: u64) -> Option<Unkept> {
+        let kept = &self.tracks.get(&track)?.kept;
+        if let Some(offer) = &kept.offer {
+            Some(Unkept::Offered(offer.clone()))
+        } else if kept.asked.is_some() {
+            Some(Unkept::Checking)
+        } else {
+            kept.pending.map(|_| Unkept::Waiting)
+        }
+    }
+
+    /// Takes the answer to a capture at `now`, and gives the edit that keeps
+    /// its state: if it is the answer that the track waits for, of the
+    /// settings that were sent last, and another state than the project's.
+    /// The window syncs the runs after each edit, so the voice of the run is
+    /// the project's. A capture that the user did not ask for with `Keep`
+    /// makes no edit that takes a `redo` away; the window offers `Keep`
+    /// instead. An answer of older settings is captured again, without a
+    /// comparison.
+    pub fn captured(&mut self, captured: Captured, redo: bool, now: Duration) -> Option<Command> {
+        let Captured {
+            document,
+            track,
+            run,
+            ask,
+            number,
+            state,
+        } = captured;
+        let allowed = self.current(document, track, run)?;
+        let kept = &mut allowed.kept;
+        let (_, keep) = kept.asked.filter(|&(asked, _)| asked == ask)?;
+        kept.asked = None;
+        let Some(state) = state else {
+            kept.same += 1;
+            return None;
+        };
+        kept.same = 0;
+        let voice = &mut allowed.voice;
+        if voice.state == Some(state) && voice.parameters.is_empty() {
+            return None;
+        }
+        if number != allowed.number {
+            kept.unsure(now);
+            kept.force = true;
+            return None;
+        }
+        if redo && !keep {
+            kept.offer = Some(Offer::Redo);
+            return None;
+        }
+        voice.state = Some(state);
+        voice.parameters.clear();
+        Some(Command::SetPluginState { track, state })
+    }
+
+    /// The user's click on `Keep settings` for `track`: a capture that
+    /// stores the state, if its plugin changed something that the project
+    /// does not have, and no capture goes on.
+    pub fn keep(&mut self, track: u64) -> Option<Plan> {
+        let allowed = self.tracks.get_mut(&track).filter(|it| it.live())?;
+        let kept = &allowed.kept;
+        if kept.asked.is_some() || (kept.pending.is_none() && kept.offer.is_none()) {
+            return None;
+        }
+        self.asks += 1;
+        Some(allowed.ask(track, self.asks, true))
+    }
+
+    /// The captures that a save of the project asks for at once: of each
+    /// change that waits, and of each that could not be stored, which
+    /// includes one before the project had a folder.
+    pub fn capture_all(&mut self) -> Vec<Plan> {
+        let mut plans = Vec::new();
+        for (&track, allowed) in &mut self.tracks {
+            let kept = &allowed.kept;
+            let failed = matches!(kept.offer, Some(Offer::Failed(_)));
+            let comparable = kept.saves == Some(Saves::Comparable);
+            if allowed.live()
+                && kept.asked.is_none()
+                && comparable
+                && (kept.pending.is_some() || failed)
+            {
+                self.asks += 1;
+                plans.push(allowed.ask(track, self.asks, false));
+            }
+        }
+        plans
+    }
+
+    /// When a change is to be captured next, for the window to call
+    /// [`poll`](Self::poll) then.
+    pub fn next_capture(&self) -> Option<Duration> {
+        let live = self.tracks.values().filter(|it| it.live());
+        live.filter_map(|it| it.kept.wake()).min()
+    }
+
+    /// Starts each run whose wait has ended at `now`, and asks for each
+    /// capture that is due. A gesture that has been open too long is a
+    /// change that a capture waits for.
     pub fn poll(&mut self, now: Duration) -> Vec<Plan> {
         let mut plans = Vec::new();
         for (&track, allowed) in &mut self.tracks {
@@ -475,8 +753,22 @@ impl Session {
                 allowed.host = Host::Loading;
                 allowed.reload = None;
                 allowed.gestures = Gestures::default();
-                allowed.modified = false;
+                allowed.kept = Kept::default();
                 plans.push(allowed.start(self.document, track));
+                continue;
+            }
+            if !allowed.live() {
+                continue;
+            }
+            let kept = &mut allowed.kept;
+            if kept.gesture.is_some_and(|at| at + LONGEST_WAIT <= now) {
+                allowed.gestures = Gestures::default();
+                kept.gesture = None;
+                kept.unsure(now);
+            }
+            if kept.due().is_some_and(|due| due <= now) {
+                self.asks += 1;
+                plans.push(allowed.ask(track, self.asks, false));
             }
         }
         plans

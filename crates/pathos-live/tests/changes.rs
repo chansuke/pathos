@@ -71,13 +71,14 @@ fn gesture(session: &mut Session, run: u64, number: u64, value: f64) -> Option<C
 }
 
 fn changed(session: &mut Session, run: u64, number: u64, change: Change) -> Option<Command> {
-    session.changed(Changed {
+    let changed = Changed {
         document: 0,
         track: 0,
         run,
         number,
         change,
-    })
+    };
+    session.changed(changed, Duration::ZERO)
 }
 
 fn set(value: f64) -> Option<Command> {
@@ -137,21 +138,23 @@ fn a_change_of_an_old_run_is_not_heard() {
     let (mut session, run) = live(&[]);
     assert_eq!(gesture(&mut session, run + 1, 1, 0.5), None);
     assert_eq!(changed(&mut session, run - 1, 1, Change::Other), None);
-    let other_track = session.changed(Changed {
+    let other_track = Changed {
         document: 0,
         track: 1,
         run,
         number: 1,
         change: Change::Other,
-    });
+    };
+    let other_track = session.changed(other_track, Duration::ZERO);
     assert_eq!(other_track, None);
-    let old_document = session.changed(Changed {
+    let old_document = Changed {
         document: 1,
         track: 0,
         run,
         number: 1,
         change: Change::Other,
-    });
+    };
+    let old_document = session.changed(old_document, Duration::ZERO);
     assert_eq!(old_document, None);
     assert!(!session.modified(0));
     assert!(!session.modified(1));

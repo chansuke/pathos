@@ -296,7 +296,9 @@ fn check(steps: Vec<Step>) -> Result<(), TestCaseError> {
                             prop_assert!(!wants(*track).is_some_and(|new| same_plugin(old, &new)));
                             seen.stop(&plan)?;
                         }
-                        Plan::Start { .. } => prop_assert!(false, "an edit starts {:?}", plan),
+                        Plan::Start { .. } | Plan::Capture { .. } => {
+                            prop_assert!(false, "an edit starts {:?}", plan)
+                        }
                     }
                 }
                 for track in 0..TRACKS {
