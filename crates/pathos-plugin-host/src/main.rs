@@ -138,13 +138,9 @@ impl Host {
         let Some(plugin) = &mut self.plugin else {
             return true;
         };
-        match plugin.serve() {
-            Ok(news) => {
-                for news in news {
-                    self.send(&news);
-                }
-                true
-            }
+        let control = &mut self.control;
+        match plugin.serve(&mut |news| send(control, &news)) {
+            Ok(()) => true,
             Err(reason) => {
                 eprintln!("pathos-plugin-host: {reason}");
                 false
@@ -153,20 +149,7 @@ impl Host {
     }
 
     fn send(&mut self, reply: &Reply) {
-        match self.control.send(reply, Deadline::after(SEND_LIMIT)) {
-            Ok(()) => {}
-            Err(ChannelError::NotSent(error)) => {
-                let reason = failed(&format!("the answer cannot be sent: {error}"));
-                if self
-                    .control
-                    .send(&reason, Deadline::after(SEND_LIMIT))
-                    .is_err()
-                {
-                    end_now();
-                }
-            }
-            Err(_) => end_now(),
-        }
+        send(&mut self.control, reply);
     }
 
     fn answer(&mut self, request: Request) -> Result<Reply, Failure> {
@@ -209,5 +192,18 @@ impl Host {
                 Err("the request was handled before".to_owned())
             }
         }
+    }
+}
+
+fn send(control: &mut Channel, reply: &Reply) {
+    match control.send(reply, Deadline::after(SEND_LIMIT)) {
+        Ok(()) => {}
+        Err(ChannelError::NotSent(error)) => {
+            let reason = failed(&format!("the answer cannot be sent: {error}"));
+            if control.send(&reason, Deadline::after(SEND_LIMIT)).is_err() {
+                end_now();
+            }
+        }
+        Err(_) => end_now(),
     }
 }

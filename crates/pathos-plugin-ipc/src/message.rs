@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 /// The version of the messages and of the shared memory. Change it with
 /// either.
-pub const VERSION: u16 = 5;
+pub const VERSION: u16 = 6;
 /// The largest body of a message. The state of a plugin is the largest one.
 pub const MAX_BODY: usize = 64 << 20;
 pub(crate) const HEADER: usize = 8;
@@ -93,6 +93,9 @@ pub enum Reply {
     Latency(u32),
     /// The request failed, but the host goes on.
     Failed(String),
+    /// News: the host restarts the plugin, which it sends before it
+    /// deactivates it. Blocks wait until [`Restarted`](Self::Restarted).
+    Restarting,
     /// News: the plugin was activated again, with this latency in frames.
     Restarted(u32),
     /// News: the values or the list of the parameters changed.
@@ -400,6 +403,7 @@ impl Message for Reply {
             }
             Self::ParametersChanged => 109,
             Self::StateChanged => 110,
+            Self::Restarting => 111,
         })
     }
 
@@ -430,6 +434,7 @@ impl Message for Reply {
             108 => Self::Restarted(body.u32()?),
             109 => Self::ParametersChanged,
             110 => Self::StateChanged,
+            111 => Self::Restarting,
             _ => return Err(BadMessage::UnknownKind(kind)),
         })
     }
@@ -520,6 +525,7 @@ mod tests {
             Reply::Parameters(vec![parameter]),
             Reply::Latency(64),
             Reply::Failed("no".to_owned()),
+            Reply::Restarting,
             Reply::Restarted(32),
             Reply::ParametersChanged,
             Reply::StateChanged,

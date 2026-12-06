@@ -97,6 +97,13 @@ impl Test {
             .expect("the plugin is dropped only with the test")
     }
 
+    /// What the plugin's main thread tells the app, in order.
+    fn serve(&mut self) -> Result<Vec<Reply>, Failure> {
+        let mut news = Vec::new();
+        self.plugin().serve(&mut |reply| news.push(reply))?;
+        Ok(news)
+    }
+
     /// Sends one block, and returns its result once it is done.
     fn process(&mut self, event: Option<EventKind>, frames: usize) -> (Taken, Vec<Frame>) {
         self.process_in_song(event, None, frames)
@@ -211,17 +218,16 @@ fn no_block_is_processed_between_a_change_of_the_ports_and_the_restart() {
         for _ in 0..3 {
             assert_eq!(test.process(on(), MAX).0, Taken::Failed);
         }
-        assert_eq!(test.plugin().serve(), Ok(vec![Reply::Restarted(0)]));
+        assert_eq!(
+            test.serve(),
+            Ok(vec![Reply::Restarting, Reply::Restarted(0)])
+        );
         let (taken, out) = test.process(on(), MAX);
         assert_eq!(taken, Taken::Sound);
         for (age, out) in (0..).zip(out) {
             assert_eq!(out, expected(age));
         }
-        assert_eq!(
-            test.plugin().serve(),
-            Ok(Vec::new()),
-            "one restart is enough"
-        );
+        assert_eq!(test.serve(), Ok(Vec::new()), "one restart is enough");
     }
 }
 
@@ -230,7 +236,7 @@ fn a_change_of_the_ports_in_a_freeze_is_a_failure_with_the_reason() {
     let mut test = activate(OUTPUTS, Mode::Offline);
     test.process(change(PORTS_NOW, INPUTS), MAX);
     let reason = "the plugin changed its audio ports while it rendered offline";
-    assert_eq!(test.plugin().serve(), Err(reason.to_owned()));
+    assert_eq!(test.serve(), Err(reason.to_owned()));
     assert_eq!(test.process(on(), MAX).0, Taken::Failed);
 }
 
@@ -240,6 +246,6 @@ fn ports_that_are_not_supported_after_a_restart_are_a_failure_with_the_reason() 
     test.process(change(PORTS, SURROUND), MAX);
     let reason = "only mono and stereo are supported, and the main output of this plugin has \
                   6 channels";
-    assert_eq!(test.plugin().serve(), Err(reason.to_owned()));
+    assert_eq!(test.serve(), Err(reason.to_owned()));
     assert!(!test.plugin().is_active());
 }

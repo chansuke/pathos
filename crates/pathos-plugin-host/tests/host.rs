@@ -13,18 +13,19 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use pathos_plugin_ipc::app::{
-    HANG, Host, HostError, HostProgram, Offline, OfflineError, Playback, Status,
+    CHECK_EVERY, HANG, Host, HostError, HostProgram, Offline, OfflineError, Playback, RESTART,
+    Status,
 };
 use pathos_plugin_ipc::block::{Event, EventKind, Frame, Transport};
 use pathos_plugin_ipc::message::VERSION;
 use pathos_plugin_ipc::ring::{NotSent, Played, SLOTS, Taken};
-use pathos_plugin_ipc::wait::{Cancel, Deadline};
+use pathos_plugin_ipc::wait::{Cancel, Deadline, pipe};
 use pathos_test_plugin::ports::{
     EFFECT, LAYOUTS, MONO_MAIN, NO_FLAG, OUTPUTS, REAL_TIME_ONLY, REFUSES_OFFLINE,
 };
 use pathos_test_plugin::{
     CALLBACKS, DEFAULT_GAIN, FAULT, FAULT_CRASH, FAULT_FAILED, FAULT_HANG, FAULT_LATE,
-    FAULT_NOT_FINITE, GAIN, ID, LATENCY, NAME, OFFLINE, sample,
+    FAULT_NOT_FINITE, GAIN, HANG_IN_ACTIVATION, ID, LATENCY, NAME, OFFLINE, sample,
 };
 
 const RATE: u32 = 48_000;
@@ -378,6 +379,27 @@ fn the_state_and_the_parameters_survive_a_restart() {
     let mut out = [[9.0; 2]; BLOCK];
     let played = playback.exchange(&[on(0, 1, 60)], None, false, &mut out);
     assert_eq!((played, out), (Played::Ended, [[0.0; 2]; BLOCK]));
+}
+
+/// The host says that it restarts before the plugin is activated again,
+/// which here never ends. Blocks then wait only up to the limit of a
+/// restart. The time is given, not waited for.
+#[test]
+fn an_announced_restart_may_take_longer_than_a_hang() {
+    let (mut host, mut playback) = play();
+    let hangs = set(pathos_test_plugin::HANG, HANG_IN_ACTIVATION);
+    send_first(&mut playback, &[hangs, set(LATENCY, 64.0)]);
+    let (sleeper, _waker) = pipe().unwrap();
+    let deadline = soon();
+    while !host.is_restarting() {
+        assert!(!deadline.has_passed(), "no restart was announced");
+        let (_, status) = host.wait_and_check(&sleeper, CHECK_EVERY).unwrap();
+        assert_eq!(*status, Status::Running);
+    }
+    exchange(&mut playback, &[]);
+    assert_eq!(*host.check(HANG * 2), Status::Running, "a block waits");
+    assert_eq!(*host.check(RESTART), Status::Hung);
+    assert_eq!(host.process_id(), None);
 }
 
 #[test]

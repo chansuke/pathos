@@ -35,6 +35,10 @@ pub const PROGRAM: &str = "pathos-plugin-host";
 /// as hung.
 pub const HANG: Duration = Duration::from_secs(2);
 
+/// How long a restart that the host has announced may take. Blocks wait in
+/// the ring meanwhile, so [`HANG`] does not apply to it.
+pub const RESTART: Duration = Duration::from_secs(120);
+
 /// How often a thread looks at a host while it waits for orders, and how
 /// often a request of playback looks at the blocks while it waits.
 pub const CHECK_EVERY: Duration = Duration::from_millis(100);
@@ -162,13 +166,19 @@ pub enum Wake {
 struct Watch {
     done: u64,
     waited: Duration,
+    /// How long the restart that the host announced has taken.
+    restarting: Option<Duration>,
 }
 
 impl Watch {
     /// Whether the host hangs: for [`HANG`], a block has waited and none was
-    /// done. `sent` and `done` are the last blocks, and `elapsed` is the time
-    /// since the last call.
+    /// done, or a restart has taken [`RESTART`]. `sent` and `done` are the
+    /// last blocks, and `elapsed` is the time since the last call.
     fn hangs(&mut self, sent: u64, done: u64, elapsed: Duration) -> bool {
+        if let Some(restarting) = &mut self.restarting {
+            *restarting = restarting.saturating_add(elapsed);
+            return *restarting >= RESTART;
+        }
         if sent == done || done != self.done {
             self.done = done;
             self.waited = Duration::ZERO;
@@ -176,6 +186,19 @@ impl Watch {
             self.waited = self.waited.saturating_add(elapsed);
         }
         self.waited >= HANG
+    }
+
+    /// Holds the check of blocks for a restart. Returns `false` if one goes
+    /// on already.
+    fn restarting(&mut self) -> bool {
+        self.restarting.replace(Duration::ZERO).is_none()
+    }
+
+    /// Checks blocks again, each with the whole limit. Returns `false` if no
+    /// restart went on.
+    fn restarted(&mut self) -> bool {
+        self.waited = Duration::ZERO;
+        self.restarting.take().is_some()
     }
 }
 
@@ -333,6 +356,13 @@ impl Host {
     /// The status at the last call of any method.
     pub fn status(&self) -> &Status {
         &self.status
+    }
+
+    /// Whether the host has said that it restarts the plugin, and not yet
+    /// that it has. The check of blocks waits meanwhile, up to [`RESTART`].
+    pub fn is_restarting(&self) -> bool {
+        let restarting = |run: &Run| run.watch.restarting.is_some();
+        self.run.as_ref().is_some_and(restarting)
     }
 
     /// The number of the host's process, while it runs.
@@ -626,14 +656,27 @@ impl Host {
     }
 
     /// Keeps news, and returns any other message.
+    /// A restart that is announced twice, or that ends without one, is
+    /// returned too, so the host is ended for it.
     fn keep_news(&mut self, reply: Reply) -> Option<Reply> {
-        match reply {
-            Reply::Restarted(latency) => self.news.restarted = Some(latency),
-            Reply::ParametersChanged => self.news.parameters_changed = true,
-            Reply::StateChanged => self.news.state_changed = true,
-            reply => return Some(reply),
-        }
-        None
+        let watch = self.run.as_mut().map(|run| &mut run.watch);
+        let kept = match reply {
+            Reply::Restarting => watch.is_some_and(Watch::restarting),
+            Reply::Restarted(latency) => {
+                self.news.restarted = Some(latency);
+                watch.is_some_and(Watch::restarted)
+            }
+            Reply::ParametersChanged => {
+                self.news.parameters_changed = true;
+                true
+            }
+            Reply::StateChanged => {
+                self.news.state_changed = true;
+                true
+            }
+            _ => false,
+        };
+        (!kept).then_some(reply)
     }
 
     fn unexpected(&mut self, reply: &Reply) -> HostError {
@@ -645,7 +688,10 @@ impl Host {
             Reply::Parameters(_) => "parameters",
             Reply::Latency(_) => "a latency",
             Reply::Failed(_) => "a failure",
-            Reply::Restarted(_) | Reply::ParametersChanged | Reply::StateChanged => "news",
+            Reply::Restarting
+            | Reply::Restarted(_)
+            | Reply::ParametersChanged
+            | Reply::StateChanged => "news",
         };
         self.end(Status::Broken(format!("it answered with {kind}")))
     }
@@ -1268,6 +1314,7 @@ mod tests {
     #[test]
     fn news_is_kept_whether_or_not_an_answer_is_due() {
         let (mut host, mut control, _raw) = fake();
+        control.send(&Reply::Restarting, soon()).unwrap();
         control.send(&Reply::Restarted(7), soon()).unwrap();
         control.send(&Reply::ParametersChanged, soon()).unwrap();
         control.send(&Reply::Latency(5), soon()).unwrap();
@@ -1403,6 +1450,73 @@ mod tests {
         });
         assert_eq!(host.latency(soon()).unwrap(), 5);
         answers.join().unwrap();
+    }
+
+    /// A slow reactivation keeps blocks waiting in the ring, so only the
+    /// longer limit of a restart applies to it.
+    #[test]
+    fn a_restart_holds_the_check_of_blocks_up_to_its_own_limit() {
+        let (mut host, mut control, _raw, ends) = playing_fake();
+        let mut sender = Sender::new(ends.ring.clone());
+        sender.send(4, &[], None, Before::default()).unwrap();
+        assert!(!host.is_restarting());
+        control.send(&Reply::Restarting, soon()).unwrap();
+        assert_eq!(*host.check(HANG * 2), Status::Running);
+        assert!(host.is_restarting());
+        let left = RESTART - HANG * 2;
+        assert_eq!(*host.check(left - Duration::from_nanos(1)), Status::Running);
+        assert_eq!(*host.check(Duration::from_nanos(1)), Status::Hung);
+        assert!(ends.ended.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn after_a_restart_a_waiting_block_has_the_whole_limit_again() {
+        let (mut host, mut control, _raw, ends) = playing_fake();
+        let mut sender = Sender::new(ends.ring.clone());
+        sender.send(4, &[], None, Before::default()).unwrap();
+        let almost = HANG - Duration::from_millis(1);
+        assert_eq!(*host.check(almost), Status::Running);
+        control.send(&Reply::Restarting, soon()).unwrap();
+        control.send(&Reply::Restarted(3), soon()).unwrap();
+        assert_eq!(*host.check(Duration::ZERO), Status::Running);
+        assert!(!host.is_restarting());
+        assert_eq!(host.take_news().restarted, Some(3));
+        assert_eq!(*host.check(almost), Status::Running);
+        assert_eq!(*host.check(Duration::from_millis(1)), Status::Hung);
+    }
+
+    /// The host may already wait for the answer to another request.
+    #[test]
+    fn a_restart_is_heard_while_a_request_waits() {
+        let (mut host, mut control, _raw, ends) = playing_fake();
+        let mut sender = Sender::new(ends.ring.clone());
+        sender.send(4, &[], None, Before::default()).unwrap();
+        control.send(&Reply::Restarting, soon()).unwrap();
+        control.send(&Reply::Latency(5), soon()).unwrap();
+        assert_eq!(host.latency(soon()).unwrap(), 5);
+        assert!(host.is_restarting());
+        assert_eq!(*host.check(HANG * 2), Status::Running);
+    }
+
+    #[test]
+    fn a_restart_out_of_order_breaks_the_protocol() {
+        let twice = [Reply::Restarting, Reply::Restarting];
+        let not_begun = [Reply::Restarted(0), Reply::StateChanged];
+        for (index, replies) in [twice, not_begun].into_iter().enumerate() {
+            let (mut host, mut control, _raw) = fake();
+            for reply in &replies {
+                control.send(reply, soon()).unwrap();
+            }
+            assert!(is_broken(host.check(Duration::ZERO)), "{index}");
+            assert!(!host.is_restarting(), "{index}");
+            let (mut host, mut control, _raw) = fake();
+            for reply in replies.iter().chain([&Reply::Latency(5)]) {
+                control.send(reply, soon()).unwrap();
+            }
+            let error = host.latency(soon());
+            let broken = matches!(&error, Err(HostError::Ended(status)) if is_broken(status));
+            assert!(broken, "{index}: {error:?}");
+        }
     }
 
     #[test]

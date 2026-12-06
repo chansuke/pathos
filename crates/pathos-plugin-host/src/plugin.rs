@@ -336,17 +336,19 @@ impl Plugin {
         }
     }
 
-    /// Does what the plugin has asked for, and returns the news for the app.
-    /// A restart waits while the plugin renders offline: it would lose the
-    /// notes that sound, and the latency cannot change without it. A change
-    /// of the ports then is a failure, since the blocks fail from there on.
-    pub fn serve(&mut self) -> Result<Vec<Reply>, Failure> {
-        let mut news = Vec::new();
+    /// Does what the plugin has asked for, and gives `tell` the news for the
+    /// app as it comes. A restart is told before the plugin is deactivated,
+    /// so that the app waits for its blocks while it may be slow. A restart
+    /// waits while the plugin renders offline: it would lose the notes that
+    /// sound, and the latency cannot change without it. A change of the
+    /// ports then is a failure, since the blocks fail from there on.
+    pub fn serve(&mut self, tell: &mut impl FnMut(Reply)) -> Result<(), Failure> {
         self.call_back();
         match &self.active {
             Some(active) if active.activation.mode == Mode::Playback => {
                 if self.needs_restart() {
-                    news.push(Reply::Restarted(self.restart()?));
+                    tell(Reply::Restarting);
+                    tell(Reply::Restarted(self.restart()?));
                 }
             }
             Some(_) if self.ports_changed() => {
@@ -371,12 +373,12 @@ impl Plugin {
             params.flush(&mut handle, &InputEvents::empty(), &mut output);
         }
         if take(&self.asked.parameters_changed) {
-            news.push(Reply::ParametersChanged);
+            tell(Reply::ParametersChanged);
         }
         if take(&self.asked.state_changed) {
-            news.push(Reply::StateChanged);
+            tell(Reply::StateChanged);
         }
-        Ok(news)
+        Ok(())
     }
 
     /// Deactivates the plugin and activates it again. The blocks that arrive
