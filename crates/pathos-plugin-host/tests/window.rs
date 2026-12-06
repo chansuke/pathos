@@ -10,7 +10,8 @@
 //! CI's runner has one. A test cannot look at another process's windows
 //! there, so the test plugin, inside the host, says what it sees of the
 //! window that holds its view and acts on it as a user would. A test whose
-//! host finds no window server says so and checks nothing more.
+//! host finds no window server fails in CI, and elsewhere says so and
+//! checks nothing more.
 //!
 //! The tests wait for events up to a deadline, and never for a time.
 
@@ -27,6 +28,9 @@ use pathos_plugin_ipc::app::{Host, HostError, HostProgram};
 use pathos_plugin_ipc::wait::Deadline;
 use pathos_test_plugin::window::{TITLE, WINDOW_NONE};
 use pathos_test_plugin::{ID, MISTAKES, WINDOW, WINDOW_API};
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod window_server;
 
 /// Long enough for a busy machine. Only a failure waits for all of it.
 fn soon() -> Deadline {
@@ -58,7 +62,8 @@ fn home() -> PathBuf {
 }
 
 /// A host whose plugin has the window `mode` and has opened it, or `None`
-/// if the host finds no window server, which it says. On Linux it has only
+/// if the host finds no window server outside CI, which it says; in CI the
+/// test fails then (`window_server::missing`). On Linux it has only
 /// Wayland, so the window floats there without a display; on macOS it is
 /// the system's.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -67,8 +72,8 @@ fn opened(mode: u32) -> Option<Host> {
     match host.open_window(TITLE, soon()) {
         Ok(()) => Some(host),
         Err(HostError::Refused(reason)) if reason.contains("no window server") => {
-            eprintln!("skipped: the host cannot open a window here: {reason}");
             host.shut_down(soon());
+            window_server::missing(&reason);
             None
         }
         Err(error) => panic!("the window did not open: {error:?}"),

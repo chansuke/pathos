@@ -8,6 +8,8 @@
 )]
 
 mod watched;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod window_server;
 
 use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
 use std::fs;
@@ -421,7 +423,7 @@ fn a_run_lists_the_parameters_of_its_plugin() {
 /// the run goes on. The test plugin's floating Wayland window needs no
 /// display, and its hosts have no X11 display. On macOS, a plugin without a
 /// window is refused, and the window is Cocoa's; a host that finds no window
-/// server says so, and the test checks no more.
+/// server fails the test in CI, and elsewhere says so and checks no more.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_run_opens_and_closes_its_plugins_window() {
@@ -455,11 +457,11 @@ fn a_run_opens_and_closes_its_plugins_window() {
     match said(&news, 2) {
         Said::Window(Ok(())) => {}
         Said::Window(Err(reason)) if reason.contains("no window server") => {
-            eprintln!("skipped: the host cannot open a window here: {reason}");
             drop(run);
             ended(&news);
             drop(playback);
             live.close();
+            window_server::missing(&reason);
             return;
         }
         other => panic!("not opened: {}", describe(&other)),
