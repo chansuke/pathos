@@ -12,6 +12,7 @@ pub mod memory;
 pub mod message;
 #[cfg(not(loom))]
 pub mod process;
+pub mod queue;
 pub mod ring;
 #[cfg(not(loom))]
 pub mod state;

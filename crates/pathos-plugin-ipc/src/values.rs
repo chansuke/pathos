@@ -1,14 +1,8 @@
 //! The values that the host's main thread sends to its audio thread, in
-//! groups, and the answer to each group (ADR 41). Both threads are in the
-//! host's process, so nothing here is shared with the app.
-//!
-//! The main thread writes item `n`, counted from 0, into slot `n % SLOTS` and
-//! then stores `n + 1` in `written`. The audio thread reads it and then stores
-//! `n + 1` in `read`. Each side stores its own counter with `Release` and loads
-//! the other's with `Acquire`, so a slot is never read while it is written,
-//! nor written while it is read. The counters wrap. The audio thread stores
-//! the answer with `Release` once the plugin has the values, so the main
-//! thread that loads it with `Acquire` never answers early.
+//! groups, through a [`queue`](crate::queue), and the answer to each group
+//! (ADR 41). The audio thread stores the answer with `Release` once the
+//! plugin has the values, so the main thread that loads it with `Acquire`
+//! never answers early.
 
 #[cfg(loom)]
 use loom::sync::Arc;
@@ -19,9 +13,8 @@ use std::sync::Arc;
 #[cfg(not(loom))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// The items that can wait for the audio thread. The main thread sends a
-/// larger group in parts.
-pub const SLOTS: usize = if cfg!(loom) { 2 } else { 1024 };
+pub use crate::queue::SLOTS;
+use crate::queue::{self, Words};
 
 /// The first word of an end, which no identifier of a parameter has.
 const END: u64 = 1 << 32;
@@ -38,7 +31,7 @@ pub enum Item {
     },
 }
 
-impl Item {
+impl Words for Item {
     fn to_words(self) -> [u64; 2] {
         match self {
             Self::Value { id, value } => [id.into(), value.to_bits()],
@@ -65,78 +58,46 @@ pub enum Answer {
     Failed,
 }
 
-struct Shared {
-    slots: [[AtomicU64; 2]; SLOTS],
-    written: AtomicU64,
-    read: AtomicU64,
-    /// The number of the last group that was answered, twice, plus 1 if the
-    /// plugin used it.
-    answered: AtomicU64,
-}
-
-impl Shared {
-    fn slot(&self, item: u64) -> &[AtomicU64; 2] {
-        &self.slots[(item % SLOTS as u64) as usize]
-    }
-}
-
 /// The main thread's end.
 pub struct Sender {
-    shared: Arc<Shared>,
-    written: u64,
+    queue: queue::Sender<Item>,
+    /// The number of the last group that was answered, twice, plus 1 if the
+    /// plugin used it.
+    answered: Arc<AtomicU64>,
 }
 
 /// The audio thread's end.
 pub struct Receiver {
-    shared: Arc<Shared>,
-    read: u64,
-}
-
-/// A queue with nothing in it, whose counters start at `start`.
-fn starting_at(start: u64) -> (Sender, Receiver) {
-    let shared = Arc::new(Shared {
-        slots: std::array::from_fn(|_| [AtomicU64::new(0), AtomicU64::new(0)]),
-        written: AtomicU64::new(start),
-        read: AtomicU64::new(start),
-        answered: AtomicU64::new(0),
-    });
-    let sender = Sender {
-        shared: shared.clone(),
-        written: start,
-    };
-    let receiver = Receiver {
-        shared,
-        read: start,
-    };
-    (sender, receiver)
+    queue: queue::Receiver<Item>,
+    answered: Arc<AtomicU64>,
 }
 
 /// A queue with nothing in it and no answer.
 pub fn channel() -> (Sender, Receiver) {
-    starting_at(0)
+    let (sender, receiver) = queue::starting_at(0);
+    let answered = Arc::new(AtomicU64::new(0));
+    let sender = Sender {
+        queue: sender,
+        answered: answered.clone(),
+    };
+    let receiver = Receiver {
+        queue: receiver,
+        answered,
+    };
+    (sender, receiver)
 }
 
 impl Sender {
     /// Writes `item` after the others, or gives it back if every slot holds
     /// one that was not read.
     pub fn push(&mut self, item: Item) -> Result<(), Item> {
-        let read = self.shared.read.load(Ordering::Acquire);
-        if self.written.wrapping_sub(read) == SLOTS as u64 {
-            return Err(item);
-        }
-        let slot = self.shared.slot(self.written);
-        for (word, value) in slot.iter().zip(item.to_words()) {
-            word.store(value, Ordering::Relaxed);
-        }
-        self.written = self.written.wrapping_add(1);
-        self.shared.written.store(self.written, Ordering::Release);
-        Ok(())
+        self.queue.push(item)
     }
 
     /// The number of the last group that was answered, and its answer, or
     /// `None` before the first one.
     pub fn answer(&self) -> Option<(u64, Answer)> {
-        let answered = self.shared.answered.load(Ordering::Acquire);
+        let answered = self.answered.load(Ordering::Acquire);
         let answer = match answered & 1 {
             1 => Answer::Used,
             _ => Answer::Failed,
@@ -148,24 +109,14 @@ impl Sender {
 impl Receiver {
     /// The next item, or `None` if there is none.
     pub fn pop(&mut self) -> Option<Item> {
-        let written = self.shared.written.load(Ordering::Acquire);
-        if written == self.read {
-            return None;
-        }
-        let slot = self.shared.slot(self.read);
-        let item = Item::from_words(slot.each_ref().map(|word| word.load(Ordering::Relaxed)));
-        self.read = self.read.wrapping_add(1);
-        self.shared.read.store(self.read, Ordering::Release);
-        Some(item)
+        self.queue.pop()
     }
 
     /// Answers the group `number`, which is never 0, once the plugin has had
     /// its values.
     pub fn answer(&self, number: u64, answer: Answer) {
         let used = u64::from(answer == Answer::Used);
-        self.shared
-            .answered
-            .store((number << 1) + used, Ordering::Release);
+        self.answered.store((number << 1) + used, Ordering::Release);
     }
 }
 
@@ -176,50 +127,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_full_queue_gives_the_item_back_and_takes_it_once_one_is_read() {
-        let value = |id: u32| Item::Value {
-            id,
-            value: f64::from(id) + 0.5,
-        };
+    fn a_group_crosses_the_queue_in_order() {
         let (mut sender, mut receiver) = channel();
+        let items = [Item::Value { id: 1, value: 0.5 }, Item::End { number: 2 }];
+        for item in items {
+            assert_eq!(sender.push(item), Ok(()));
+        }
+        assert_eq!(receiver.pop(), Some(items[0]));
+        assert_eq!(receiver.pop(), Some(items[1]));
         assert_eq!(receiver.pop(), None);
-        for id in 0..SLOTS as u32 {
-            assert_eq!(sender.push(value(id)), Ok(()));
-        }
-        let end = Item::End { number: 3 };
-        assert_eq!(sender.push(end), Err(end));
-        assert_eq!(receiver.pop(), Some(value(0)));
-        assert_eq!(sender.push(end), Ok(()));
-        assert_eq!(sender.push(end), Err(end));
-        for id in 1..SLOTS as u32 {
-            assert_eq!(receiver.pop(), Some(value(id)));
-        }
-        assert_eq!(receiver.pop(), Some(end));
-        assert_eq!(receiver.pop(), None);
-    }
-
-    /// Items are pushed while they fit and then popped, again and again past
-    /// the end of the counters: each comes out once, whole and in order.
-    #[test]
-    fn the_counters_wrap() {
-        let value = |id: u32| Item::Value {
-            id,
-            value: f64::from(id) + 0.5,
-        };
-        let count = 3 * SLOTS as u32 + 1;
-        for start in [u64::MAX - 1, u64::MAX - SLOTS as u64, 7] {
-            let (mut sender, mut receiver) = starting_at(start);
-            let mut next = 0;
-            while next < count {
-                let pushed = (next..count).take_while(|&id| sender.push(value(id)).is_ok());
-                let pushed: Vec<_> = pushed.map(value).collect();
-                assert!(!pushed.is_empty(), "{start}");
-                let popped: Vec<_> = std::iter::from_fn(|| receiver.pop()).collect();
-                assert_eq!(popped, pushed, "{start}");
-                next += pushed.len() as u32;
-            }
-            assert_eq!(receiver.pop(), None);
-        }
     }
 
     #[test]
