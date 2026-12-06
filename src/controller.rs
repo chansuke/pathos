@@ -11,7 +11,7 @@ use std::time::Duration;
 use pathos_agent::{Proposals, Request, Response};
 use pathos_core::{AssetRef, Command, ContentHash, Document, Edit, PluginFormat, Project, Tick};
 use pathos_folder::{FolderError, load_audio};
-use pathos_live::session::{NotLoaded, Status, Unkept};
+use pathos_live::session::{Fixed, NotLoaded, Status, Unkept};
 use pathos_live::voice::Voice;
 use pathos_playback::engine::Snapshot;
 use pathos_playback::live::Format;
@@ -19,10 +19,10 @@ use pathos_playback::state::States;
 use pathos_plugins::find::{Catalog, InstalledPlugin, PluginSearch};
 use pathos_plugins::freeze::{self, FreezeEnd, FreezeProgress, Ready};
 use pathos_plugins::jobs::{Job, JobKind, JobNews, Jobs, NotStarted, Outcome};
-use pathos_plugins::live::{LiveNews, LiveRun, LiveStart};
+use pathos_plugins::live::{LiveNews, LiveRun, LiveStart, Parameter};
 use pathos_render::{Audio, AudioCache, Score, TrackState};
 
-use crate::editor::{self, Editor, Input, Key};
+use crate::editor::{self, Editor, Input, Key, Slide};
 use crate::file::{self, Saved};
 use crate::layout::Hit;
 use crate::live::Live;
@@ -50,6 +50,8 @@ pub enum Action {
     Rewind,
     ToggleLoop,
     ToggleMetronome,
+    /// Takes back the value that the user drags on a plugin's parameter.
+    CancelSlide,
     ClosePanel,
     /// Adds a character to the filter of the plugin panel.
     Filter(char),
@@ -186,6 +188,9 @@ pub struct Controller {
     /// The track whose `Unload` discards changes of its plugin, once the
     /// user clicks it again.
     unloading: Option<u64>,
+    /// The drag of a live plugin's parameter in the panel, and the value it
+    /// has reached, once it moved.
+    slide: Option<(Slide, Option<f64>)>,
 }
 
 impl Controller {
@@ -198,6 +203,9 @@ impl Controller {
         shift: bool,
         typed: Option<&str>,
     ) -> Option<Action> {
+        if self.slide.is_some() && key == "escape" {
+            return Some(Action::CancelSlide);
+        }
         let has_proposal = self.proposals.shown(self.editor.document()).is_some();
         let of_proposal = has_proposal && matches!(key, "enter" | "escape");
         if self.panel().is_some() && !secondary && !of_proposal {
@@ -250,6 +258,7 @@ impl Controller {
         self.unkept_freeze = None;
         self.next_job = None;
         self.unloading = None;
+        self.slide = None;
     }
 
     /// Brings the live plugins to the project after an accepted edit, an
@@ -281,6 +290,128 @@ impl Controller {
     fn open_panel(&mut self, track: u64) {
         let filter = String::new();
         self.panel = Some(PluginPanel { track, filter });
+        self.list_parameters();
+    }
+
+    /// Asks the live plugin of the panel's track for its parameters, if it
+    /// said something since it last listed them, unless the user drags one.
+    fn list_parameters(&mut self) {
+        if let Some(track) = self.panel().map(|panel| panel.track)
+            && self.slide.is_none()
+        {
+            self.live.list(track);
+        }
+    }
+
+    /// The parameters of the live plugin of the panel's track that pass the
+    /// filter of the panel, each with the value that the panel shows: the
+    /// one that the user drags, else the project's, else the plugin's last
+    /// one. `None` if the plugin has not listed them, or why it could not.
+    pub fn parameters(&self) -> Option<Result<Vec<Parameter>, String>> {
+        let panel = self.panel()?;
+        let track = panel.track;
+        let listed = match self.live.parameters(track)? {
+            Ok(listed) => listed,
+            Err(reason) => return Some(Err(reason.clone())),
+        };
+        let filter = panel.filter.to_lowercase();
+        let project = self.editor.history().present();
+        let stored: Vec<_> = project.parameters(track).collect();
+        let shown = listed
+            .iter()
+            .filter(|it| it.name.to_lowercase().contains(&filter));
+        let shown = shown.map(|parameter| {
+            let dragged = self.slide.and_then(|(slide, reached)| {
+                let same = (slide.track, slide.id) == (track, parameter.id);
+                reached.filter(|_| same)
+            });
+            let stored = stored.iter().find(|it| it.id == parameter.id);
+            let stored = stored.map(|it| f64::from_bits(it.value));
+            Parameter {
+                value: dragged.or(stored).unwrap_or(parameter.value),
+                ..parameter.clone()
+            }
+        });
+        Some(Ok(shown.collect()))
+    }
+
+    /// Whether the user can drag the values of the live plugin of `track`,
+    /// or why not.
+    pub fn editable(&self, track: u64) -> Result<(), Fixed> {
+        self.live.editable(track)
+    }
+
+    /// Starts a drag at `x` of `parameter` of the live plugin of the panel's
+    /// track, if it may be set and its range is finite. Returns whether it
+    /// started.
+    pub fn begin_slide(&mut self, parameter: &Parameter, x: f32) -> bool {
+        let Some(track) = self.panel().map(|panel| panel.track) else {
+            return false;
+        };
+        if parameter.read_only || self.live.editable(track).is_err() {
+            return false;
+        }
+        let range = (parameter.min, parameter.max);
+        let slide = Slide::new(track, parameter.id, x, parameter.value, range);
+        self.slide = slide.map(|slide| (slide, None));
+        self.slide.is_some()
+    }
+
+    /// Whether the user drags a parameter of a live plugin.
+    pub fn sliding(&self) -> bool {
+        self.slide.is_some()
+    }
+
+    /// Moves the drag to `x`, which the plugin hears. Returns whether its
+    /// value changed.
+    pub fn slide_to(&mut self, x: f32) -> bool {
+        let Some((slide, reached)) = &mut self.slide else {
+            return false;
+        };
+        let value = slide.value_at(x);
+        if *reached == Some(value) {
+            return false;
+        }
+        *reached = Some(value);
+        let folder = self.saved.folder();
+        self.live
+            .preview(slide.track, slide.id, value, folder.as_ref());
+        true
+    }
+
+    /// Ends the drag: its value becomes one edit, unless the project has it
+    /// or it did not move. Returns whether the project changed.
+    pub fn end_slide(&mut self) -> bool {
+        let Some((slide, reached)) = self.slide.take() else {
+            return false;
+        };
+        let voice = Voice::of(self.editor.history().present(), slide.track);
+        let Some(value) = reached else {
+            self.live.cancel(slide.track);
+            return false;
+        };
+        let command = self
+            .live
+            .commit(slide.track, (slide.id, value), voice.as_ref());
+        let changed = command.is_some_and(|command| self.editor.edit(Edit::Apply(command)));
+        if changed {
+            self.notice = None;
+        }
+        // The plugin gets the newest value if it lacks it, or the project's
+        // voice if the edit was not accepted.
+        self.edited();
+        self.list_parameters();
+        changed
+    }
+
+    /// Ends the drag after `Escape`: the plugin goes back to the project's
+    /// voice, and the project does not change.
+    pub fn cancel_slide(&mut self) {
+        if let Some((slide, _)) = self.slide.take() {
+            self.live.cancel(slide.track);
+            self.edited();
+            self.list_parameters();
+        }
     }
 
     pub fn close_panel(&mut self) {
@@ -699,6 +830,7 @@ impl Controller {
         }
         self.after_captures();
         self.load_found();
+        self.list_parameters();
         changed
     }
 
@@ -2386,6 +2518,150 @@ mod tests {
 
         assert!(controller.handle(Input::Key(Key::Undo)));
         assert_eq!(parameters(&controller), []);
+    }
+
+    /// Track 0's plugin, playing with a thread and comparable saves, which
+    /// has listed its gain and a read-only count. Gives what its run says.
+    fn listed(scratch: &Scratch) -> (Controller, impl Fn(Said) -> LiveNews) {
+        use pathos_live::settled::Saves;
+        use pathos_plugin_ipc::app::HostProgram;
+
+        let mut controller = with_panel(scratch, &TWO_PLUGINS);
+        let start = loaded(&mut controller);
+        let (document, run) = (start.document, start.run);
+        let thread = start.spawn(HostProgram::new("/nonexistent/pathos-plugin-host"), |_| {});
+        controller.live_spawned(0, run, thread, NOW);
+        let end = |format, report| LiveState::new(Box::new(NoHost), format, report);
+        assert!(controller.live.ready(document, 0, run, 0, NOW, end));
+        let say = move |said| LiveNews {
+            document,
+            track: 0,
+            run,
+            said,
+        };
+        assert_eq!(controller.parameters(), None);
+        assert!(!controller.hear_live(say(Said::Saves(Saves::Comparable)), NOW));
+        let gain = Parameter {
+            id: 3,
+            name: "Gain".to_owned(),
+            min: 0.0,
+            max: 2.0,
+            default: 1.0,
+            value: 1.0,
+            read_only: false,
+        };
+        let count = Parameter {
+            id: 4,
+            name: "Count".to_owned(),
+            read_only: true,
+            ..gain.clone()
+        };
+        let listed = Said::Parameters(Ok(vec![gain, count]));
+        assert!(!controller.hear_live(say(listed), NOW));
+        (controller, say)
+    }
+
+    /// The values that the panel shows of the parameters of track 0's plugin.
+    fn shown(controller: &Controller) -> Vec<(u32, f64)> {
+        let shown = controller.parameters().unwrap().unwrap();
+        shown.iter().map(|it| (it.id, it.value)).collect()
+    }
+
+    /// A drag of a parameter's slider is heard while it moves, and becomes
+    /// one edit when it is let go, which an undo takes back. A drag that
+    /// `Escape` ends, or that ends where it began, makes no edit. The panel
+    /// shows the dragged value, then the project's.
+    #[test]
+    fn a_drag_of_a_parameter_is_one_edit() {
+        let scratch = Scratch::new("slide");
+        let (mut controller, _) = listed(&scratch);
+        assert_eq!(shown(&controller), [(3, 1.0), (4, 1.0)]);
+        let list = controller.parameters().unwrap().unwrap();
+        assert!(!controller.begin_slide(&list[1], 10.0), "read-only");
+        assert!(!controller.sliding());
+        let gain = &list[0];
+        assert!(controller.begin_slide(gain, 10.0));
+        assert!(controller.sliding());
+        assert!(controller.slide_to(10.0 + editor::SLIDER_WIDTH / 4.0));
+        assert!(!controller.slide_to(10.0 + editor::SLIDER_WIDTH / 4.0));
+        assert_eq!(shown(&controller), [(3, 1.5), (4, 1.0)]);
+        assert_eq!(controller.editor.history().undo_depth(), 4);
+        let escape = controller.route_key("escape", false, false, None);
+        assert_eq!(escape, Some(Action::CancelSlide));
+        assert!(controller.end_slide());
+        assert!(!controller.sliding());
+        assert_eq!(controller.editor.history().undo_depth(), 5);
+        let value = |controller: &Controller| {
+            let voice = Voice::of(controller.editor.history().present(), 0).unwrap();
+            voice
+                .parameters
+                .iter()
+                .map(|it| (it.id, f64::from_bits(it.value)))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(value(&controller), [(3, 1.5)]);
+        assert_eq!(shown(&controller), [(3, 1.5), (4, 1.0)]);
+        assert!(controller.take_live_starts().is_empty(), "no restart");
+
+        assert!(controller.begin_slide(gain, 10.0));
+        assert!(controller.slide_to(0.0));
+        controller.cancel_slide();
+        assert!(!controller.sliding());
+        assert_eq!(value(&controller), [(3, 1.5)]);
+        assert!(
+            controller.take_live_starts().is_empty(),
+            "the project has a value"
+        );
+        assert_eq!(
+            controller.route_key("escape", false, false, None),
+            Some(Action::ClosePanel)
+        );
+
+        assert!(controller.begin_slide(&shown_gain(&controller), 10.0));
+        assert!(!controller.end_slide(), "it did not move");
+        // The undo of the first value of a parameter loads the whole voice
+        // again, which the plugin lists anew.
+        assert!(controller.handle(Input::Key(Key::Undo)));
+        assert_eq!(value(&controller), []);
+        assert_eq!(controller.take_live_starts().len(), 1);
+        assert_eq!(controller.parameters(), None);
+    }
+
+    fn shown_gain(controller: &Controller) -> Parameter {
+        controller.parameters().unwrap().unwrap().remove(0)
+    }
+
+    /// The filter of the panel lists the parameters with its text in their
+    /// names. A plugin that cannot save its state takes no drag, and the
+    /// list of an old run is not kept.
+    #[test]
+    fn the_panel_filters_the_parameters_and_a_plugin_without_state_takes_no_drag() {
+        use pathos_live::settled::Saves;
+
+        let scratch = Scratch::new("slide-filter");
+        let (mut controller, say) = listed(&scratch);
+        let gain = shown_gain(&controller);
+        for typed in "GA".chars() {
+            controller.filter(Some(typed));
+        }
+        assert_eq!(shown(&controller), [(3, 1.0)]);
+        controller.filter(Some('x'));
+        assert_eq!(shown(&controller), []);
+
+        let failed = Saves::Failed("the plugin has no state".to_owned());
+        assert!(!controller.hear_live(say(Said::Saves(failed)), NOW));
+        let fixed = Fixed::CannotSave("the plugin has no state".to_owned());
+        assert_eq!(controller.editable(0), Err(fixed));
+        assert!(!controller.begin_slide(&gain, 10.0));
+
+        let old = LiveNews {
+            run: 99,
+            ..say(Said::Parameters(Err("old".to_owned())))
+        };
+        assert!(!controller.hear_live(old, NOW));
+        let failed = say(Said::Parameters(Err("it hung".to_owned())));
+        assert!(!controller.hear_live(failed, NOW));
+        assert_eq!(controller.parameters(), Some(Err("it hung".to_owned())));
     }
 
     /// Track 0's plugin of a saved project, ready and with comparable saves,

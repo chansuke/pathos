@@ -111,6 +111,56 @@ impl Drag {
     }
 }
 
+/// The width of the slider of a plugin's parameter in its panel. A drag
+/// across it moves the value from the smallest to the largest (ADR 41).
+pub const SLIDER_WIDTH: f32 = 120.0;
+
+/// A drag of the slider of a live plugin's parameter, which the plugin hears
+/// while it moves and the project gets as one edit when it is let go, as
+/// for a volume (ADR 41).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Slide {
+    pub track: u64,
+    pub id: u32,
+    x: f32,
+    from: f64,
+    min: f64,
+    max: f64,
+}
+
+impl Slide {
+    /// A drag from `x` of parameter `id` of `track`'s plugin, whose value is
+    /// `from`, in the range from `min` to `max`, if both are finite.
+    pub fn new(track: u64, id: u32, x: f32, from: f64, (min, max): (f64, f64)) -> Option<Self> {
+        let valid = [min, max, from].iter().all(|it| it.is_finite()) && min <= max;
+        valid.then(|| Self {
+            track,
+            id,
+            x,
+            from: from.clamp(min, max),
+            min,
+            max,
+        })
+    }
+
+    /// The value once the pointer is at `x`, in the range.
+    pub fn value_at(&self, x: f32) -> f64 {
+        let moved = f64::from(x - self.x) / f64::from(SLIDER_WIDTH);
+        (self.from + moved * (self.max - self.min)).clamp(self.min, self.max)
+    }
+}
+
+/// Where `value` is on a slider from `min` to `max`, from 0 at its left to
+/// 1 at its right.
+pub fn slider_fraction(value: f64, (min, max): (f64, f64)) -> f32 {
+    let fraction = (value - min) / (max - min);
+    if fraction.is_finite() {
+        fraction.clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    }
+}
+
 #[derive(Debug)]
 pub struct Editor {
     document: Document,
@@ -1141,5 +1191,41 @@ mod tests {
         );
         assert_eq!(editor.history().present().clips().len(), 2);
         assert_eq!(editor.selected(), None);
+    }
+
+    /// A drag across the slider moves a value through its whole range, from
+    /// where it was, and stays in the range. A range or a value that is not
+    /// finite, or a range that is reversed, cannot be dragged.
+    #[test]
+    fn a_slider_moves_a_value_by_its_range_per_width() {
+        let slide = Slide::new(2, 7, 100.0, 0.25, (-1.0, 3.0)).unwrap();
+        assert_eq!((slide.track, slide.id), (2, 7));
+        assert_eq!(slide.value_at(100.0), 0.25);
+        assert_eq!(slide.value_at(100.0 + SLIDER_WIDTH / 4.0), 1.25);
+        assert_eq!(slide.value_at(100.0 - SLIDER_WIDTH / 8.0), -0.25);
+        assert_eq!(slide.value_at(100.0 + SLIDER_WIDTH), 3.0);
+        assert_eq!(slide.value_at(100.0 - SLIDER_WIDTH), -1.0);
+        let outside = Slide::new(0, 1, 0.0, 9.0, (0.0, 1.0)).unwrap();
+        assert_eq!(outside.value_at(0.0), 1.0);
+        let fixed = Slide::new(0, 1, 0.0, 0.5, (0.5, 0.5)).unwrap();
+        assert_eq!(fixed.value_at(9.0), 0.5);
+        for (from, range) in [
+            (0.0, (1.0, 0.0)),
+            (f64::NAN, (0.0, 1.0)),
+            (0.0, (f64::NAN, 1.0)),
+            (0.0, (0.0, f64::INFINITY)),
+            (0.0, (f64::NEG_INFINITY, 0.0)),
+        ] {
+            assert_eq!(Slide::new(0, 1, 0.0, from, range), None, "{from} {range:?}");
+        }
+    }
+
+    #[test]
+    fn a_slider_shows_where_its_value_is() {
+        assert_eq!(slider_fraction(0.25, (-1.0, 3.0)), 0.3125);
+        assert_eq!(slider_fraction(-2.0, (-1.0, 3.0)), 0.0);
+        assert_eq!(slider_fraction(4.0, (-1.0, 3.0)), 1.0);
+        assert_eq!(slider_fraction(1.0, (1.0, 1.0)), 0.0);
+        assert_eq!(slider_fraction(f64::NAN, (0.0, 1.0)), 0.0);
     }
 }

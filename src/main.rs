@@ -1038,6 +1038,11 @@ impl Render for Pathos {
                     Action::Rewind => this.rewind(cx),
                     Action::ToggleLoop => this.toggle_loop(cx),
                     Action::ToggleMetronome => this.toggle_metronome(cx),
+                    Action::CancelSlide => {
+                        // Taking a value back can start the plugin again.
+                        this.controller.cancel_slide();
+                        this.changed(false, cx);
+                    }
                     Action::ClosePanel => {
                         this.controller.close_panel();
                         cx.notify();
@@ -1069,7 +1074,11 @@ impl Render for Pathos {
             )
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
                 let (x, y) = (f32::from(event.position.x), f32::from(event.position.y));
-                if this.controller.editor.pending().is_some() {
+                if this.controller.sliding() {
+                    if this.controller.slide_to(x) {
+                        this.changed(false, cx);
+                    }
+                } else if this.controller.editor.pending().is_some() {
                     this.handle(Input::Move { x, y }, cx);
                 } else {
                     this.controller.editor.handle(Input::Move { x, y });
@@ -1078,6 +1087,11 @@ impl Render for Pathos {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseUpEvent, _, cx| {
+                    if this.controller.sliding() {
+                        let changed = this.controller.end_slide();
+                        this.changed(changed, cx);
+                        return;
+                    }
                     let (x, y) = (f32::from(event.position.x), f32::from(event.position.y));
                     this.handle(Input::Up { x, y }, cx);
                 }),

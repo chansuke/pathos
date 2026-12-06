@@ -2,15 +2,19 @@
 //! a click on its buttons that search, load and freeze, never because it
 //! opens.
 
+use std::ops::Range;
+
 use gpui::{
     Context, Div, FontWeight, MouseButton, MouseDownEvent, ScrollWheelEvent, SharedString,
-    Stateful, div, prelude::*, px, rgb, rgba,
+    Stateful, div, prelude::*, px, rgb, rgba, uniform_list,
 };
-use pathos_live::session::{Status, Unkept};
+use pathos_live::session::{Fixed, Status, Unkept};
 use pathos_playback::live::Format;
+use pathos_plugins::live::Parameter;
 
 use crate::Pathos;
 use crate::controller::{Choice, Controller, PluginPanel};
+use crate::editor::{SLIDER_WIDTH, Slide, slider_fraction};
 use crate::layout::Rect;
 use crate::theme::{
     ACCENT, BACKGROUND, CONTROL, CONTROL_BORDER, GRID, MONO, MUTED, PANEL, SOFT_TEXT, SUBTLE_TEXT,
@@ -87,6 +91,14 @@ pub fn plugin_panel(
         "Type to filter the list".to_owned()
     } else {
         format!("Filter: {}", panel.filter)
+    };
+    // A plugin that the user loaded lists its parameters in place of the
+    // instruments.
+    let loaded = plugin.is_some() && controller.live_status(track).0 != Status::Off;
+    let list = if loaded {
+        parameters(controller, track, !panel.filter.is_empty(), cx).into_any_element()
+    } else {
+        list.into_any_element()
     };
     div()
         .absolute()
@@ -193,6 +205,141 @@ fn live(
                 .map(|error| line(error).text_color(rgb(MUTED))),
         )
         .children(notes.into_iter().flatten().map(line))
+}
+
+/// The height of a row of the list of parameters.
+const PARAMETER_ROW: f32 = 22.0;
+
+/// The parameters of the live plugin of `track`, which pass the filter if
+/// it is `filtered`, with a slider for each that the user can drag. Only the
+/// rows that are shown are drawn, since a plugin can have thousands.
+fn parameters(
+    controller: &Controller,
+    track: u64,
+    filtered: bool,
+    cx: &mut Context<Pathos>,
+) -> Div {
+    let column = div().flex_1().min_h(px(0.0)).flex().flex_col().gap_1();
+    let fixed = match controller.editable(track) {
+        Ok(()) => None,
+        Err(Fixed::NotLive) => Some("Its parameters can be changed while it plays.".to_owned()),
+        Err(Fixed::CannotSave(reason)) => Some(format!(
+            "This plugin cannot save its settings ({reason}), so its parameters cannot be \
+             changed here. Changes in the plugin are lost when it is unloaded."
+        )),
+    };
+    let column = column.children(fixed.map(line));
+    let listed = match controller.parameters() {
+        None => return column.child(line("Its parameters are listed once it plays.")),
+        Some(Err(reason)) => {
+            return column.child(line(format!("Its parameters cannot be listed: {reason}")));
+        }
+        Some(Ok(listed)) => listed,
+    };
+    if listed.is_empty() {
+        let empty = if filtered {
+            "No parameter has this text in its name."
+        } else {
+            "This plugin has no parameters."
+        };
+        return column.child(line(empty));
+    }
+    let rows = uniform_list(
+        "parameters",
+        listed.len(),
+        cx.processor(|this: &mut Pathos, range: Range<usize>, _, cx| {
+            let track = this.controller.panel().map_or(0, |panel| panel.track);
+            let editable = this.controller.editable(track).is_ok();
+            let listed = this.controller.parameters().and_then(Result::ok);
+            let shown = listed.unwrap_or_default().into_iter().skip(range.start);
+            let shown = shown.take(range.len());
+            shown
+                .map(|parameter| parameter_row(parameter, editable, cx))
+                .collect::<Vec<_>>()
+        }),
+    )
+    .flex_1()
+    .min_h(px(0.0))
+    .p_1()
+    .rounded(px(4.0))
+    .bg(rgb(BACKGROUND));
+    column
+        .child(line(
+            "Drag a value to hear it; letting go keeps it as one step of undo, and Esc takes \
+             it back.",
+        ))
+        .child(rows)
+}
+
+/// A parameter with its name, its value and a slider, which a drag moves if
+/// the plugin can be `editable` and lets a host set the parameter.
+fn parameter_row(parameter: Parameter, editable: bool, cx: &mut Context<Pathos>) -> Div {
+    let range = (parameter.min, parameter.max);
+    let fraction = slider_fraction(parameter.value, range);
+    let slides = editable
+        && !parameter.read_only
+        && Slide::new(0, parameter.id, 0.0, parameter.value, range).is_some();
+    let fill = if slides { ACCENT } else { MUTED };
+    let mut slider = div()
+        .id(("slider", parameter.id))
+        .flex_none()
+        .w(px(SLIDER_WIDTH))
+        .h(px(10.0))
+        .rounded(px(5.0))
+        .border_1()
+        .border_color(rgb(CONTROL_BORDER))
+        .bg(rgb(CONTROL))
+        .child(
+            div()
+                .h_full()
+                .w(px(SLIDER_WIDTH * fraction))
+                .rounded(px(5.0))
+                .bg(rgb(fill)),
+        );
+    let value = if parameter.read_only {
+        format!("{:.3} (read-only)", parameter.value)
+    } else {
+        format!("{:.3}", parameter.value)
+    };
+    let name = parameter.name.clone();
+    if slides {
+        slider = slider.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                let x = f32::from(event.position.x);
+                if this.controller.begin_slide(&parameter, x) {
+                    cx.notify();
+                }
+            }),
+        );
+    }
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_2()
+        .h(px(PARAMETER_ROW))
+        .px_1()
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .truncate()
+                .text_sm()
+                .child(name),
+        )
+        .child(
+            div()
+                .flex_none()
+                .w(px(96.0))
+                .truncate()
+                .font_family(MONO)
+                .text_size(px(11.0))
+                .text_color(rgb(SUBTLE_TEXT))
+                .child(value),
+        )
+        .child(slider)
 }
 
 /// What can be done now, with the reason if the track cannot be frozen.

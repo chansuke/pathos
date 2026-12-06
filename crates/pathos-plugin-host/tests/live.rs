@@ -29,7 +29,7 @@ use pathos_plugins::live::{LiveNews, LiveRun, LiveStart, NO_FOLDER, Said};
 use pathos_test_plugin::ports::NO_STATE;
 use pathos_test_plugin::{
     FAULT, FAULT_CRASH, FAULT_HANG, GAIN, GESTURE, GESTURE_CLEAN, GESTURE_GAIN, GESTURE_MARK, HANG,
-    HANG_IN_ACTIVATION, ID, LATENCY, STATE_COUNTS, sample,
+    HANG_IN_ACTIVATION, ID, LATENCY, PROCESS_CALLS, STATE_COUNTS, sample,
 };
 
 use crate::watched::Watched;
@@ -173,6 +173,7 @@ fn describe(said: &Said) -> String {
             format!("capture {ask} on {number}: {state:?}")
         }
         Said::NotCaptured { ask, reason } => format!("capture {ask} failed: {reason}"),
+        Said::Parameters(listed) => format!("parameters: {listed:?}"),
     }
 }
 
@@ -366,6 +367,36 @@ fn a_run_takes_new_values_while_it_plays() {
     assert_eq!(why, "the plugin has no parameter 999");
     ended(&news);
     drop((run, playback));
+    live.close();
+}
+
+/// The value of parameter `id` in the list of `run`'s plugin, which the run
+/// is asked for, and whether the plugin lets a host set it.
+fn listed(live: &LiveRun, news: &Receiver<LiveNews>, run: u64, id: u32) -> (f64, bool) {
+    live.parameters();
+    let said = said(news, run);
+    let Said::Parameters(Ok(parameters)) = &said else {
+        panic!("not a list: {}", describe(&said));
+    };
+    let parameter = parameters.iter().find(|it| it.id == id).unwrap();
+    (parameter.value, parameter.read_only)
+}
+
+/// A run lists the parameters of its plugin on its thread, with the values
+/// that the plugin has then and whether a host may set each.
+#[test]
+fn a_run_lists_the_parameters_of_its_plugin() {
+    let mut live = Live::new("list");
+    let (run, news) = live.start(None, &[(GAIN, 0.75)]);
+    let (playback, _) = ready(&news, 1);
+    assert_eq!(listed(&run, &news, 1, GAIN), (0.75, false));
+    assert!(listed(&run, &news, 1, PROCESS_CALLS).1, "it is read-only");
+    run.set(2, vec![(GAIN, 0.25)]);
+    done(&news, 1, 2);
+    assert_eq!(listed(&run, &news, 1, GAIN), (0.25, false));
+    drop(run);
+    ended(&news);
+    drop(playback);
     live.close();
 }
 

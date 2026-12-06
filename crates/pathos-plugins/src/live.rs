@@ -19,7 +19,7 @@ use pathos_folder::load_state;
 use pathos_live::settled::{Saves, Settled};
 use pathos_live::voice::Voice;
 use pathos_plugin_ipc::app::{CHECK_EVERY, Host, HostError, HostProgram, Playback, Status};
-pub use pathos_plugin_ipc::message::Change;
+pub use pathos_plugin_ipc::message::{Change, Parameter};
 use pathos_plugin_ipc::wait::{Cancel, Deadline, Sleeper, Waker, pipe};
 
 use crate::freeze::{self, FreezeError, Step};
@@ -32,6 +32,9 @@ const VALUES: Duration = Duration::from_secs(10);
 
 /// How long a plugin that plays may take to save its state.
 const SAVE: Duration = Duration::from_secs(10);
+
+/// How long a plugin that plays may take to list its parameters.
+const LIST: Duration = Duration::from_secs(10);
 
 /// Why a capture stores nothing in a project that was never saved.
 pub const NO_FOLDER: &str = "Save the project to keep these settings";
@@ -47,6 +50,8 @@ enum Order {
         compare: bool,
         folder: Option<AssetFolder>,
     },
+    /// See [`LiveRun::parameters`].
+    Parameters,
 }
 
 /// What a run of a track's plugin starts with.
@@ -106,6 +111,10 @@ pub enum Said {
     },
     /// Capture `ask` stored nothing, for this reason.
     NotCaptured { ask: u64, reason: String },
+    /// The parameters of the plugin, with the values that it had after the
+    /// groups of values sent before the request, or why it could not list
+    /// them.
+    Parameters(Result<Vec<Parameter>, String>),
 }
 
 /// The thread of a run. Dropping it cancels every wait for the host, which
@@ -142,6 +151,12 @@ impl LiveRun {
             compare,
             folder,
         });
+    }
+
+    /// Lists the plugin's parameters after the values sent before. The run
+    /// says [`Said::Parameters`].
+    pub fn parameters(&self) {
+        self.send(Order::Parameters);
     }
 
     fn send(&self, order: Order) {
@@ -278,6 +293,10 @@ fn watch(
                         Ok(state) => Said::Captured { ask, number, state },
                         Err(reason) => Said::NotCaptured { ask, reason },
                     });
+                }
+                Order::Parameters => {
+                    let listed = host.parameters(Deadline::after(LIST));
+                    say(Said::Parameters(listed.map_err(|error| error.to_string())));
                 }
             }
         }

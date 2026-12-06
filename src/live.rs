@@ -16,11 +16,11 @@ use pathos_assets::AssetFolder;
 use pathos_core::{Command, Project};
 use pathos_live::gesture::Change;
 use pathos_live::session::{
-    Captured, Changed, Click, News, NotLoaded, Offer, Plan, Session, Status, Unkept, What,
+    Captured, Changed, Click, Fixed, News, NotLoaded, Offer, Plan, Session, Status, Unkept, What,
 };
 use pathos_live::voice::{Sync, Voice};
 use pathos_playback::live::{Format, LiveEnds, LiveReport, LiveState};
-use pathos_plugins::live::{Change as HostChange, LiveNews, LiveRun, LiveStart, Said};
+use pathos_plugins::live::{Change as HostChange, LiveNews, LiveRun, LiveStart, Parameter, Said};
 
 /// How long a track says `LATE` after a block of its plugin was late.
 pub const LATE_SHOWN: Duration = Duration::from_secs(2);
@@ -42,6 +42,12 @@ struct Run {
     /// grew.
     late: u64,
     late_at: Option<Duration>,
+    /// The parameters of its plugin as it last listed them, or why it could
+    /// not, whether a list was asked for and not answered, and whether the
+    /// run said something since the last list was asked for.
+    listed: Option<Result<Vec<Parameter>, String>>,
+    listing: bool,
+    stale: bool,
 }
 
 /// A click that waits for its turn, and the blocks that its run gets.
@@ -193,26 +199,65 @@ impl Live {
         folder: Option<&AssetFolder>,
     ) {
         for plan in self.session.sync(voice_of) {
-            let Plan::Voice {
-                track,
-                number,
-                voice,
-                how,
-                ..
-            } = plan
-            else {
-                self.carry_out(plan, folder, None);
-                continue;
-            };
-            let Some(run) = self.runs.get(&track) else {
-                continue;
-            };
-            if let (Sync::Change(values), Some(thread)) = (how, &run.thread) {
-                thread.set(number, values);
-                continue;
-            }
-            self.restart(track, voice, folder);
+            self.carry_out(plan, folder, None);
         }
+    }
+
+    /// Whether the user can drag a value of `track`'s plugin, or why not.
+    pub fn editable(&self, track: u64) -> Result<(), Fixed> {
+        self.session.editable(track)
+    }
+
+    /// Sends `value` of parameter `id`, which the user drags, to `track`'s
+    /// plugin, unless its value before has not reached it: then the newest
+    /// one goes once it has.
+    pub fn preview(&mut self, track: u64, id: u32, value: f64, folder: Option<&AssetFolder>) {
+        if let Some(plan) = self.session.preview(track, id, value) {
+            self.carry_out(plan, folder, None);
+        }
+    }
+
+    /// The edit that keeps `value` of parameter `id`, where the user let go
+    /// of a drag on `track`, unless `project`, the project's voice of the
+    /// track, has it. The sync after it sends the value to the plugin if it
+    /// lacks it.
+    pub fn commit(
+        &mut self,
+        track: u64,
+        (id, value): (u32, f64),
+        project: Option<&Voice>,
+    ) -> Option<Command> {
+        self.session.commit(track, id, value, project)
+    }
+
+    /// Ends the drag on `track`, so that the next sync takes its plugin back
+    /// to the project's voice.
+    pub fn cancel(&mut self, track: u64) {
+        self.session.cancel(track);
+    }
+
+    /// The parameters of `track`'s plugin as it last listed them, or why it
+    /// could not.
+    pub fn parameters(&self, track: u64) -> Option<&Result<Vec<Parameter>, String>> {
+        self.runs.get(&track)?.listed.as_ref()
+    }
+
+    /// Asks `track`'s plugin for its parameters, if it plays and has said
+    /// something since it last listed them, and no list is asked for.
+    pub fn list(&mut self, track: u64) {
+        let live = self.status(track) == Status::Live;
+        let Some(run) = self.runs.get_mut(&track).filter(|_| live) else {
+            return;
+        };
+        let Some(thread) = &run.thread else {
+            return;
+        };
+        if run.listing || (run.listed.is_some() && !run.stale) {
+            return;
+        }
+        thread.parameters();
+        run.listing = true;
+        run.stale = false;
     }
 
     /// Forgets the live states of the tracks after the first `count`.
@@ -343,6 +388,27 @@ impl Live {
             run,
             said,
         } = news;
+        let current = self.runs.get_mut(&track);
+        let current = current.filter(|it| (it.document, it.run) == (document, run));
+        if let Some(current) = current {
+            match said {
+                Said::Parameters(listed) => {
+                    current.listed = Some(listed);
+                    current.listing = false;
+                    return false;
+                }
+                // What may have changed a value: not the start of a gesture
+                // or a value inside it, which its end follows.
+                Said::Done { .. }
+                | Said::Restarted { .. }
+                | Said::Captured { .. }
+                | Said::Changed {
+                    change: HostChange::End { .. } | HostChange::Other,
+                    ..
+                } => current.stale = true,
+                _ => {}
+            }
+        }
         match said {
             Said::Ready { playback, latency } => {
                 let end = |format, report| LiveState::new(Box::new(playback), format, report);
@@ -356,7 +422,14 @@ impl Live {
                 }
                 current
             }
-            Said::Done { number } => self.heard(document, track, run, What::Done { number }, now),
+            Said::Done { number } => {
+                let current = self.heard(document, track, run, What::Done { number }, now);
+                // The newest value of a drag, which waited for this one.
+                if current && let Some(plan) = self.session.catch_up(track) {
+                    self.carry_out(plan, folder, None);
+                }
+                current
+            }
             Said::Changed { number, change } => {
                 let changed = Changed {
                     document,
@@ -403,6 +476,8 @@ impl Live {
                 self.heard(document, track, run, what, now);
                 false
             }
+            // A list of an old run.
+            Said::Parameters(_) => false,
         }
     }
 
@@ -596,6 +671,9 @@ impl Live {
                         thread: None,
                         late: 0,
                         late_at: None,
+                        listed: None,
+                        listing: false,
+                        stale: false,
                     },
                 );
                 self.starts.push(LiveStart {
@@ -624,8 +702,25 @@ impl Live {
                     self.asked.insert(ask, path);
                 }
             }
-            // A new voice is a new run: see `sync`.
-            Plan::Voice { .. } => {}
+            // A run whose thread runs gets a change of values only. Until a
+            // host can load a state, a run that needs more, or has no thread
+            // yet, starts again with the new voice.
+            Plan::Voice {
+                track,
+                number,
+                voice,
+                how,
+                ..
+            } => {
+                let Some(run) = self.runs.get(&track) else {
+                    return;
+                };
+                if let (Sync::Change(values), Some(thread)) = (how, &run.thread) {
+                    thread.set(number, values);
+                    return;
+                }
+                self.restart(track, voice, folder);
+            }
         }
     }
 
