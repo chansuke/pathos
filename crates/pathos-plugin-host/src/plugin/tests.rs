@@ -14,10 +14,14 @@ use pathos_plugin_ipc::memory::SharedRing;
 use pathos_plugin_ipc::ring::{Before, Receiver, Sender, Sent, Taken};
 use pathos_plugin_ipc::values::SLOTS;
 use pathos_plugin_ipc::wait::{Deadline, pipe};
-use pathos_test_plugin::ports::{INPUTS, MOST_CHANNELS, MOST_PORTS, OUTPUTS, SURROUND, layout};
+use pathos_test_plugin::ports::{
+    INPUTS, MOST_CHANNELS, MOST_PORTS, NO_STATE, OUTPUTS, SURROUND, layout,
+};
 use pathos_test_plugin::{
-    ACTIVE_FLUSHES, DEFAULT_GAIN, FAULT, FAULT_FAILED, FAULT_LATE, GAIN, ID, PORTS, PORTS_NOW,
-    PROCESS_CALLS, sample,
+    ACTIVE_FLUSHES, DEFAULT_GAIN, FAULT, FAULT_FAILED, FAULT_LATE, FLOOD, GAIN, GESTURE,
+    GESTURE_CLEAN, GESTURE_FLOOD, GESTURE_GAIN, GESTURE_IGNORED, GESTURE_INVALID, GESTURE_MARK,
+    GESTURE_NO_VALUE, GESTURE_NOT_RECORDED, GESTURE_RESCAN_TEXT, GESTURE_RESCAN_VALUES, ID, PORTS,
+    PORTS_NOW, PROCESS_CALLS, sample,
 };
 
 use super::*;
@@ -62,6 +66,7 @@ fn activate(id: &str, mode: Mode) -> Test {
     thread::spawn(move || while done.sleep().is_ok_and(|open| open) && sends.send(()).is_ok() {});
     let (ring, file) = SharedRing::create().unwrap();
     let (values, receiver) = values::channel();
+    let (outputs, taken) = output::channel();
     let exchange = Exchange {
         receiver: Receiver::new(SharedRing::map(&file).unwrap(), MAX),
         sleeper,
@@ -69,6 +74,7 @@ fn activate(id: &str, mode: Mode) -> Test {
         keys: 0,
         time: 0,
         values: Values::new(receiver),
+        outputs,
     };
     let activation = Activation {
         rate: RATE,
@@ -76,7 +82,9 @@ fn activate(id: &str, mode: Mode) -> Test {
         mode,
     };
     allocations::start_again();
-    plugin.activate(activation, exchange, values).unwrap();
+    plugin
+        .activate(activation, exchange, (values, taken))
+        .unwrap();
     Test {
         plugin: Some(plugin),
         sender: Sender::new(ring),
@@ -293,6 +301,114 @@ fn an_active_plugin_gets_no_value_of_a_group_that_is_refused() {
     assert!(!test.plugin().waits());
     assert_eq!(test.value(GAIN), DEFAULT_GAIN);
     assert_eq!(test.value(ACTIVE_FLUSHES), 0.0);
+}
+
+/// A block in which the plugin reports `gesture`, one of the `GESTURE_`
+/// values, and what the main thread then tells the app.
+fn report(test: &mut Test, gesture: f64) -> Vec<Reply> {
+    let event = EventKind::Parameter {
+        id: GESTURE,
+        value: gesture,
+    };
+    assert_eq!(test.process(Some(event), MAX).0, Taken::Sound);
+    test.serve().unwrap()
+}
+
+fn changed(changes: &[Change]) -> Vec<Reply> {
+    changes.iter().copied().map(Reply::Changed).collect()
+}
+
+/// The start of a gesture on the gain, its value and its end.
+fn clean() -> Vec<Reply> {
+    changed(&[
+        Change::Begin(GAIN),
+        Change::Value {
+            id: GAIN,
+            value: GESTURE_GAIN,
+        },
+        Change::End {
+            id: GAIN,
+            value: GESTURE_GAIN,
+        },
+    ])
+}
+
+/// The audio thread copies a gesture in a block without allocating, and the
+/// main thread tells it with the value that it reads at the end. A gesture
+/// without a value gets that value too.
+#[test]
+fn a_gesture_in_a_block_is_told_in_order() {
+    let mut test = activate(ID, Mode::Playback);
+    assert_eq!(report(&mut test, GESTURE_CLEAN), clean());
+    assert_eq!(allocations::count(), 0);
+    let end = Change::End {
+        id: GAIN,
+        value: GESTURE_GAIN,
+    };
+    let without_value = changed(&[Change::Begin(GAIN), end]);
+    assert_eq!(report(&mut test, GESTURE_NO_VALUE), without_value);
+}
+
+/// A plugin that gets no block reports in a flush, which is told before the
+/// answer to the values of the flush.
+#[test]
+fn an_idle_plugin_tells_its_gesture_from_a_flush() {
+    let mut test = activate(ID, Mode::Playback);
+    test.set(&[(GESTURE, GESTURE_CLEAN)]).unwrap();
+    assert_eq!(test.value(ACTIVE_FLUSHES), 1.0);
+    assert_eq!(test.serve().unwrap(), clean());
+    assert_eq!(allocations::count(), 0);
+}
+
+/// A value that may not be recorded or is not valid is another change. A
+/// meter's value and a value for one key are not told at all.
+#[test]
+fn only_values_that_a_project_may_keep_are_told_as_values() {
+    let mut test = activate(ID, Mode::Playback);
+    assert_eq!(
+        report(&mut test, GESTURE_NOT_RECORDED),
+        changed(&[Change::Other])
+    );
+    assert_eq!(report(&mut test, GESTURE_IGNORED), []);
+    let invalid = changed(&[Change::Other; 3]);
+    assert_eq!(report(&mut test, GESTURE_INVALID), invalid);
+    assert_eq!(allocations::count(), 0);
+}
+
+/// More outputs than fit are lost without an allocation, and the loss is
+/// told although each was a meter's. The next gesture is told whole.
+#[test]
+fn a_flood_of_outputs_is_told_as_a_change_and_the_next_gesture_works() {
+    const { assert!(FLOOD > SLOTS) };
+    let mut test = activate(ID, Mode::Playback);
+    assert_eq!(report(&mut test, GESTURE_FLOOD), changed(&[Change::Other]));
+    assert_eq!(allocations::count(), 0);
+    assert_eq!(report(&mut test, GESTURE_CLEAN), clean());
+}
+
+/// A mark of the state and a rescan of the values are changes; a rescan of
+/// the texts changes only the parameters' list.
+#[test]
+fn a_mark_and_a_rescan_of_values_are_changes() {
+    let mut test = activate(ID, Mode::Playback);
+    assert_eq!(report(&mut test, GESTURE_MARK), changed(&[Change::Other]));
+    let values = [Reply::ParametersChanged, Reply::Changed(Change::Other)];
+    assert_eq!(report(&mut test, GESTURE_RESCAN_VALUES), values);
+    assert_eq!(
+        report(&mut test, GESTURE_RESCAN_TEXT),
+        [Reply::ParametersChanged]
+    );
+}
+
+/// A project may keep no value of a plugin without the state extension, so
+/// each of its changes is told as another change.
+#[test]
+fn every_change_of_a_plugin_without_state_is_another_change() {
+    let mut test = activate(NO_STATE, Mode::Playback);
+    assert_eq!(
+        report(&mut test, GESTURE_CLEAN),
+        changed(&[Change::Other; 3])
+    );
 }
 
 fn on() -> Option<EventKind> {

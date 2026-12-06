@@ -25,8 +25,8 @@ use pathos_plugin_ipc::memory::SharedRing;
 use pathos_plugin_ipc::message::{Reply, Request};
 use pathos_plugin_ipc::process::{HostEnds, end_now, inherit};
 use pathos_plugin_ipc::ring::Receiver;
-use pathos_plugin_ipc::values;
 use pathos_plugin_ipc::wait::{Deadline, Sleeper, Waker};
+use pathos_plugin_ipc::{output, values};
 
 use crate::audio::{Exchange, Values};
 use crate::callbacks::Asked;
@@ -115,6 +115,9 @@ impl Host {
         self.send(&Reply::Ready);
         loop {
             if let Some(answer) = self.plugin.as_mut().and_then(Plugin::answer) {
+                // The outputs from before the plugin had the values come
+                // first, so the app knows which settings they were made on.
+                self.report();
                 self.send(&answer.map_or_else(|reason| failed(&reason), |()| Reply::Done));
             }
             // While the audio thread has not answered a group of values, the
@@ -161,6 +164,13 @@ impl Host {
         }
     }
 
+    fn report(&mut self) {
+        if let Some(plugin) = &mut self.plugin {
+            let control = &mut self.control;
+            plugin.report(&mut |news| send(control, &news));
+        }
+    }
+
     fn send(&mut self, reply: &Reply) {
         send(&mut self.control, reply);
     }
@@ -195,6 +205,7 @@ impl Host {
             Request::Activate(activation) => {
                 let ends = self.ends.take().ok_or("the plugin was activated before")?;
                 let (sender, receiver) = values::channel();
+                let (outputs, taken) = output::channel();
                 let exchange = Exchange {
                     receiver: Receiver::new(ends.ring, activation.max_frames as usize),
                     sleeper: ends.sleeper,
@@ -202,9 +213,10 @@ impl Host {
                     keys: 0,
                     time: 0,
                     values: Values::new(receiver),
+                    outputs,
                 };
                 plugin
-                    .activate(activation, exchange, sender)
+                    .activate(activation, exchange, (sender, taken))
                     .map(Reply::Latency)
             }
             Request::SaveState => plugin.save_state().map(Reply::State),

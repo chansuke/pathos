@@ -10,12 +10,15 @@ use clack_extensions::params::PluginParams;
 use clack_host::events::event_types::{
     MidiEvent, NoteOffEvent, NoteOnEvent, ParamValueEvent, TransportEvent, TransportFlags,
 };
-use clack_host::events::{EventFlags, Match};
+use clack_host::events::io::{OutputEventBuffer, TryPushError};
+use clack_host::events::spaces::CoreEventSpace;
+use clack_host::events::{Event as _, EventFlags, Match, UnknownEvent};
 use clack_host::prelude::*;
 use clack_host::utils::{BeatTime, SecondsTime};
 use pathos_plugin_ipc::block::{Event, EventKind, Transport};
 use pathos_plugin_ipc::memory::SharedRing;
 use pathos_plugin_ipc::message::MAX_ITEMS;
+use pathos_plugin_ipc::output::{self, Output};
 use pathos_plugin_ipc::process::end_now;
 use pathos_plugin_ipc::ring::{Before, MAX_EVENTS, Receiver};
 use pathos_plugin_ipc::values::{self, Answer, Item};
@@ -44,6 +47,59 @@ pub struct Exchange {
     /// The frames since the plugin was last reset.
     pub time: u64,
     pub values: Values,
+    /// Where the plugin's outputs about its parameters go.
+    pub outputs: output::Sender,
+}
+
+/// The output events of a call of the plugin. Those about a parameter for
+/// every note go to the main thread, and the others are dropped. One that
+/// does not fit is refused, as CLAP lets a host do. It never allocates.
+struct Outputs<'a> {
+    sender: &'a mut output::Sender,
+    /// Whether one was written or lost, so that the main thread is woken.
+    any: bool,
+}
+
+impl<'a> Outputs<'a> {
+    fn new(sender: &'a mut output::Sender) -> Self {
+        Self { sender, any: false }
+    }
+
+    /// Wakes the main thread if it has something to tell.
+    fn wake(self, asked: &Asked) {
+        if self.any {
+            asked.wake_main();
+        }
+    }
+}
+
+impl OutputEventBuffer for Outputs<'_> {
+    fn try_push(&mut self, event: &UnknownEvent) -> Result<(), TryPushError> {
+        let Some(output) = output_of(event) else {
+            return Ok(());
+        };
+        self.any = true;
+        if self.sender.push(output) {
+            Ok(())
+        } else {
+            Err(TryPushError::new())
+        }
+    }
+}
+
+/// What the main thread may need of an event: the start and the end of a
+/// gesture, and a value for every note and channel. It reads no parameter.
+fn output_of(event: &UnknownEvent) -> Option<Output> {
+    Some(match event.as_core_event()? {
+        CoreEventSpace::ParamGestureBegin(begin) => Output::Begin(begin.param_id()?.get()),
+        CoreEventSpace::ParamGestureEnd(end) => Output::End(end.param_id()?.get()),
+        CoreEventSpace::ParamValue(value) if value.pckn().matches_all() => Output::Value {
+            id: value.param_id()?.get(),
+            value: value.value(),
+            record: !value.header().flags().contains(EventFlags::DONT_RECORD),
+        },
+        _ => return None,
+    })
 }
 
 /// The group of values that the main thread sends, as far as it has come. It
@@ -191,23 +247,27 @@ fn run(
                         values: exchange.values.ready().unwrap_or_default(),
                         start: 0,
                     };
+                    let mut outputs = Outputs::new(&mut exchange.outputs);
                     let processed = process(
                         &mut processor,
                         buffers,
                         form.dialect,
                         &mut exchange.keys,
-                        (call, block.frames()),
-                        exchange.time,
+                        (call, block.frames(), exchange.time),
+                        &mut outputs,
                         asked,
                     );
                     exchange.time += block.frames() as u64;
                     block.finish(buffers.ports.main().filter(|_| processed));
                     exchange.done.wake();
+                    outputs.wake(asked);
                     let answer = if processed {
                         Answer::Used
                     } else {
                         Answer::Failed
                     };
+                    // After the outputs of the block, so that the main thread
+                    // tells them before the answer.
                     exchange.values.answer(answer, asked);
                 }
                 Ok(None) => break,
@@ -230,12 +290,13 @@ fn run(
         if (take(&asked.flush) | values.is_some())
             && let Some(params) = form.params
         {
-            let mut output = OutputEvents::void();
+            let mut outputs = Outputs::new(&mut exchange.outputs);
             params.flush_active(
                 &mut processor.plugin_handle(),
                 &InputEvents::from_buffer(&values.unwrap_or_default()),
-                &mut output,
+                &mut OutputEvents::from_buffer(&mut outputs),
             );
+            outputs.wake(asked);
         }
         exchange.values.answer(Answer::Used, asked);
         // The pipe is emptied before the next look for blocks, as
@@ -299,8 +360,8 @@ fn process(
     buffers: &mut Buffers,
     dialect: NoteDialect,
     keys: &mut u128,
-    (call, frames): (Call<'_>, usize),
-    time: u64,
+    (call, frames, time): (Call<'_>, usize, u64),
+    told: &mut Outputs<'_>,
     asked: &Asked,
 ) -> bool {
     let Ok(processor) = processor.as_started_mut() else {
@@ -330,7 +391,7 @@ fn process(
             &inputs,
             &mut outputs,
             &InputEvents::from_buffer(&events),
-            &mut OutputEvents::void(),
+            &mut OutputEvents::from_buffer(told),
             Some(time + call.start as u64),
             song.as_ref(),
         );

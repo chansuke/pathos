@@ -40,7 +40,9 @@ pub struct Asked {
     pub flush: AtomicBool,
     /// Whether its audio ports changed since the host began to read them.
     pub ports_changed: AtomicBool,
+    /// Whether it rescanned its parameters.
     pub parameters_changed: AtomicBool,
+    /// Whether it changed something that it did not report as a value.
     pub state_changed: AtomicBool,
 }
 
@@ -134,7 +136,18 @@ impl HostStateImpl for MainThread {
 }
 
 impl HostParamsImplMainThread for MainThread {
-    fn rescan(&self, _flags: ParamRescanFlags) {
+    /// Any rescan changes the list that the host keeps. One of the values,
+    /// the ranges or the list may also change what the plugin plays, so it
+    /// is a change of the state. CLAP lets a plugin rescan the whole list
+    /// only while it is inactive, so an active one is started again.
+    fn rescan(&self, flags: ParamRescanFlags) {
+        let changes = ParamRescanFlags::VALUES | ParamRescanFlags::INFO | ParamRescanFlags::ALL;
+        if flags.intersects(changes) {
+            self.asked.set(&self.asked.state_changed);
+        }
+        if flags.requires_restart() {
+            self.asked.set(&self.asked.restart);
+        }
         self.asked.set(&self.asked.parameters_changed);
     }
 

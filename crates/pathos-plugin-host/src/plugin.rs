@@ -4,6 +4,7 @@
 //! and an input for notes in CLAP's form or MIDI. A single channel is played
 //! on both sides. Audio inputs are silent, and other outputs are not played.
 
+use std::collections::HashMap;
 use std::ffi::CString;
 use std::path::Path;
 use std::sync::Arc;
@@ -20,6 +21,7 @@ use clack_host::prelude::*;
 use pathos_plugin_ipc::message::{
     Activation, Change, MAX_ITEMS, MAX_TEXT, Mode, Parameter, PluginInfo, Reply,
 };
+use pathos_plugin_ipc::output;
 use pathos_plugin_ipc::ring::MAX_FRAMES;
 use pathos_plugin_ipc::state::LimitedState;
 use pathos_plugin_ipc::values::{self, Answer, Item};
@@ -27,7 +29,7 @@ use pathos_plugin_ipc::wait::Waker;
 
 use crate::audio::{AudioThread, Exchange, Form, Stopped};
 use crate::callbacks::{Asked, Callbacks, MainThread, Shared, take};
-use crate::parameters;
+use crate::parameters::{self, Limits};
 use crate::ports::Layout;
 
 /// How often a plugin may ask for a restart while it is activated, before the
@@ -108,6 +110,12 @@ pub struct Plugin {
     group: Option<Group>,
     /// The groups so far.
     groups: u64,
+    /// The main thread's end of the plugin's outputs, from the activation on.
+    outputs: Option<output::Receiver>,
+    /// The parameters as the plugin last described them.
+    limits: HashMap<ClapId, Limits>,
+    /// Whether the plugin has CLAP's state extension.
+    has_state: bool,
 }
 
 impl Plugin {
@@ -142,7 +150,11 @@ impl Plugin {
             values: None,
             group: None,
             groups: 0,
+            outputs: None,
+            limits: HashMap::new(),
+            has_state: false,
         };
+        plugin.has_state = plugin.extension::<PluginState>().is_some();
         plugin.form()?;
         Ok(plugin)
     }
@@ -189,12 +201,13 @@ impl Plugin {
     }
 
     /// Activates the plugin and starts its audio thread, which gets values
-    /// through `values` and `exchange`. Returns its latency.
+    /// through `values` and `exchange` and gives outputs to `outputs`.
+    /// Returns its latency.
     pub fn activate(
         &mut self,
         activation: Activation,
         exchange: Exchange,
-        values: values::Sender,
+        (values, outputs): (values::Sender, output::Receiver),
     ) -> Result<u32, Failure> {
         if activation.rate == 0 || !(1..=MAX_FRAMES).contains(&(activation.max_frames as usize)) {
             return Err("the rate or block size is not valid".to_owned());
@@ -225,9 +238,51 @@ impl Plugin {
             self.instance.deactivate(activated.0);
             activated = self.activate_instance(activation)?;
         }
+        self.limits = self.limits();
         self.start_thread(activated, exchange, activation)?;
         self.values = Some(values);
+        self.outputs = Some(outputs);
         Ok(self.latency())
+    }
+
+    /// The parameters as the plugin describes them now, or none if it has
+    /// too many, so that each of its changes is another change.
+    fn limits(&mut self) -> HashMap<ClapId, Limits> {
+        let Some(params) = self.extension::<PluginParams>() else {
+            return HashMap::new();
+        };
+        parameters::read(&params, &self.instance.plugin_handle()).unwrap_or_default()
+    }
+
+    /// Tells the app what the plugin reported on its audio thread about its
+    /// parameters, in order, and any output that was lost.
+    pub fn report(&mut self, tell: &mut impl FnMut(Reply)) {
+        let mut outputs = Vec::new();
+        if let Some(receiver) = &mut self.outputs {
+            receiver.take(|output| outputs.push(output));
+        }
+        let params = self.extension::<PluginParams>();
+        for output in outputs {
+            let change = match output {
+                Some(output) => {
+                    let limits = ClapId::from_raw(parameters::id(output))
+                        .and_then(|id| self.limits.get(&id).copied());
+                    let handle = self.instance.plugin_handle();
+                    let read = |id| params?.get_value(&handle, ClapId::from_raw(id)?);
+                    parameters::change(output, limits, read)
+                }
+                None => Some(Change::Other),
+            };
+            // A project keeps no value of a plugin without state.
+            if let Some(change) = change {
+                let kept = if self.has_state {
+                    change
+                } else {
+                    Change::Other
+                };
+                tell(Reply::Changed(kept));
+            }
+        }
     }
 
     /// Whether the plugin asked for a restart, or said that its ports have
@@ -476,9 +531,14 @@ impl Plugin {
             let mut output = OutputEvents::void();
             params.flush(&mut handle, &InputEvents::empty(), &mut output);
         }
+        // A rescan may have changed a range or the list, which the outputs
+        // after it are checked with. What the main thread was told comes
+        // after the outputs that the audio thread had by now.
         if take(&self.asked.parameters_changed) {
+            self.limits = self.limits();
             tell(Reply::ParametersChanged);
         }
+        self.report(tell);
         if take(&self.asked.state_changed) {
             tell(Reply::Changed(Change::Other));
         }
