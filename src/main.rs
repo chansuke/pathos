@@ -56,6 +56,14 @@ const KEYS: [(&str, &str); 9] = [
     ("Ctrl O", "open"),
 ];
 
+/// How long a save waits for the live plugins to keep their changes. Each
+/// run's own wait for its plugin's save ends sooner, so this is the last
+/// limit, for a run that cannot answer at all.
+const LIVE_SAVE: Duration = Duration::from_secs(12);
+
+/// How often a save looks whether the live plugins have answered.
+const CHECK_SAVE: Duration = Duration::from_millis(50);
+
 struct Pathos {
     controller: Controller,
     focus: FocusHandle,
@@ -100,13 +108,14 @@ impl Pathos {
     /// `choose` is set. The task tells whether the document was saved.
     fn save(&mut self, choose: bool, cx: &mut Context<Self>) -> Task<bool> {
         if let (Some(path), false) = (self.controller.saved.path(), choose) {
-            return Task::ready(self.save_to(path.to_path_buf()));
+            let saved = self.save_to(path.to_path_buf());
+            return self.finish_save(saved, cx);
         }
         let name = format!("untitled.{}", file::EXTENSION);
         let prompt = cx.prompt_for_new_path(&self.controller.saved.directory(), Some(&name));
         cx.spawn(async move |this, cx| {
             let answer = prompt.await;
-            this.update(cx, |this, cx| {
+            let finished = this.update(cx, |this, cx| {
                 let saved = match answer {
                     Ok(Ok(Some(path))) => this.save_to(path),
                     Ok(Err(error)) => {
@@ -117,14 +126,45 @@ impl Pathos {
                     Ok(Ok(None)) | Err(_) => false,
                 };
                 cx.notify();
-                saved
-            })
-            .unwrap_or(false)
+                this.finish_save(saved, cx)
+            });
+            match finished {
+                Ok(finished) => finished.await,
+                Err(_) => false,
+            }
         })
     }
 
     fn save_to(&mut self, path: PathBuf) -> bool {
         self.controller.save_to(path)
+    }
+
+    /// Waits until the live plugins have answered the captures that a save
+    /// asked for, up to [`LIVE_SAVE`], and writes the save again with them.
+    /// The window stays usable meanwhile. The task tells whether nothing is
+    /// left unsaved.
+    fn finish_save(&mut self, saved: bool, cx: &mut Context<Self>) -> Task<bool> {
+        if !saved || !self.controller.saving_live() {
+            return Task::ready(saved && !self.controller.needs_close_confirmation());
+        }
+        let started = clock();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(CHECK_SAVE).await;
+                let waits = this.update(cx, |this, _| {
+                    this.controller.saving_live() && clock() - started < LIVE_SAVE
+                });
+                if !matches!(waits, Ok(true)) {
+                    break;
+                }
+            }
+            this.update(cx, |this, cx| {
+                let saved = this.controller.finish_save();
+                cx.notify();
+                saved
+            })
+            .unwrap_or(false)
+        })
     }
 
     /// Whether the window may close now. With unsaved changes it asks first,
@@ -301,6 +341,9 @@ impl Pathos {
                     let now = this.now();
                     let changed = this.controller.hear_live(it, now);
                     this.changed(changed, cx);
+                    // A freeze that waited for its plugin's changes.
+                    let job = this.controller.take_job();
+                    this.start(job, cx);
                     this.wait_for_retry(cx);
                 });
                 if heard.is_err() {
@@ -311,9 +354,10 @@ impl Pathos {
         .detach();
     }
 
-    /// Starts again each live plugin that ended, once its wait is over.
+    /// Starts again each live plugin that ended, once its wait is over, and
+    /// asks for each capture of a plugin's changes once it is due.
     fn wait_for_retry(&mut self, cx: &mut Context<Self>) {
-        let Some(at) = self.controller.next_live_retry() else {
+        let Some(at) = self.controller.next_live_poll() else {
             self.retry = None;
             return;
         };
@@ -351,6 +395,25 @@ impl Pathos {
     fn unload_plugin(&mut self, cx: &mut Context<Self>) {
         let changed = self.controller.unload();
         self.changed(changed, cx);
+    }
+
+    /// Keeps what the plugin of the panel's track changed, after a click of
+    /// the user.
+    fn keep_settings(&mut self, cx: &mut Context<Self>) {
+        self.controller.keep_settings();
+        cx.notify();
+    }
+
+    /// Freezes the track of the plugin panel with the project's settings,
+    /// without the changes of its plugin that could not be kept, after a
+    /// click of the user.
+    fn use_project_settings(&mut self, cx: &mut Context<Self>) {
+        let output = self.output.as_ref().ok();
+        let job = self
+            .controller
+            .use_project_settings(output.map(Output::sample_rate));
+        self.start(job, cx);
+        self.publish();
     }
 
     /// Lists the installed plugins, after a click of the user (ADR 41).

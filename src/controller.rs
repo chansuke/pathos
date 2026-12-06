@@ -11,7 +11,7 @@ use std::time::Duration;
 use pathos_agent::{Proposals, Request, Response};
 use pathos_core::{AssetRef, Command, ContentHash, Document, Edit, PluginFormat, Project, Tick};
 use pathos_folder::{FolderError, load_audio};
-use pathos_live::session::{NotLoaded, Status};
+use pathos_live::session::{NotLoaded, Status, Unkept};
 use pathos_live::voice::Voice;
 use pathos_playback::engine::Snapshot;
 use pathos_playback::live::Format;
@@ -172,6 +172,20 @@ pub struct Controller {
     /// Why the last snapshot could not be made. Playback stays stopped until
     /// one can, so that no other version of the project is heard.
     unplayable: Option<String>,
+    /// The file that a save writes again once the captures of the live
+    /// plugins that it asked for have ended.
+    saving: Option<PathBuf>,
+    /// The track that is frozen, at its playback rate, once the capture of
+    /// its live plugin has ended.
+    freezing: Option<(u64, Option<NonZeroU32>)>,
+    /// A freeze whose plugin's changes could not be kept, which `Use
+    /// project settings` freezes without them.
+    unkept_freeze: Option<u64>,
+    /// The job that the window starts next.
+    next_job: Option<Job>,
+    /// The track whose `Unload` discards changes of its plugin, once the
+    /// user clicks it again.
+    unloading: Option<u64>,
 }
 
 impl Controller {
@@ -231,6 +245,11 @@ impl Controller {
         self.live.open();
         self.panel = None;
         self.prepared = None;
+        self.saving = None;
+        self.freezing = None;
+        self.unkept_freeze = None;
+        self.next_job = None;
+        self.unloading = None;
     }
 
     /// Brings the live plugins to the project after an accepted edit, an
@@ -372,8 +391,32 @@ impl Controller {
     /// Makes the job that freezes the track of the panel, as
     /// [`scan_plugins`](Self::scan_plugins) does. Its audio is prepared for
     /// playback at `playback_rate`.
+    /// If its live plugin changed something that the project does not have,
+    /// that is kept first, and the job comes from
+    /// [`take_job`](Self::take_job) once it is; a freeze never freezes
+    /// other settings than the project's.
     pub fn freeze(&mut self, playback_rate: Option<NonZeroU32>) -> Option<Job> {
         let track = self.panel()?.track;
+        self.unkept_freeze = None;
+        if self.live.modified(track) {
+            let folder = self.saved.folder();
+            self.live.keep_settings(track, folder.as_ref());
+            if self.live.is_capturing(track) {
+                self.freezing = Some((track, playback_rate));
+                let keeping = format!(
+                    "Keeping the changes in the plugin of Track {} before the freeze",
+                    track + 1
+                );
+                self.notice = Some(Notice::Frozen(keeping));
+            } else {
+                self.refuse_freeze(track);
+            }
+            return None;
+        }
+        self.freeze_track(track, playback_rate)
+    }
+
+    fn freeze_track(&mut self, track: u64, playback_rate: Option<NonZeroU32>) -> Option<Job> {
         let folder = self.saved.folder();
         let document = self.editor.document();
         let job = self.jobs.freeze(document, track, folder, playback_rate);
@@ -484,7 +527,7 @@ impl Controller {
     /// Whether the panel changes with time: a plugin that ended starts
     /// again, or a track says `LATE`.
     pub fn live_changes(&self) -> bool {
-        self.live.next_retry().is_some() || self.live.shows_late()
+        self.live.next_poll().is_some() || self.live.shows_late()
     }
 
     /// How many plugins a click on `Load all` would start now.
@@ -510,13 +553,97 @@ impl Controller {
     }
 
     /// Ends the plugin of the panel's track, after the user's click on
-    /// `Unload`. Returns whether playback changes.
+    /// `Unload`. If its plugin changed something that the project does not
+    /// have, the first click only says so, and a second one discards it.
+    /// Returns whether playback changes.
     pub fn unload(&mut self) -> bool {
         let Some(track) = self.panel().map(|panel| panel.track) else {
             return false;
         };
+        if self.live.modified(track) && self.unloading != Some(track) {
+            self.unloading = Some(track);
+            self.notice = Some(Notice::Failed(format!(
+                "the plugin of Track {} changed what the project does not have; \
+                 Keep settings keeps it, Unload again discards it",
+                track + 1
+            )));
+            return false;
+        }
+        self.unloading = None;
         self.live.unload(track);
         true
+    }
+
+    /// Keeps in the project what the plugin of the panel's track changed,
+    /// after the user's click on `Keep settings`, also if that takes the
+    /// redo away.
+    pub fn keep_settings(&mut self) {
+        let Some(track) = self.panel().map(|panel| panel.track) else {
+            return;
+        };
+        let folder = self.saved.folder();
+        self.live.keep_settings(track, folder.as_ref());
+    }
+
+    /// What the plugin of `track` changed that the project does not have,
+    /// if anything.
+    pub fn live_unkept(&self, track: u64) -> Option<Unkept> {
+        self.live.unkept(track)
+    }
+
+    /// Whether `Use project settings` freezes `track` without the changes
+    /// of its plugin, which could not be kept.
+    pub fn can_freeze_without_changes(&self, track: u64) -> bool {
+        self.unkept_freeze == Some(track)
+    }
+
+    /// Starts the plugin of the panel's track again with the project's
+    /// settings, without what it changed, and makes the job that freezes
+    /// the track, after the user's click on `Use project settings`.
+    pub fn use_project_settings(&mut self, playback_rate: Option<NonZeroU32>) -> Option<Job> {
+        let track = self.panel()?.track;
+        self.unkept_freeze = None;
+        let voice = Voice::of(self.editor.history().present(), track)?;
+        let folder = self.saved.folder();
+        self.live.restart(track, voice, folder.as_ref());
+        self.freeze_track(track, playback_rate)
+    }
+
+    /// The job that the window starts next, such as a freeze that waited
+    /// for the capture of its live plugin.
+    pub fn take_job(&mut self) -> Option<Job> {
+        self.next_job.take()
+    }
+
+    /// Goes on with what waited for captures of live plugins: a save, and
+    /// a freeze, which does not freeze settings that the project lacks.
+    fn after_captures(&mut self) {
+        if self.saving.is_some() && !self.live.capturing() {
+            self.finish_save();
+        }
+        let Some((track, rate)) = self.freezing else {
+            return;
+        };
+        if self.live.is_capturing(track) {
+            return;
+        }
+        self.freezing = None;
+        if self.live.modified(track) {
+            self.refuse_freeze(track);
+        } else {
+            self.next_job = self.freeze_track(track, rate);
+        }
+    }
+
+    /// Says why `track` is not frozen: its plugin has changes that the
+    /// project does not have.
+    fn refuse_freeze(&mut self, track: u64) {
+        self.unkept_freeze = Some(track);
+        self.notice = Some(Notice::Failed(format!(
+            "cannot {}: {}; Keep settings, or Use project settings to freeze without the changes",
+            freeze_of(track),
+            self.live.describe(track),
+        )));
     }
 
     /// Starts the plugins that wait for their turn, from the files that the
@@ -557,27 +684,34 @@ impl Controller {
     /// Takes what a live run says at `now`. A clean gesture of its plugin
     /// becomes an edit of the project, as one of the user's would: it is one
     /// step of undo and clears the redo. Returns whether playback changes.
+    /// A captured state that the project lacks becomes one edit too, unless
+    /// it would take the redo away and the user did not ask with `Keep
+    /// settings`. A save or a freeze that waited for the capture goes on.
     pub fn hear_live(&mut self, news: LiveNews, now: Duration) -> bool {
-        let mut changed = self.live.hear(news, now);
+        let redo = self.editor.history().redo_depth() > 0;
+        let folder = self.saved.folder();
+        let mut changed = self.live.hear(news, now, redo, folder.as_ref());
         for command in self.live.take_edits() {
             if self.editor.edit(Edit::Apply(command)) {
                 self.edited();
                 changed = true;
             }
         }
+        self.after_captures();
         self.load_found();
         changed
     }
 
-    /// Starts each run that ended and whose wait is over at `now`.
+    /// Starts each run that ended and whose wait is over at `now`, and asks
+    /// for each capture that is due.
     pub fn poll_live(&mut self, now: Duration) {
         let folder = self.saved.folder();
         self.live.poll(now, folder.as_ref());
     }
 
     /// When the window calls [`poll_live`](Self::poll_live) next.
-    pub fn next_live_retry(&self) -> Option<Duration> {
-        self.live.next_retry()
+    pub fn next_live_poll(&self) -> Option<Duration> {
+        self.live.next_poll()
     }
 
     /// Whether `track`'s plugin may run: the user allowed it, or a click
@@ -648,7 +782,7 @@ impl Controller {
     /// Checks whether opening another file is allowed; if there are unsaved
     /// changes, records a failure notice and returns `false`.
     pub fn can_open(&mut self) -> bool {
-        if self.saved.modified(self.editor.document()) {
+        if self.needs_close_confirmation() {
             self.notice = Some(Notice::Failed(
                 "there are unsaved changes; save them first".into(),
             ));
@@ -659,13 +793,52 @@ impl Controller {
     }
 
     /// Saves the open document to `path`, updating `notice` with the outcome.
+    /// Then it asks the live plugins for the changes that the project does
+    /// not have yet, also those that waited for the project's folder, and
+    /// the save is written again once they have answered
+    /// ([`saving_live`](Self::saving_live)).
     pub fn save_to(&mut self, path: PathBuf) -> bool {
+        let saved = self.write(path.clone());
+        let folder = self.saved.folder();
+        if saved && self.live.capture_all(folder.as_ref()) {
+            self.saving = Some(path);
+        }
+        saved
+    }
+
+    fn write(&mut self, path: PathBuf) -> bool {
         let saved = self.saved.save(path.clone(), self.editor.document());
         self.notice = Some(match &saved {
             Ok(()) => Notice::Saved(path),
             Err(error) => Notice::Failed(format!("cannot save {}: {error}", path.display())),
         });
         saved.is_ok()
+    }
+
+    /// Whether a save waits for live plugins to answer.
+    pub fn saving_live(&self) -> bool {
+        self.saving.is_some()
+    }
+
+    /// Ends the save that waited for the live plugins, also if one did not
+    /// answer: writes the edits that their changes made, and names the
+    /// plugins whose changes the project does not have. Returns whether
+    /// nothing is left unsaved.
+    pub fn finish_save(&mut self) -> bool {
+        if let Some(path) = self.saving.take() {
+            let written = !self.saved.modified(self.editor.document()) || self.write(path.clone());
+            let unkept = self.live.modified_tracks();
+            if written && !unkept.is_empty() {
+                let tracks: Vec<_> = unkept.iter().map(|track| (track + 1).to_string()).collect();
+                self.notice = Some(Notice::Failed(format!(
+                    "saved {}, but not the changes in the plugins of Track {}; \
+                     Keep settings keeps them",
+                    path.display(),
+                    tracks.join(", ")
+                )));
+            }
+        }
+        !self.needs_close_confirmation()
     }
 
     /// Applies the shown proposal to the document (ADR 35) and returns whether
@@ -759,9 +932,10 @@ impl Controller {
     }
 
     /// Whether the document has unsaved changes that require confirmation
-    /// before closing the window.
+    /// before closing the window, which include changes of live plugins that
+    /// the project does not have.
     pub fn needs_close_confirmation(&self) -> bool {
-        self.saved.modified(self.editor.document())
+        self.saved.modified(self.editor.document()) || !self.live.modified_tracks().is_empty()
     }
 
     /// The file name shown in the top bar and close prompt.
@@ -2205,11 +2379,188 @@ mod tests {
 
         assert!(!controller.hear_live(say(Change::Other), NOW));
         assert_eq!(controller.plugin_label(0), "MODIFIED");
-        let said = "Live - changed in the plugin, not saved in the project";
+        // This run has not said whether its saves compare, so only `Keep
+        // settings` keeps the change.
+        let said = "Live - changed in the plugin; its saves differ, so only Keep settings keeps it";
         assert_eq!(controller.describe_live(0).0, said);
 
         assert!(controller.handle(Input::Key(Key::Undo)));
         assert_eq!(parameters(&controller), []);
+    }
+
+    /// Track 0's plugin of a saved project, ready and with comparable saves,
+    /// which has changed something that one value cannot say. Gives what
+    /// its run says next, and the state that a capture of it stores.
+    fn changed_live(scratch: &Scratch) -> (Controller, impl Fn(Said) -> LiveNews, ContentHash) {
+        use pathos_live::settled::Saves;
+        use pathos_plugins::live::Change;
+
+        let mut controller = with_panel(scratch, &TWO_PLUGINS);
+        let start = loaded(&mut controller);
+        let end = |format, report| LiveState::new(Box::new(NoHost), format, report);
+        let (document, run) = (start.document, start.run);
+        assert!(controller.live.ready(document, 0, run, 0, NOW, end));
+        let say = move |said| LiveNews {
+            document,
+            track: 0,
+            run,
+            said,
+        };
+        assert!(!controller.hear_live(say(Said::Saves(Saves::Comparable)), NOW));
+        let number = start.number;
+        let other = Said::Changed {
+            number,
+            change: Change::Other,
+        };
+        assert!(!controller.hear_live(say(other), NOW));
+        assert_eq!(controller.plugin_label(0), "MODIFIED");
+        let state = plugin_state();
+        controller
+            .saved
+            .folder()
+            .unwrap()
+            .store_state(&state)
+            .unwrap();
+        let hash = ContentHash::from_bytes(state.id().to_bytes());
+        (controller, say, hash)
+    }
+
+    fn state_of(controller: &Controller) -> Option<ContentHash> {
+        let project = controller.editor.history().present();
+        project.plugin(0).and_then(|plugin| plugin.state)
+    }
+
+    /// A save writes the project, asks the live plugin for its change, and
+    /// writes the project again with it. Until then, closing the window
+    /// asks first.
+    #[test]
+    fn a_save_keeps_what_a_live_plugin_changed() {
+        let scratch = Scratch::new("live-save");
+        let (mut controller, say, hash) = changed_live(&scratch);
+        assert!(controller.needs_close_confirmation());
+        let path = scratch.0.join("song.pathos");
+        assert!(controller.save_to(path.clone()));
+        assert!(controller.saving_live());
+        assert_eq!(controller.plugin_label(0), "CHECKING");
+        assert!(controller.needs_close_confirmation());
+
+        let captured = Said::Captured {
+            ask: 1,
+            number: 1,
+            state: Some(hash),
+        };
+        assert!(controller.hear_live(say(captured), NOW));
+        assert!(!controller.saving_live());
+        assert_eq!(state_of(&controller), Some(hash));
+        assert!(!controller.needs_close_confirmation());
+        assert_eq!(
+            controller.status(None),
+            Some((format!("Saved {}", path.display()), false))
+        );
+        let opened = file::open(&path).unwrap();
+        let plugin = opened.history().present().plugin(0).copied();
+        assert_eq!(plugin.and_then(|plugin| plugin.state), Some(hash));
+    }
+
+    /// A save does not take the redo away to keep a plugin's change: it says
+    /// which plugin's changes it did not keep, and the window still asks
+    /// before it closes.
+    #[test]
+    fn a_save_names_the_plugins_whose_changes_it_did_not_keep() {
+        let scratch = Scratch::new("live-save-redo");
+        let (mut controller, say, hash) = changed_live(&scratch);
+        assert!(controller.handle(Input::Key(Key::AddTrack)));
+        assert!(controller.handle(Input::Key(Key::Undo)));
+        let path = scratch.0.join("song.pathos");
+        assert!(controller.save_to(path.clone()));
+        let captured = Said::Captured {
+            ask: 1,
+            number: 1,
+            state: Some(hash),
+        };
+        assert!(!controller.hear_live(say(captured), NOW));
+        assert!(!controller.saving_live());
+        assert_eq!(state_of(&controller), None);
+        let said = format!(
+            "saved {}, but not the changes in the plugins of Track 1; Keep settings keeps them",
+            path.display()
+        );
+        assert_eq!(controller.status(None), Some((said, true)));
+        assert!(controller.needs_close_confirmation());
+        assert!(!controller.finish_save());
+        assert!(!controller.can_open());
+    }
+
+    /// A freeze first keeps what the live plugin changed, and only then
+    /// freezes, with it.
+    #[test]
+    fn a_freeze_keeps_what_a_live_plugin_changed_first() {
+        let scratch = Scratch::new("live-freeze");
+        let (mut controller, say, hash) = changed_live(&scratch);
+        assert!(controller.freeze(Some(RATE)).is_none());
+        let keeping = "Keeping the changes in the plugin of Track 1 before the freeze";
+        assert_eq!(controller.status(None), Some((keeping.into(), false)));
+        assert!(controller.take_job().is_none());
+        let captured = Said::Captured {
+            ask: 1,
+            number: 1,
+            state: Some(hash),
+        };
+        assert!(controller.hear_live(say(captured), NOW));
+        assert_eq!(state_of(&controller), Some(hash));
+        assert!(controller.take_job().is_some(), "no freeze");
+        let running = controller.jobs().running().map(|(kind, _)| kind);
+        assert_eq!(running, Some(JobKind::Freeze { track: 0 }));
+        assert!(controller.take_job().is_none());
+    }
+
+    /// A freeze whose plugin's changes cannot be kept does not freeze the
+    /// project's settings by itself: the user chooses `Keep settings` or
+    /// `Use project settings`, which starts the plugin again without them.
+    #[test]
+    fn a_freeze_does_not_freeze_other_settings_than_the_plugin_has() {
+        let scratch = Scratch::new("live-freeze-failed");
+        let (mut controller, say, _) = changed_live(&scratch);
+        assert!(controller.freeze(Some(RATE)).is_none());
+        let failed = Said::NotCaptured {
+            ask: 1,
+            reason: "the plugin could not save its state".into(),
+        };
+        assert!(!controller.hear_live(say(failed), NOW));
+        assert!(controller.take_job().is_none());
+        let said = "cannot freeze Track 1: Live - changed in the plugin, not kept: \
+                    the plugin could not save its state; Keep settings, or Use project \
+                    settings to freeze without the changes";
+        assert_eq!(controller.status(None), Some((said.into(), true)));
+        assert!(controller.can_freeze_without_changes(0));
+        assert!(controller.live_unkept(0).is_some());
+
+        assert!(
+            controller.use_project_settings(Some(RATE)).is_some(),
+            "no freeze"
+        );
+        let running = controller.jobs().running().map(|(kind, _)| kind);
+        assert_eq!(running, Some(JobKind::Freeze { track: 0 }));
+        assert!(!controller.can_freeze_without_changes(0));
+        let restarted = controller.take_live_starts();
+        assert_eq!(restarted.len(), 1);
+        assert_eq!(controller.live_unkept(0), None);
+    }
+
+    /// `Unload` of a plugin with changes that the project lacks says so
+    /// first, and discards them only at a second click.
+    #[test]
+    fn unload_asks_before_it_discards_a_plugins_changes() {
+        let scratch = Scratch::new("live-unload");
+        let (mut controller, _, _) = changed_live(&scratch);
+        assert!(!controller.unload());
+        let said = "the plugin of Track 1 changed what the project does not have; \
+                    Keep settings keeps it, Unload again discards it";
+        assert_eq!(controller.status(None), Some((said.into(), true)));
+        assert!(controller.live_unkept(0).is_some());
+        assert!(controller.unload());
+        assert!(is_off(&controller, 0));
+        assert!(!controller.needs_close_confirmation());
     }
 
     /// A link to a host that has ended.

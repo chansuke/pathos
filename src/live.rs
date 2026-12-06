@@ -15,13 +15,19 @@ use std::time::Duration;
 use pathos_assets::AssetFolder;
 use pathos_core::{Command, Project};
 use pathos_live::gesture::Change;
-use pathos_live::session::{Changed, Click, News, NotLoaded, Plan, Session, Status, What};
+use pathos_live::session::{
+    Captured, Changed, Click, News, NotLoaded, Offer, Plan, Session, Status, Unkept, What,
+};
 use pathos_live::voice::{Sync, Voice};
 use pathos_playback::live::{Format, LiveEnds, LiveReport, LiveState};
 use pathos_plugins::live::{Change as HostChange, LiveNews, LiveRun, LiveStart, Said};
 
 /// How long a track says `LATE` after a block of its plugin was late.
 pub const LATE_SHOWN: Duration = Duration::from_secs(2);
+
+/// Why a capture is not kept when the project was saved elsewhere while it
+/// ran.
+const MOVED: &str = "the project was saved elsewhere meanwhile; save it to keep these settings";
 
 /// The last run of a track's plugin.
 struct Run {
@@ -59,6 +65,8 @@ pub struct Live {
     refused: BTreeMap<u64, String>,
     /// The edits that keep what the plugins changed, which the window takes.
     edits: Vec<Command>,
+    /// The folder of each capture that was asked for and not answered.
+    asked: BTreeMap<u64, Option<PathBuf>>,
     /// The time of the window when it last looked.
     now: Duration,
 }
@@ -172,6 +180,7 @@ impl Live {
         self.starts.clear();
         self.refused.clear();
         self.edits.clear();
+        self.asked.clear();
     }
 
     /// Brings each run to the voice of its track after an edit. A run whose
@@ -202,13 +211,7 @@ impl Live {
                 thread.set(number, values);
                 continue;
             }
-            let (file, format) = (run.file.clone(), run.format);
-            self.session.unload(track);
-            self.stop(track);
-            let click = self.session.click(track, &voice);
-            if let Ok(plan) = self.session.load(click, voice, file) {
-                self.carry_out(plan, folder, Some(format));
-            }
+            self.restart(track, voice, folder);
         }
     }
 
@@ -217,7 +220,8 @@ impl Live {
         self.ends.keep(count);
     }
 
-    /// Starts each run whose wait has ended at `now`.
+    /// Starts each run whose wait has ended at `now`, and asks for each
+    /// capture that is due, into `folder`.
     pub fn poll(&mut self, now: Duration, folder: Option<&AssetFolder>) {
         self.now = now;
         for plan in self.session.poll(now) {
@@ -225,9 +229,78 @@ impl Live {
         }
     }
 
-    /// When a run that ended starts again.
-    pub fn next_retry(&self) -> Option<Duration> {
-        self.session.next_retry()
+    /// When a run that ended starts again, or a capture is due.
+    pub fn next_poll(&self) -> Option<Duration> {
+        let retry = self.session.next_retry();
+        retry.into_iter().chain(self.session.next_capture()).min()
+    }
+
+    /// The user's click on `Keep settings` for `track`: a capture into
+    /// `folder` that the project keeps, also if it takes a redo away.
+    /// Returns whether one was asked for.
+    pub fn keep_settings(&mut self, track: u64, folder: Option<&AssetFolder>) -> bool {
+        let plan = self.session.keep(track);
+        let asked = plan.is_some();
+        if let Some(plan) = plan {
+            self.carry_out(plan, folder, None);
+        }
+        asked
+    }
+
+    /// Asks at once for a capture into `folder` of each change that waits
+    /// or could not be stored, as a save of the project does. Returns
+    /// whether one was asked for.
+    pub fn capture_all(&mut self, folder: Option<&AssetFolder>) -> bool {
+        let plans = self.session.capture_all();
+        let asked = !plans.is_empty();
+        for plan in plans {
+            self.carry_out(plan, folder, None);
+        }
+        asked
+    }
+
+    /// Whether a capture of `track`'s plugin goes on.
+    pub fn is_capturing(&self, track: u64) -> bool {
+        self.session.unkept(track) == Some(Unkept::Checking)
+    }
+
+    /// Whether a capture of any plugin goes on.
+    pub fn capturing(&self) -> bool {
+        self.runs.keys().any(|&track| self.is_capturing(track))
+    }
+
+    /// Whether `track`'s plugin changed something that the project does not
+    /// have.
+    pub fn modified(&self, track: u64) -> bool {
+        self.session.modified(track)
+    }
+
+    /// What `track`'s plugin changed that the project does not have, if
+    /// anything.
+    pub fn unkept(&self, track: u64) -> Option<Unkept> {
+        self.session.unkept(track)
+    }
+
+    /// The tracks whose plugins changed something that the project does
+    /// not have.
+    pub fn modified_tracks(&self) -> Vec<u64> {
+        let tracks = self.runs.keys().copied();
+        tracks.filter(|&track| self.modified(track)).collect()
+    }
+
+    /// Starts `track`'s run again with `voice`, from the file of the run, so
+    /// that what its plugin changed is gone.
+    pub fn restart(&mut self, track: u64, voice: Voice, folder: Option<&AssetFolder>) {
+        let Some(run) = self.runs.get(&track) else {
+            return;
+        };
+        let (file, format) = (run.file.clone(), run.format);
+        self.session.unload(track);
+        self.stop(track);
+        let click = self.session.click(track, &voice);
+        if let Ok(plan) = self.session.load(click, voice, file) {
+            self.carry_out(plan, folder, Some(format));
+        }
     }
 
     /// The runs to start, which the window spawns and then passes to
@@ -254,8 +327,16 @@ impl Live {
         }
     }
 
-    /// Takes what a run says at `now`. Returns whether playback changes.
-    pub fn hear(&mut self, news: LiveNews, now: Duration) -> bool {
+    /// Takes what a run says at `now`, while the project has a `redo` or
+    /// not and its states are in `folder`. Returns whether playback
+    /// changes.
+    pub fn hear(
+        &mut self,
+        news: LiveNews,
+        now: Duration,
+        redo: bool,
+        folder: Option<&AssetFolder>,
+    ) -> bool {
         let LiveNews {
             document,
             track,
@@ -289,9 +370,39 @@ impl Live {
             }
             Said::Ended(reason) => self.heard(document, track, run, What::Ended(reason), now),
             Said::Failed(reason) => self.heard(document, track, run, What::Failed(reason), now),
-            // The window asks for no capture yet, so a run's saves change
-            // nothing: what its plugin changes stays modified.
-            Said::Saves(_) | Said::Captured { .. } | Said::NotCaptured { .. } => false,
+            Said::Saves(saves) => {
+                self.heard(document, track, run, What::Saves(saves), now);
+                false
+            }
+            Said::Captured { ask, number, state } => {
+                // A state stored in the folder of another path, after a Save
+                // As, is not in the project's folder.
+                let asked = self.asked.remove(&ask);
+                let here = folder.map(|folder| folder.path().to_owned());
+                if state.is_some() && asked.is_some_and(|asked| asked != here) {
+                    let reason = MOVED.to_owned();
+                    let what = What::NotCaptured { ask, reason };
+                    self.heard(document, track, run, what, now);
+                    return false;
+                }
+                let captured = Captured {
+                    document,
+                    track,
+                    run,
+                    ask,
+                    number,
+                    state,
+                };
+                self.edits
+                    .extend(self.session.captured(captured, redo, now));
+                false
+            }
+            Said::NotCaptured { ask, reason } => {
+                self.asked.remove(&ask);
+                let what = What::NotCaptured { ask, reason };
+                self.heard(document, track, run, what, now);
+                false
+            }
         }
     }
 
@@ -391,8 +502,11 @@ impl Live {
             Status::Retry { .. } => Some("ENDED"),
             Status::Live if frozen => None,
             Status::Live if self.was_late(track) => Some("LATE"),
-            Status::Live if self.session.modified(track) => Some("MODIFIED"),
-            Status::Live => Some("LIVE"),
+            Status::Live => Some(match self.session.unkept(track) {
+                None => "LIVE",
+                Some(Unkept::Checking) => "CHECKING",
+                Some(Unkept::Waiting | Unkept::Offered(_)) => "MODIFIED",
+            }),
         }
     }
 
@@ -442,8 +556,9 @@ impl Live {
                     .map(|(count, name)| format!("{name} {count}"))
                     .collect();
                 let mut said = "Live".to_owned();
-                if self.session.modified(track) {
-                    said += " - changed in the plugin, not saved in the project";
+                if let Some(unkept) = self.session.unkept(track) {
+                    said += " - ";
+                    said += &unkept_text(&unkept);
                 }
                 if !counted.is_empty() {
                     said += &format!(" - blocks {}", counted.join(", "));
@@ -496,9 +611,21 @@ impl Live {
                 });
             }
             Plan::Stop { track, .. } => self.stop(track),
-            // A new voice is a new run: see `sync`. No run says yet that its
-            // saves are comparable, so none is asked for a capture.
-            Plan::Voice { .. } | Plan::Capture { .. } => {}
+            Plan::Capture {
+                track,
+                run,
+                ask,
+                compare,
+            } => {
+                let current = self.runs.get(&track).filter(|it| it.run == run);
+                if let Some(thread) = current.and_then(|it| it.thread.as_ref()) {
+                    thread.capture(ask, compare, folder.cloned());
+                    let path = folder.map(|folder| folder.path().to_owned());
+                    self.asked.insert(ask, path);
+                }
+            }
+            // A new voice is a new run: see `sync`.
+            Plan::Voice { .. } => {}
         }
     }
 
@@ -509,6 +636,24 @@ impl Live {
         }
         self.starts.retain(|start| start.track != track);
         self.ends.remove(track as usize);
+    }
+}
+
+/// What the panel says of a change in the plugin that the project does not
+/// have yet.
+fn unkept_text(unkept: &Unkept) -> String {
+    match unkept {
+        Unkept::Waiting => "changed in the plugin, kept once it is quiet".to_owned(),
+        Unkept::Checking => "keeping the changes in the plugin".to_owned(),
+        Unkept::Offered(Offer::Redo) => {
+            "changed in the plugin; Keep settings keeps it, but takes away the redo".to_owned()
+        }
+        Unkept::Offered(Offer::Differ) => {
+            "changed in the plugin; its saves differ, so only Keep settings keeps it".to_owned()
+        }
+        Unkept::Offered(Offer::Failed(reason)) => {
+            format!("changed in the plugin, not kept: {reason}")
+        }
     }
 }
 
@@ -525,8 +670,10 @@ fn from_host(change: HostChange) -> Change {
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroU32;
+    use std::path::Path;
 
     use pathos_core::{Document, Edit, PluginFormat};
+    use pathos_live::settled::Saves;
     use pathos_plugin_ipc::app::HostProgram;
     use pathos_plugin_ipc::block::{Event, Frame, Transport};
     use pathos_plugin_ipc::ring::{Exchanged, Taken};
@@ -721,6 +868,49 @@ mod tests {
         assert_eq!(PluginFormat::Clap, voice(1).unwrap().format);
     }
 
+    /// A capture asks the run's thread for the plugin's state in the
+    /// project's folder. A state that it stored there makes no edit once the
+    /// project is saved elsewhere, since the new folder lacks it; the
+    /// window offers to keep it again.
+    #[test]
+    fn a_capture_into_a_folder_that_the_project_left_makes_no_edit() {
+        let mut live = Live::default();
+        load(&mut live, &project(&TWO), 0);
+        let start = live.take_starts().remove(0);
+        let program = HostProgram::new("/nonexistent/pathos-plugin-host");
+        let thread = start.spawn(program, |_| {});
+        live.spawned(0, 1, thread, NOW);
+        assert!(live.ready(0, 0, 1, 0, NOW, end));
+        let say = |said| LiveNews {
+            document: 0,
+            track: 0,
+            run: 1,
+            said,
+        };
+        assert!(!live.hear(say(Said::Saves(Saves::Comparable)), NOW, false, None));
+        let other = Said::Changed {
+            number: 1,
+            change: HostChange::Other,
+        };
+        assert!(!live.hear(say(other), NOW, false, None));
+        let first = AssetFolder::beside(Path::new("/songs/first.pathos"));
+        let second = AssetFolder::beside(Path::new("/songs/second.pathos"));
+        assert!(live.capture_all(first.as_ref()));
+        assert!(live.capturing());
+        assert_eq!(live.label(0, false), Some("CHECKING"));
+        let state = pathos_core::ContentHash::from_bytes([1; 32]);
+        let captured = Said::Captured {
+            ask: 1,
+            number: 1,
+            state: Some(state),
+        };
+        assert!(!live.hear(say(captured), NOW, false, second.as_ref()));
+        assert_eq!(live.take_edits(), []);
+        let moved = Unkept::Offered(Offer::Failed(MOVED.to_owned()));
+        assert_eq!(live.unkept(0), Some(moved));
+        assert!(!live.capturing());
+    }
+
     /// The run of a thread gets a change of values and plays on, also when
     /// an undo takes a value back to one that the voice had. An undo of the
     /// first value of a parameter reloads the whole voice, so the run starts
@@ -759,7 +949,7 @@ mod tests {
             run: 1,
             said: Said::Done { number: 4 },
         };
-        assert!(live.hear(done, NOW));
+        assert!(live.hear(done, NOW, false, None));
         assert_eq!(live.status(0), Status::Live);
 
         live.sync(|track| Voice::of(&with(&[]), track), None);
@@ -868,11 +1058,18 @@ mod tests {
                 change: HostChange::Other,
             },
         };
-        assert!(!live.hear(other, NOW));
+        let saves = LiveNews {
+            document: 0,
+            track: 0,
+            run: 1,
+            said: Said::Saves(Saves::Comparable),
+        };
+        assert!(!live.hear(saves, NOW, false, None));
+        assert!(!live.hear(other, NOW, false, None));
         assert_eq!(live.take_edits(), []);
         assert_eq!(live.label(0, false), Some("MODIFIED"));
         assert_eq!(live.label(0, true), None);
-        let modified = "Live - changed in the plugin, not saved in the project";
+        let modified = "Live - changed in the plugin, kept once it is quiet";
         assert_eq!(live.describe(0), modified);
 
         // The audio thread finds a block late.

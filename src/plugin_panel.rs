@@ -6,7 +6,7 @@ use gpui::{
     Context, Div, FontWeight, MouseButton, MouseDownEvent, ScrollWheelEvent, SharedString,
     Stateful, div, prelude::*, px, rgb, rgba,
 };
-use pathos_live::session::Status;
+use pathos_live::session::{Status, Unkept};
 use pathos_playback::live::Format;
 
 use crate::Pathos;
@@ -154,6 +154,18 @@ fn live(
         .children(load)
         .children(allowed.then(|| button("Unload", cx, Pathos::unload_plugin)))
         .children(
+            matches!(
+                controller.live_unkept(track),
+                Some(Unkept::Waiting | Unkept::Offered(_))
+            )
+            .then(|| button("Keep settings", cx, Pathos::keep_settings)),
+        )
+        .children(
+            controller
+                .can_freeze_without_changes(track)
+                .then(|| button("Use project settings", cx, Pathos::use_project_settings)),
+        )
+        .children(
             (all > 0 && format.is_ok())
                 .then(|| button(format!("Load all plugins ({all})"), cx, Pathos::load_all)),
         )
@@ -163,7 +175,10 @@ fn live(
         Some("Load runs the code of the installed plugin to play this track live."),
         (all > 0).then_some("Load all starts the unfrozen CLAP plugins shown now, one by one."),
         (!searched).then_some("Load searches for plugins first."),
-        Some("Changes made inside a loaded plugin are not saved."),
+        Some(
+            "Changes made inside a loaded plugin are kept in the project once it is quiet, \
+             unless that takes away the redo; Keep settings keeps them then.",
+        ),
     ];
     div()
         .flex()
