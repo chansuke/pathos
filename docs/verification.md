@@ -124,28 +124,32 @@ a lint or a CI step now catches the mistake on its own.
   number registered again of an old event, or closing a file of the plugin,
   and see a test in `crates/pathos-plugin-host/tests/main_loop.rs` or a unit
   test of the host fail. Keep the rules of timers and files out of
-  `main_loop/run_loop.rs`, which only waits on macOS. CI runs the tests on
-  macOS without a window. Before a plugin window opens on macOS, run the
-  host on a real Mac with a test plugin that has a window, and check that
-  timers, files and requests go on while it is open, moved, closed and
-  during a modal dialog.
+  `main_loop/run_loop.rs` and `cocoa.rs`, which only wait and handle events
+  on macOS. On a real Mac, with a plugin whose window is open, check that
+  timers, files and requests go on while the window is open, moved, closed,
+  and after a menu, a live resize or a modal dialog of the plugin ends.
 - Basis: ADR 41.
 
 ### A plugin's window is checked without mutants and on real desktops
 
-- Paths: `crates/pathos-plugin-host/src/plugin/gui.rs`, `crates/pathos-plugin-host/src/window.rs`, `crates/pathos-plugin-host/src/x11.rs`, `crates/pathos-test-plugin/src/window.rs`
+- Paths: `crates/pathos-plugin-host/src/plugin/gui.rs`, `crates/pathos-plugin-host/src/window.rs`, `crates/pathos-plugin-host/src/x11.rs`, `crates/pathos-plugin-host/src/cocoa.rs`, `crates/pathos-test-plugin/src/window.rs`
 - Check: No mutation row covers the host, so break each rule that the change
   touches in a copy, such as trying a floating window before an embedded
   one, hiding a window that the plugin destroyed, destroying the plugin
   before its window, or losing a close that the plugin asked for from
   another thread, and see `crates/pathos-plugin-host/tests/window.rs` or a
-  unit test of the host fail. Those tests start a virtual X server of their
-  own and never use the desktop's display; keep it so. They cannot show
-  that a real plugin draws, types or scales well, so open a real plugin's
-  window on an X11 desktop, under XWayland and in a Wayland session
-  without XWayland, and check focus, typing, scaling on more than one
-  screen, resizing, the close button, Escape, and that a knob turned in it
-  is kept in the project.
+  unit test of the host fail. Keep the rules in `gui.rs` and `window.rs`,
+  and only the system's window in `x11.rs` and `cocoa.rs`. On Linux those
+  tests start a virtual X server of their own and never use the desktop's
+  display; keep it so. On macOS they need the window server of CI's runner;
+  a test that finds none says `skipped` in its output, so read the macOS
+  job's log and check that they ran. The tests cannot show that a real
+  plugin draws, types or scales well, so open a real plugin's window on an
+  X11 desktop, under XWayland, in a Wayland session without XWayland, and
+  on a real Mac with a native plugin, and check focus, typing, menus,
+  scaling on more than one screen, resizing, the close button, Escape, full
+  screen and spaces on macOS, and that a knob turned in it is kept in the
+  project.
 - Basis: ADR 41.
 
 ### A new input of a plugin joins what the track plays

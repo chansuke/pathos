@@ -118,7 +118,23 @@ main thread does it after the call; a close is never lost. The window is
 destroyed before its plugin, and goes with the host's process. The app
 sends no window's identifier and does not keep the window over its own.
 What the user changes in the window reaches the project only as any other
-change of the plugin does. macOS opens no plugin window yet.
+change of the plugin does.
+
+On macOS the same rules hold for a Cocoa window of the host, in which the
+plugin embeds its view, and then for a floating Cocoa window of the plugin.
+The host starts its application, as an accessory without a menu or a Dock
+icon, only when the user opens the first window, and only if the process is
+in a login session of the window server; otherwise the panel says that no
+window server is reachable. From then on the main thread waits in the
+application's queue of events in the run loop's default mode, where the
+main queue and the plugin's run-loop sources still run, and each round of
+the loop handles at most 64 events, as for X11. The wake-up pipe and the
+plugin's files end that wait with an event of the application. The host
+does not enter AppKit's `run`, which would keep the main thread until it
+stops, while the one loop of the host also answers requests and calls
+timers between events. While AppKit tracks a menu, a resize or a modal
+dialog in its own loop, that loop has the main thread, so requests and
+CLAP's timers wait until it ends.
 
 Every block carries its notes and parameter changes at exact frames:
 
@@ -358,9 +374,9 @@ still checks every freeze of its whole history and converts its audio on the
 thread of the window. Three minutes of frozen audio take 69 MB, also for each
 freeze that was replaced, so a project with many of them takes long to open
 and much space. A change of its own has to solve this. A plugin's own window
-opens only on Linux so far; on macOS its parameters are changed only in the
-panel's list, and a plugin plays its state, if the project names one, and
-otherwise its default sound.
+on macOS has been opened only by the tests, with the test plugin; no person
+has used one with a real plugin on a Mac. A plugin plays its state, if the
+project names one, and otherwise its default sound.
 
 At first, the host takes only instruments: a main output that is stereo or
 mono, and notes in CLAP's form or as MIDI. The main output is the one with

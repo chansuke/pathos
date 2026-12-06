@@ -89,10 +89,10 @@ otherwise its default sound.
 ### Live plugins
 
 Playing a plugin live is an early preview too. It plays, opens the plugin's
-own window on Linux, and keeps what the plugin changes, in its window or by
-itself, in the project. On macOS no window of a plugin opens yet. A plugin
-can use CLAP's timers and file descriptors on its main thread, and on macOS
-its run loop and main queue.
+own window, and keeps what the plugin changes, in its window or by itself,
+in the project. A plugin can use CLAP's timers and file descriptors on its
+main thread, and on macOS its run loop and main queue. A plugin's window on
+macOS has not yet been tried with a real plugin.
 
 - `Load` in the panel starts the plugin of the track in a host process of its
   own, so that the track plays it live. It needs an audio device. If no
@@ -144,8 +144,12 @@ its run loop and main queue.
   plugin is embedded in an X11 window, also on a Wayland desktop through
   XWayland. A plugin that cannot be embedded gets a floating window of its
   own, on Wayland or on X11; on a Wayland desktop without XWayland, only
-  such a plugin has a window. Some plugins have no window, or none for the
-  display; the panel then says why, and the list of parameters still works.
+  such a plugin has a window. On macOS the plugin is embedded in a Cocoa
+  window, or floats in one of its own; the host shows no icon in the Dock
+  and no menu. Some plugins have no window, or none for the display; the
+  panel then says why, and the list of parameters still works. While a menu
+  of the plugin is open, or its window is being resized or shows a dialog
+  on macOS, the plugin's other requests wait until it is done.
   The window's close button, `Esc` in it, and `Close window` in the panel
   close only the window, not the plugin or its sound. `Unload`, a restart of
   the plugin and a change that starts it again close it too. A knob turned
