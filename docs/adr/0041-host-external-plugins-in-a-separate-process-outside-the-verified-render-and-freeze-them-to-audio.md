@@ -82,6 +82,24 @@ The write is lost only when the pipe is full of bytes that the host has not
 read, and the host looks for blocks after it has read, so it still sees the
 block.
 
+The host's main thread makes every call that CLAP reserves for it in one
+loop. The control thread and every thread of the plugin wake it the same way,
+through a pipe of its own, and it takes the bytes before it looks for work.
+Each round answers at most 16 requests, serves the plugin, calls each timer
+of CLAP's `timer-support` that is due once, and tells each file of its
+`posix-fd-support` what the last wait found, so a file that is always ready
+or a stream of requests leaves room for the others. A timer has a period of
+at least 16 ms, and one that is late is called once, not for each period
+that it missed. A plugin has at most 256 timers, whose identifiers never
+repeat, and at most 1024 files. The host never closes or reads a file of the
+plugin. An event that it found for a number is not told once the plugin has
+registered the number again, and a number that is no longer open is told
+once, as an error, and forgotten. On Linux the loop waits in poll(2).
+On macOS it waits in the run loop of the program's main thread, which CLAP
+names for the events of a GUI and of timers, so what a plugin puts on the
+main queue or into that run loop runs too; it opens no window. There a number
+that is closed while it is registered is found only at the next wake-up.
+
 Every block carries its notes and parameter changes at exact frames:
 
 * In playback, each call of the audio thread sends one block and plays the
@@ -508,6 +526,14 @@ reported track.
   song that the plugin gets, at the first frame of each call. A block that is
   split into calls sounds the same as one that is not, and a state is kept up
   to its limit and refused one byte after it.
+* With the real host process, the test plugin registers timers and files.
+  Tests find that each call is on the main thread, that a timer that a call
+  removed is not called, that a number registered again is not told of an
+  event of the old one, that a number closed while it is registered is told
+  once, and that the host closes no file. A file that is always ready leaves
+  room for timers, requests, a freeze and playback, and a timer that hangs
+  ends the host at the deadline of a request. On macOS, work that the plugin
+  puts on the main queue runs on the main thread while the host waits.
 * `crates/pathos-plugin-host/tests/no_allocation.rs` covers the audio thread
   while it exchanges blocks with the host.
 * A property test makes random edits and finds that what the app compares

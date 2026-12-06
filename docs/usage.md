@@ -90,7 +90,8 @@ otherwise its default sound.
 
 Playing a plugin live is an early preview too. It plays, and keeps what the
 plugin changes by itself in the project, but no window of a plugin opens
-yet.
+yet. A plugin can use CLAP's timers and file descriptors on its main thread,
+and on macOS its run loop and main queue.
 
 - `Load` in the panel starts the plugin of the track in a host process of its
   own, so that the track plays it live. It needs an audio device. If no

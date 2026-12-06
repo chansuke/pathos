@@ -116,6 +116,21 @@ a lint or a CI step now catches the mistake on its own.
   back.
 - Basis: ADR 17, ADR 41.
 
+### The main loop of the plugin host is checked without mutants and on a Mac
+
+- Paths: `crates/pathos-plugin-host/src/main_loop*`, `crates/pathos-plugin-host/src/files.rs`, `crates/pathos-plugin-host/src/timers.rs`, `crates/pathos-test-plugin/src/main_loop.rs`
+- Check: No mutation row covers the host, so break each rule that the change
+  touches in a copy, such as calling a timer that a call removed, telling a
+  number registered again of an old event, or closing a file of the plugin,
+  and see a test in `crates/pathos-plugin-host/tests/main_loop.rs` or a unit
+  test of the host fail. Keep the rules of timers and files out of
+  `main_loop/run_loop.rs`, which only waits on macOS. CI runs the tests on
+  macOS without a window. Before a plugin window opens on macOS, run the
+  host on a real Mac with a test plugin that has a window, and check that
+  timers, files and requests go on while it is open, moved, closed and
+  during a modal dialog.
+- Basis: ADR 41.
+
 ### A new input of a plugin joins what the track plays
 
 - Paths: `crates/pathos-plugins/src/freeze/*`, `crates/pathos-plugin-ipc/src/block.rs`, `crates/pathos-plugin-host/src/*`
