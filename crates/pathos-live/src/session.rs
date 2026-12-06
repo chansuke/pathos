@@ -9,7 +9,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use pathos_core::{PluginFormat, Project};
+use pathos_core::{PluginFormat, PluginIdentifier, Project};
 
 use crate::voice::{Sync, Voice, sync};
 
@@ -49,12 +49,31 @@ pub enum Plan {
     Stop { track: u64, run: u64 },
 }
 
+/// A user's click on `Load` or `Load all` for a track's plugin, as the
+/// document and the plugin were then. Only [`Session::click`] makes one, and
+/// only the window has a session, so no agent can start a plugin.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Click {
+    document: u64,
+    track: u64,
+    format: PluginFormat,
+    identifier: PluginIdentifier,
+}
+
+impl Click {
+    pub fn track(&self) -> u64 {
+        self.track
+    }
+}
+
 /// Why a track's plugin cannot start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NotLoaded {
     NotClap(PluginFormat),
     /// A run of the track has a host already.
     Running,
+    /// Another document was opened or the plugin changed since the click.
+    Stale,
 }
 
 impl fmt::Display for NotLoaded {
@@ -67,6 +86,10 @@ impl fmt::Display for NotLoaded {
             Self::Running => write!(
                 f,
                 "the plugin of this track is loaded already; unload it first"
+            ),
+            Self::Stale => write!(
+                f,
+                "the plugin or the project changed since the click; click Load again"
             ),
         }
     }
@@ -87,6 +110,13 @@ pub struct News {
 pub enum What {
     /// The plugin plays the voice of its start.
     Ready,
+    /// The plugin asked to restart, and its host does it.
+    Restarting,
+    Restarted,
+    /// The host has used every voice up to the one of `number`.
+    Done {
+        number: u64,
+    },
     /// The host ended or stopped answering. The run starts again if it was
     /// live.
     Ended(String),
@@ -95,11 +125,31 @@ pub enum What {
     Failed(String),
 }
 
+/// What the window shows of a track's plugin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    /// Not allowed to run.
+    Off,
+    /// It starts, or loads a state and every value.
+    Loading,
+    Live,
+    Restarting,
+    /// It ended, and starts again at `at`.
+    Retry {
+        at: Duration,
+    },
+    /// It ended, and only the user starts it again.
+    Failed,
+}
+
 /// What became of the host of a track's last run.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Host {
     Loading,
     Live {
+        since: Duration,
+    },
+    Restarting {
         since: Duration,
     },
     /// It ended, and a new run starts at `until`.
@@ -120,14 +170,21 @@ struct Track {
     number: u64,
     voice: Voice,
     host: Host,
+    /// The number of the last reload that the host has not used yet.
+    reload: Option<u64>,
     /// The automatic starts since the user's, or since a run played long.
     retries: usize,
+    /// Why its runs ended since the user's start, the first first.
+    errors: Vec<String>,
 }
 
 impl Track {
     /// Whether its run has a host.
     fn runs(&self) -> bool {
-        matches!(self.host, Host::Loading | Host::Live { .. })
+        matches!(
+            self.host,
+            Host::Loading | Host::Live { .. } | Host::Restarting { .. }
+        )
     }
 
     fn start(&self, document: u64, track: u64) -> Plan {
@@ -147,6 +204,26 @@ impl Track {
             run: self.run,
         })
     }
+
+    /// The host after its run ended at `now`: a wait for the next run if it
+    /// was live and has retries left.
+    fn ended(&mut self, now: Duration) -> Host {
+        let (Host::Live { since } | Host::Restarting { since }) = self.host else {
+            return Host::Failed;
+        };
+        if now.saturating_sub(since) >= LIVE_FOR_NEW_RETRIES {
+            self.retries = 0;
+        }
+        match RETRY_DELAYS.get(self.retries) {
+            Some(delay) => {
+                self.retries += 1;
+                Host::Waiting {
+                    until: now.saturating_add(*delay),
+                }
+            }
+            None => Host::Failed,
+        }
+    }
 }
 
 /// The live runs of one window. A run and a document number are never used
@@ -161,24 +238,50 @@ pub struct Session {
 }
 
 impl Session {
-    /// The tracks that `Load all` starts: each with an unfrozen CLAP plugin
-    /// that has no host.
-    pub fn to_load_all(&self, project: &Project) -> Vec<u64> {
-        let loads = |track: &u64| {
-            let live = project.plugin(*track).is_some_and(|plugin| {
-                plugin.format == PluginFormat::Clap && plugin.freeze.is_none()
-            });
-            live && !self.tracks.get(track).is_some_and(Track::runs)
-        };
-        (0..project.track_count()).filter(loads).collect()
+    /// The user's click on `Load` for `track`, whose plugin is that of
+    /// `voice`.
+    pub fn click(&self, track: u64, voice: &Voice) -> Click {
+        Click {
+            document: self.document,
+            track,
+            format: voice.format,
+            identifier: voice.identifier,
+        }
     }
 
-    /// Starts a run of `track`'s plugin from `file`, which the user allowed
-    /// with a click, with the project's `voice`.
-    pub fn load(&mut self, track: u64, voice: Voice, file: PathBuf) -> Result<Plan, NotLoaded> {
+    /// The user's click on `Load all`: one for each track with an unfrozen
+    /// CLAP plugin that has no host.
+    pub fn to_load_all(&self, project: &Project) -> Vec<Click> {
+        let mut clicks = Vec::new();
+        for track in 0..project.track_count() {
+            let Some(plugin) = project.plugin(track) else {
+                continue;
+            };
+            let live = plugin.format == PluginFormat::Clap && plugin.freeze.is_none();
+            if live && !self.tracks.get(&track).is_some_and(Track::runs) {
+                clicks.push(Click {
+                    document: self.document,
+                    track,
+                    format: plugin.format,
+                    identifier: plugin.identifier,
+                });
+            }
+        }
+        clicks
+    }
+
+    /// Starts a run of the plugin of the track of `click` from `file`, with
+    /// the project's `voice` now, if the document and the plugin are still
+    /// those of the click: a search for the file can come between.
+    pub fn load(&mut self, click: Click, voice: Voice, file: PathBuf) -> Result<Plan, NotLoaded> {
         if voice.format != PluginFormat::Clap {
             return Err(NotLoaded::NotClap(voice.format));
         }
+        let same = (click.format, click.identifier) == (voice.format, voice.identifier);
+        if click.document != self.document || !same {
+            return Err(NotLoaded::Stale);
+        }
+        let track = click.track;
         if self.tracks.get(&track).is_some_and(Track::runs) {
             return Err(NotLoaded::Running);
         }
@@ -190,7 +293,9 @@ impl Session {
             number: self.numbers,
             voice,
             host: Host::Loading,
+            reload: None,
             retries: 0,
+            errors: Vec::new(),
         };
         let plan = allowed.start(self.document, track);
         self.tracks.insert(track, allowed);
@@ -229,6 +334,9 @@ impl Session {
                     allowed.number = *numbers;
                     allowed.voice = voice;
                     if allowed.runs() {
+                        if how == Sync::Reload {
+                            allowed.reload = Some(allowed.number);
+                        }
                         plans.push(Plan::Voice {
                             track,
                             run: allowed.run,
@@ -248,30 +356,38 @@ impl Session {
         plans
     }
 
-    /// Takes what a run says at the time `now`.
-    pub fn hear(&mut self, news: News, now: Duration) {
-        let Some(allowed) = self.tracks.get_mut(&news.track) else {
-            return;
+    /// Takes what a run says at the time `now`. News of a document, a run
+    /// or a host that has ended changes nothing; this says whether it was
+    /// current.
+    pub fn hear(&mut self, news: News, now: Duration) -> bool {
+        let document = self.document;
+        let current = |allowed: &&mut Track| {
+            news.document == document && news.run == allowed.run && allowed.runs()
+        };
+        let Some(allowed) = self.tracks.get_mut(&news.track).filter(current) else {
+            return false;
         };
         allowed.host = match (news.what, allowed.host) {
             (What::Ready, Host::Loading) => Host::Live { since: now },
-            (What::Ended(_), Host::Live { since }) => {
-                if now.saturating_sub(since) >= LIVE_FOR_NEW_RETRIES {
-                    allowed.retries = 0;
+            (What::Restarting, Host::Live { since }) => Host::Restarting { since },
+            (What::Restarted, Host::Restarting { since }) => Host::Live { since },
+            (What::Done { number }, host) => {
+                if allowed.reload.is_some_and(|reload| number >= reload) {
+                    allowed.reload = None;
                 }
-                match RETRY_DELAYS.get(allowed.retries) {
-                    Some(delay) => {
-                        allowed.retries += 1;
-                        Host::Waiting {
-                            until: now.saturating_add(*delay),
-                        }
-                    }
-                    None => Host::Failed,
-                }
+                host
             }
-            (What::Ended(_) | What::Failed(_), _) => Host::Failed,
-            (What::Ready, host) => host,
+            (What::Ended(reason), _) => {
+                allowed.errors.push(reason);
+                allowed.ended(now)
+            }
+            (What::Failed(reason), _) => {
+                allowed.errors.push(reason);
+                Host::Failed
+            }
+            (_, host) => host,
         };
+        true
     }
 
     /// Starts each run whose wait has ended at `now`.
@@ -282,6 +398,7 @@ impl Session {
                 self.runs += 1;
                 allowed.run = self.runs;
                 allowed.host = Host::Loading;
+                allowed.reload = None;
                 plans.push(allowed.start(self.document, track));
             }
         }
@@ -296,5 +413,27 @@ impl Session {
             _ => None,
         };
         self.tracks.values().filter_map(until).min()
+    }
+
+    pub fn status(&self, track: u64) -> Status {
+        let Some(allowed) = self.tracks.get(&track) else {
+            return Status::Off;
+        };
+        match allowed.host {
+            Host::Live { .. } if allowed.reload.is_some() => Status::Loading,
+            Host::Loading => Status::Loading,
+            Host::Live { .. } => Status::Live,
+            Host::Restarting { .. } => Status::Restarting,
+            Host::Waiting { until } => Status::Retry { at: until },
+            Host::Failed => Status::Failed,
+        }
+    }
+
+    /// Why the runs of `track` ended since the user started it, the first
+    /// first.
+    pub fn errors(&self, track: u64) -> &[String] {
+        self.tracks
+            .get(&track)
+            .map_or(&[], |allowed| allowed.errors.as_slice())
     }
 }
