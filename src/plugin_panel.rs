@@ -1,10 +1,13 @@
 //! The panel for the plugin of a track (ADR 41). Plugin code runs only after
-//! a click on its buttons that search and freeze, never because it opens.
+//! a click on its buttons that search, load and freeze, never because it
+//! opens.
 
 use gpui::{
-    Context, Div, FontWeight, MouseButton, MouseDownEvent, ScrollWheelEvent, Stateful, div,
-    prelude::*, px, rgb, rgba,
+    Context, Div, FontWeight, MouseButton, MouseDownEvent, ScrollWheelEvent, SharedString,
+    Stateful, div, prelude::*, px, rgb, rgba,
 };
+use pathos_live::session::Status;
+use pathos_playback::live::Format;
 
 use crate::Pathos;
 use crate::controller::{Choice, Controller, PluginPanel};
@@ -19,6 +22,7 @@ use crate::theme::{
 pub fn plugin_panel(
     panel: &PluginPanel,
     controller: &Controller,
+    format: &Result<Format, String>,
     rect: Rect,
     cx: &mut Context<Pathos>,
 ) -> Div {
@@ -101,6 +105,7 @@ pub fn plugin_panel(
         .shadow_lg()
         .child(title)
         .child(chosen)
+        .children(plugin.map(|_| live(controller, track, format, cx)))
         .child(actions(controller, track, cx))
         .child(line(filter))
         .child(list)
@@ -114,6 +119,58 @@ pub fn plugin_panel(
             cx.listener(|_, _: &MouseDownEvent, _, cx| cx.stop_propagation()),
         )
         .on_scroll_wheel(cx.listener(|_, _: &ScrollWheelEvent, _, cx| cx.stop_propagation()))
+}
+
+/// Whether the plugin plays live, why it does not, and the buttons that
+/// load and unload it. They stay while a search or a freeze runs.
+fn live(
+    controller: &Controller,
+    track: u64,
+    format: &Result<Format, String>,
+    cx: &mut Context<Pathos>,
+) -> Div {
+    let (status, queued) = controller.live_status(track);
+    let (said, errors) = controller.describe_live(track);
+    let cannot = controller.cannot_load(track, format);
+    let allowed = queued || status != Status::Off;
+    let load = match status {
+        Status::Off if !queued => Some("Load"),
+        Status::Failed => Some("Load again"),
+        _ => None,
+    };
+    let load = load.filter(|_| cannot.is_none()).map(|label| {
+        button(label, cx, Pathos::load_plugin)
+            .bg(rgba(ACCENT << 8 | 0x29))
+            .border_color(rgba(ACCENT << 8 | 0xb3))
+    });
+    let buttons = div()
+        .flex()
+        .flex_none()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .children(load)
+        .children(allowed.then(|| button("Unload", cx, Pathos::unload_plugin)))
+        .child(line(format!("Live: {said}")));
+    let searched = controller.jobs().catalog().is_some();
+    let notes = [
+        Some("Load runs the code of the installed plugin to play this track live."),
+        (!searched).then_some("Load searches for plugins first."),
+        Some("Changes made inside a loaded plugin are not saved."),
+    ];
+    div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .gap_1()
+        .child(buttons)
+        .children(cannot.filter(|_| !allowed).map(line))
+        .children(
+            errors
+                .into_iter()
+                .map(|error| line(error).text_color(rgb(MUTED))),
+        )
+        .children(notes.into_iter().flatten().map(line))
 }
 
 /// What can be done now, with the reason if the track cannot be frozen.
@@ -191,12 +248,13 @@ fn line(text: impl Into<gpui::SharedString>) -> Div {
 }
 
 fn button(
-    label: &'static str,
+    label: impl Into<SharedString>,
     cx: &mut Context<Pathos>,
     click: impl Fn(&mut Pathos, &mut Context<Pathos>) + 'static,
 ) -> Stateful<Div> {
+    let label = label.into();
     div()
-        .id(label)
+        .id(label.clone())
         .flex()
         .flex_none()
         .items_center()

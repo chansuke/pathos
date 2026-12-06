@@ -6,20 +6,26 @@ use std::num::NonZeroU32;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use pathos_agent::{Proposals, Request, Response};
-use pathos_core::{AssetRef, Command, ContentHash, Document, Edit, Tick};
+use pathos_core::{AssetRef, Command, ContentHash, Document, Edit, PluginFormat, Project, Tick};
 use pathos_folder::{FolderError, load_audio};
+use pathos_live::session::{NotLoaded, Status};
+use pathos_live::voice::Voice;
 use pathos_playback::engine::Snapshot;
+use pathos_playback::live::Format;
 use pathos_playback::state::States;
 use pathos_plugins::find::{Catalog, InstalledPlugin, PluginSearch};
 use pathos_plugins::freeze::{self, FreezeEnd, FreezeProgress, Ready};
 use pathos_plugins::jobs::{Job, JobKind, JobNews, Jobs, NotStarted, Outcome};
+use pathos_plugins::live::{LiveNews, LiveRun, LiveStart};
 use pathos_render::{Audio, AudioCache, Score, TrackState};
 
 use crate::editor::{self, Editor, Input, Key};
 use crate::file::{self, Saved};
 use crate::layout::Hit;
+use crate::live::Live;
 use crate::readout;
 
 /// The outcome of the last save, open or freeze, shown until the next
@@ -156,6 +162,8 @@ pub struct Controller {
     audio: AudioCache,
     /// The search or freeze that runs, if any (ADR 41).
     jobs: Jobs,
+    /// The plugins that the user loaded to play live (ADR 41).
+    live: Live,
     /// The panel that was opened. Its track can be gone after an undo.
     panel: Option<PluginPanel>,
     /// The audio of the last freeze, which its thread has loaded and
@@ -199,6 +207,7 @@ impl Controller {
             let tracks = self.editor.history().present().track_count();
             self.states.keep(tracks as usize);
             self.notice = None;
+            self.edited();
             true
         } else {
             // A dragged volume or pan changed, or was let go without an edit.
@@ -219,8 +228,19 @@ impl Controller {
         self.notice = None;
         self.proposals.invalidate();
         self.jobs.cancel();
+        self.live.open();
         self.panel = None;
         self.prepared = None;
+    }
+
+    /// Brings the live plugins to the project after an accepted edit, an
+    /// undo or a redo, before another one can come.
+    fn edited(&mut self) {
+        let project = self.editor.history().present();
+        self.live.keep(project.track_count() as usize);
+        let folder = self.saved.folder();
+        let voice_of = |track| Voice::of(project, track);
+        self.live.sync(voice_of, folder.as_ref());
     }
 
     /// Looks for plugins as `search` says from now on, or cannot for its
@@ -289,6 +309,7 @@ impl Controller {
         let changed = self.editor.edit(Edit::Apply(command(track)));
         if changed {
             self.notice = None;
+            self.edited();
         }
         changed
     }
@@ -371,6 +392,7 @@ impl Controller {
     /// Cancels the search or freeze that runs.
     pub fn cancel_job(&mut self) {
         self.jobs.cancel();
+        self.load_found();
     }
 
     /// Takes what a job says, and returns whether a new snapshot should be
@@ -378,14 +400,16 @@ impl Controller {
     pub fn hear(&mut self, news: JobNews) -> bool {
         let folder = self.saved.folder();
         let document = self.editor.document();
-        match self.jobs.hear(news, document, folder.as_ref()) {
+        let changed = match self.jobs.hear(news, document, folder.as_ref()) {
             Outcome::Nothing | Outcome::Scanned(Ok(())) => false,
             Outcome::Scanned(Err(error)) => self.fail("list the plugins", &error),
             Outcome::Frozen { track, result } => match result {
                 Ok(ready) => self.put(track, ready),
                 Err(error) => self.fail(&freeze_of(track), &error),
             },
-        }
+        };
+        self.load_found();
+        changed
     }
 
     /// Says that the thread of the job `number` has ended, or could not start
@@ -398,6 +422,119 @@ impl Controller {
         };
         let stopped = || io::Error::other("it stopped unexpectedly");
         self.fail(&what, &error.unwrap_or_else(stopped));
+        self.load_found();
+    }
+
+    /// Whether `track`'s plugin cannot be loaded now, and why, as far as
+    /// the project and the audio device, whose blocks are `format`, show.
+    pub fn cannot_load(&self, track: u64, format: &Result<Format, String>) -> Option<String> {
+        let project = self.editor.history().present();
+        if let Err(reason) = playable_live(project, track) {
+            return Some(reason);
+        }
+        format.as_ref().err().cloned()
+    }
+
+    /// Starts the plugin of the panel's track after the user's click on
+    /// `Load`, with blocks of `format`. The panel says why it cannot. If no
+    /// search has listed the plugins, this gives that search for the window
+    /// to start, and the plugin starts once the search has found it.
+    pub fn load(&mut self, format: Result<Format, String>) -> Option<Job> {
+        let track = self.panel()?.track;
+        let what = format!("load the plugin of Track {}", track + 1);
+        if let Some(reason) = self.cannot_load(track, &format) {
+            self.notice = Some(Notice::Failed(format!("cannot {what}: {reason}")));
+            return None;
+        }
+        let voice = Voice::of(self.editor.history().present(), track)?;
+        let clicks = vec![self.live.click(track, &voice)];
+        let format = format.ok()?;
+        if self.jobs.catalog().is_some() {
+            self.notice = None;
+            self.live.queue(clicks, format);
+            self.load_found();
+            return None;
+        }
+        let job = self.jobs.scan();
+        let job = self.begun(&what, job)?;
+        self.live.queue(clicks, format);
+        Some(job)
+    }
+
+    /// Ends the plugin of the panel's track, after the user's click on
+    /// `Unload`. Returns whether playback changes.
+    pub fn unload(&mut self) -> bool {
+        let Some(track) = self.panel().map(|panel| panel.track) else {
+            return false;
+        };
+        self.live.unload(track);
+        true
+    }
+
+    /// Starts the plugins that wait for their turn, from the files that the
+    /// last search found, or forgets them if no search can find them.
+    fn load_found(&mut self) {
+        let Some(catalog) = self.jobs.catalog() else {
+            if self.jobs.running().is_none() {
+                self.live.clear_queue();
+            }
+            return;
+        };
+        let project = self.editor.history().present();
+        let folder = self.saved.folder();
+        let found =
+            |click: &pathos_live::session::Click| plugin_file(project, catalog, click.track());
+        self.live.advance(found, folder.as_ref());
+    }
+
+    /// The runs that the window starts on threads of their own, and passes
+    /// to [`live_spawned`](Self::live_spawned).
+    pub fn take_live_starts(&mut self) -> Vec<LiveStart> {
+        self.live.take_starts()
+    }
+
+    /// Takes the thread of `track`'s `run`, or why it did not start, at the
+    /// window's time `now`.
+    pub fn live_spawned(
+        &mut self,
+        track: u64,
+        run: u64,
+        thread: io::Result<LiveRun>,
+        now: Duration,
+    ) {
+        self.live.spawned(track, run, thread, now);
+        self.load_found();
+    }
+
+    /// Takes what a live run says at `now`. Returns whether playback
+    /// changes.
+    pub fn hear_live(&mut self, news: LiveNews, now: Duration) -> bool {
+        let changed = self.live.hear(news, now);
+        self.load_found();
+        changed
+    }
+
+    /// Starts each run that ended and whose wait is over at `now`.
+    pub fn poll_live(&mut self, now: Duration) {
+        let folder = self.saved.folder();
+        self.live.poll(now, folder.as_ref());
+    }
+
+    /// When the window calls [`poll_live`](Self::poll_live) next.
+    pub fn next_live_retry(&self) -> Option<Duration> {
+        self.live.next_retry()
+    }
+
+    /// Whether `track`'s plugin may run: the user allowed it, or a click
+    /// waits for its turn.
+    pub fn live_status(&self, track: u64) -> (Status, bool) {
+        (self.live.status(track), self.live.is_queued(track))
+    }
+
+    /// What the panel says of `track`'s live plugin, and why it ended or
+    /// did not start.
+    pub fn describe_live(&self, track: u64) -> (String, Vec<String>) {
+        (self.live.describe(track), self.live.errors(track))
     }
 
     /// Shows why something failed. It returns `false`, since nothing changed.
@@ -417,6 +554,7 @@ impl Controller {
         self.notice = Some(Notice::Frozen(frozen_notice(track, ready.end, freeze)));
         if changed {
             self.prepared = ready.playback.map(|audio| (ready.hash, audio));
+            self.edited();
         }
         changed
     }
@@ -484,6 +622,7 @@ impl Controller {
             Ok(changed) => {
                 if changed {
                     self.notice = None;
+                    self.edited();
                 }
                 changed
             }
@@ -529,7 +668,8 @@ impl Controller {
         match score {
             Ok(score) => {
                 self.unplayable = None;
-                Some(Snapshot::new(score, &mut self.states))
+                let live = self.live.ends();
+                Some(Snapshot::with_live(score, &mut self.states, live))
             }
             Err(error) => {
                 self.unplayable = Some(format!("cannot play: {error}"));
@@ -612,6 +752,37 @@ fn choices(catalog: &Catalog, filter: &str) -> Vec<Choice> {
         copies: catalog.copies(plugin.format, &plugin.identifier).count(),
     };
     passing.map(choice).collect()
+}
+
+/// Whether `track` of `project` has a plugin that can play live, or why
+/// not.
+fn playable_live(project: &Project, track: u64) -> Result<(), String> {
+    let plugin = project.plugin(track).ok_or("the track has no plugin")?;
+    if plugin.format != PluginFormat::Clap {
+        return Err(NotLoaded::NotClap(plugin.format).to_string());
+    }
+    if plugin.freeze.is_some() {
+        return Err("the track is frozen, so it plays its frozen audio".to_owned());
+    }
+    Ok(())
+}
+
+/// The voice of `track`'s plugin now and the file that `catalog` has of
+/// it, or why it cannot play live.
+fn plugin_file(
+    project: &Project,
+    catalog: &Catalog,
+    track: u64,
+) -> Result<(Voice, PathBuf), String> {
+    playable_live(project, track)?;
+    let voice = Voice::of(project, track).ok_or("the track has no plugin")?;
+    let Some(found) = catalog.find(voice.format, &voice.identifier) else {
+        let (format, identifier) = (voice.format, voice.identifier);
+        return Err(format!(
+            "{format} plugin {identifier} was not found by the last search"
+        ));
+    };
+    Ok((voice, found.file.clone()))
 }
 
 fn freeze_of(track: u64) -> String {
@@ -1677,5 +1848,126 @@ mod tests {
         let Response::Proposed { .. } = controller.handle_request(setting) else {
             panic!("expected Proposed");
         };
+    }
+
+    const FORMAT: Format = Format {
+        rate: RATE,
+        block: 512,
+    };
+
+    /// Whether `track`'s plugin is off and no click on it waits.
+    fn is_off(controller: &Controller, track: u64) -> bool {
+        controller.live_status(track) == (pathos_live::session::Status::Off, false)
+    }
+
+    /// Without an audio device nothing loads. The first click searches, and
+    /// starts the plugin once the search has found it. Neither a search
+    /// that does not find it nor a click after it starts a run.
+    #[test]
+    fn load_searches_first_and_starts_only_what_it_finds() {
+        let scratch = Scratch::new("load");
+        let mut controller = with_panel(&scratch, &FROZEN);
+        let no_device = Err("there is no audio output: gone".to_owned());
+        assert!(controller.load(no_device).is_none());
+        let said = "cannot load the plugin of Track 1: there is no audio output: gone";
+        assert_eq!(controller.status(None), Some((said.into(), true)));
+        assert!(controller.jobs().running().is_none());
+        assert!(is_off(&controller, 0));
+
+        let job = controller.load(Ok(FORMAT)).unwrap();
+        assert_eq!(controller.status(None), None);
+        assert_eq!(controller.job_label(), Some("Searching for plugins".into()));
+        let waits = (pathos_live::session::Status::Off, true);
+        assert_eq!(controller.live_status(0), waits);
+        assert!(controller.take_live_starts().is_empty());
+        assert!(!run(&mut controller, job));
+        assert!(controller.take_live_starts().is_empty());
+        assert!(is_off(&controller, 0));
+        let missing = "clap plugin synth was not found by the last search";
+        assert_eq!(controller.describe_live(0).1, [missing]);
+
+        assert!(controller.load(Ok(FORMAT)).is_none(), "it has searched");
+        assert!(controller.take_live_starts().is_empty());
+        assert_eq!(controller.describe_live(0).1, [missing]);
+    }
+
+    /// A search that is cancelled, or one that cannot start since a freeze
+    /// runs, starts nothing.
+    #[test]
+    fn a_click_whose_search_does_not_run_starts_nothing() {
+        let scratch = Scratch::new("load-cancel");
+        let mut controller = with_panel(&scratch, &FROZEN);
+        let job = controller.load(Ok(FORMAT)).unwrap();
+        controller.cancel_job();
+        assert!(is_off(&controller, 0));
+        assert!(!run(&mut controller, job));
+        assert!(controller.take_live_starts().is_empty());
+
+        let mut controller = with_panel(&scratch, &FROZEN);
+        let freezing = controller.freeze(None).unwrap();
+        assert!(controller.load(Ok(FORMAT)).is_none());
+        let busy =
+            "cannot load the plugin of Track 1: another search or freeze runs; cancel it first";
+        assert_eq!(controller.status(None), Some((busy.into(), true)));
+        assert!(is_off(&controller, 0));
+        assert!(!run(&mut controller, freezing));
+        assert!(controller.take_live_starts().is_empty());
+    }
+
+    /// Only an unfrozen CLAP plugin can play live, from the first file of
+    /// the search that has it.
+    #[test]
+    fn only_an_unfrozen_clap_plugin_plays_live_from_its_file() {
+        let project = document(&[
+            "add-track",
+            "set-plugin 0 clap synth",
+            "add-track",
+            "set-plugin 1 au synth",
+            "add-track",
+            "add-track",
+            "set-plugin 3 clap other",
+        ]);
+        let project = project.history().present();
+        let installed = |identifier, file: &str| InstalledPlugin {
+            format: pathos_core::PluginFormat::Clap,
+            identifier: pathos_core::PluginIdentifier::new(identifier).unwrap(),
+            name: identifier.into(),
+            file: PathBuf::from(file),
+            instrument: true,
+        };
+        let catalog = Catalog {
+            plugins: vec![installed("synth", "/a.clap"), installed("synth", "/b.clap")],
+            problems: Vec::new(),
+        };
+        let (voice, file) = plugin_file(project, &catalog, 0).unwrap();
+        assert_eq!(
+            (voice, file),
+            (Voice::of(project, 0).unwrap(), "/a.clap".into())
+        );
+        let au = "only a CLAP plugin can play live, and this one is au";
+        assert_eq!(plugin_file(project, &catalog, 1).unwrap_err(), au);
+        let none = "the track has no plugin";
+        assert_eq!(plugin_file(project, &catalog, 2).unwrap_err(), none);
+        let missing = "clap plugin other was not found by the last search";
+        assert_eq!(plugin_file(project, &catalog, 3).unwrap_err(), missing);
+
+        let frozen = Controller {
+            editor: Editor::new(frozen()),
+            ..Controller::default()
+        };
+        let reason = "the track is frozen, so it plays its frozen audio";
+        assert_eq!(frozen.cannot_load(0, &Ok(FORMAT)), Some(reason.into()));
+        let project = frozen.editor.history().present();
+        assert_eq!(plugin_file(project, &catalog, 0).unwrap_err(), reason);
+        let unfrozen = Controller {
+            editor: Editor::new(document(&FROZEN)),
+            ..Controller::default()
+        };
+        assert_eq!(unfrozen.cannot_load(0, &Ok(FORMAT)), None);
+        let no_device = Err("no device".to_owned());
+        assert_eq!(
+            unfrozen.cannot_load(0, &no_device),
+            Some("no device".into())
+        );
     }
 }

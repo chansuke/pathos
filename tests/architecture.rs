@@ -89,7 +89,7 @@ const PLUGIN_FORMATS: &[(&str, &[&str])] = &[
 /// `main.rs` is above all of them.
 const LAYERS: &[&[&str]] = &[
     // Plain Rust, with no window: their tests run without one.
-    &["file", "layout", "meter", "readout"],
+    &["file", "layout", "live", "meter", "readout"],
     &["editor", "theme"],
     &["controller"],
     // The views that gpui draws.

@@ -15,11 +15,14 @@ pathos-agent = { path = "crates/pathos-agent", version = "0.1.0" }
 pathos-assets = { path = "crates/pathos-assets", version = "0.1.0" }
 pathos-core = { path = "crates/pathos-core", version = "0.1.0" }
 pathos-folder = { path = "crates/pathos-folder", version = "0.1.0" }
+pathos-live = { path = "crates/pathos-live", version = "0.1.0" }
 pathos-playback = { path = "crates/pathos-playback", version = "0.1.0" }
 pathos-plugins = { path = "crates/pathos-plugins", version = "0.1.0" }
 pathos-render = { path = "crates/pathos-render", version = "0.1.0" }
 
 [dev-dependencies]
+# The tests of the live plugins give playback a link to no host.
+pathos-plugin-ipc = { path = "crates/pathos-plugin-ipc", version = "0.1.0" }
 # tests/architecture.rs reads the modules of the app and the crate graph.
 proc-macro2 = { version = "1", features = ["span-locations"] }
 proptest = "1"

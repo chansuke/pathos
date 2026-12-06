@@ -3,12 +3,14 @@ mod controller;
 mod editor;
 mod file;
 mod layout;
+mod live;
 mod meter;
 mod plugin_panel;
 mod readout;
 mod theme;
 
 use std::borrow::Cow;
+use std::io;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -23,10 +25,12 @@ use gpui::{
 };
 use pathos_agent::Listener;
 use pathos_core::{CENTER_PAN, Clip, PPQ, Project, Tick, UNITY_VOLUME};
+use pathos_playback::live::Format;
 use pathos_playback::output::Output;
 use pathos_plugins::HostProgram;
 use pathos_plugins::find::{PluginSearch, System, clap_folders};
 use pathos_plugins::jobs::Job;
+use pathos_plugins::live::LiveNews;
 
 use controller::{Action, Controller, Notice};
 use editor::Input;
@@ -65,6 +69,14 @@ struct Pathos {
     meter: Meter,
     /// When the meter last took the peaks of the audio thread.
     metered: Option<Instant>,
+    /// The program that loads plugins, or why there is none.
+    host: Result<HostProgram, String>,
+    /// Where the threads of live plugins say what they do.
+    live_news: mpsc::UnboundedSender<LiveNews>,
+    /// When the window opened, from which the live plugins count time.
+    opened: Instant,
+    /// The wait for the next start of a live plugin that ended.
+    retry: Option<Task<()>>,
 }
 
 impl Pathos {
@@ -229,14 +241,107 @@ impl Pathos {
                 None => output.transport().stop(),
             }
         }
+        self.launch();
     }
 
     /// Draws the window again, and publishes the project if it changed.
     fn changed(&mut self, changed: bool, cx: &mut Context<Self>) {
         if changed {
             self.publish();
+        } else {
+            self.launch();
         }
         cx.notify();
+    }
+
+    /// The time since the window opened.
+    fn now(&self) -> Duration {
+        clock().saturating_duration_since(self.opened)
+    }
+
+    /// The rate and the block of a live plugin that starts now, or why none
+    /// can.
+    fn live_format(&self) -> Result<Format, String> {
+        match &self.output {
+            Ok(output) => output.live_format().map_err(|error| error.to_string()),
+            Err(error) => Err(format!("there is no audio output: {error}")),
+        }
+    }
+
+    /// Starts the threads of the live plugins that the controller starts
+    /// (ADR 41).
+    fn launch(&mut self) {
+        loop {
+            let starts = self.controller.take_live_starts();
+            if starts.is_empty() {
+                return;
+            }
+            for start in starts {
+                let (track, run) = (start.track, start.run);
+                let sender = self.live_news.clone();
+                let say = move |news| {
+                    // It fails once the window is gone, which ends the run.
+                    let _ = sender.unbounded_send(news);
+                };
+                let thread = match &self.host {
+                    Ok(program) => start.spawn(program.clone(), say),
+                    Err(reason) => Err(io::Error::other(reason.clone())),
+                };
+                let now = self.now();
+                self.controller.live_spawned(track, run, thread, now);
+            }
+        }
+    }
+
+    /// Takes what the threads of live plugins say until the window goes.
+    fn hear_live(mut news: mpsc::UnboundedReceiver<LiveNews>, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            while let Some(it) = news.next().await {
+                let heard = this.update(cx, |this, cx| {
+                    let now = this.now();
+                    let changed = this.controller.hear_live(it, now);
+                    this.changed(changed, cx);
+                    this.wait_for_retry(cx);
+                });
+                if heard.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Starts again each live plugin that ended, once its wait is over.
+    fn wait_for_retry(&mut self, cx: &mut Context<Self>) {
+        let Some(at) = self.controller.next_live_retry() else {
+            self.retry = None;
+            return;
+        };
+        let wait = at.saturating_sub(self.now());
+        self.retry = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |this, cx| {
+                let now = this.now();
+                this.controller.poll_live(now);
+                this.changed(false, cx);
+                this.wait_for_retry(cx);
+            });
+        }));
+    }
+
+    /// Starts the plugin of the panel's track, after a click of the user
+    /// (ADR 41).
+    fn load_plugin(&mut self, cx: &mut Context<Self>) {
+        let format = self.live_format();
+        let job = self.controller.load(format);
+        self.start(job, cx);
+        self.launch();
+    }
+
+    /// Ends the plugin of the panel's track.
+    fn unload_plugin(&mut self, cx: &mut Context<Self>) {
+        let changed = self.controller.unload();
+        self.changed(changed, cx);
     }
 
     /// Lists the installed plugins, after a click of the user (ADR 41).
@@ -817,7 +922,8 @@ impl Render for Pathos {
         let view = self.controller.editor.view();
         let panel = self.controller.panel().map(|panel| {
             let rect = layout::plugin_panel_rect(&view);
-            plugin_panel::plugin_panel(panel, &self.controller, rect, cx)
+            let format = self.live_format();
+            plugin_panel::plugin_panel(panel, &self.controller, &format, rect, cx)
         });
         let shown = layout::lanes_rect(&view, selected.is_some());
 
@@ -1453,6 +1559,10 @@ fn main() {
                     if let Err(error) = &output {
                         eprintln!("no audio output: {error}");
                     }
+                    let search = plugin_search();
+                    let host = search.as_ref().map(|search| search.program.clone());
+                    let (live_news, news) = mpsc::unbounded();
+                    Pathos::hear_live(news, cx);
                     let mut pathos = Pathos {
                         controller: Controller::default(),
                         focus,
@@ -1461,8 +1571,12 @@ fn main() {
                         asking_to_close: false,
                         meter: Meter::default(),
                         metered: None,
+                        host: host.map_err(Clone::clone),
+                        live_news,
+                        opened: clock(),
+                        retry: None,
                     };
-                    pathos.controller.search_plugins_with(plugin_search());
+                    pathos.controller.search_plugins_with(search);
                     let socket = socket_path();
                     match Listener::bind(&socket) {
                         Ok(listener) => Pathos::listen(listener, cx),
