@@ -17,6 +17,7 @@ pathos-plugin-ipc = { path = "../pathos-plugin-ipc", version = "0.1.0" }
 pathos-assets = { path = "../pathos-assets", version = "0.1.0" }
 pathos-core = { path = "../pathos-core", version = "0.1.0" }
 pathos-folder = { path = "../pathos-folder", version = "0.1.0" }
+pathos-live = { path = "../pathos-live", version = "0.1.0" }
 pathos-plugins = { path = "../pathos-plugins", version = "0.1.0" }
 pathos-render = { path = "../pathos-render", version = "0.1.0" }
 proptest = "1"

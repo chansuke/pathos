@@ -29,6 +29,7 @@ pub use plan::FreezeEnd;
 use plan::PlanError;
 pub use played::Played;
 pub use worker::{FreezeDone, FreezeLimits, FreezeProgress, freeze};
+pub(crate) use worker::{Voice, parameters};
 
 /// The rate at which plugins render. It does not depend on an audio device,
 /// so a project is frozen the same way on every machine.

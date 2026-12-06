@@ -160,7 +160,7 @@ impl Voice {
     }
 
     /// The error of a request in `step`.
-    fn refused(&self, step: Step) -> impl FnOnce(HostError) -> FreezeError {
+    pub(crate) fn refused(&self, step: Step) -> impl FnOnce(HostError) -> FreezeError {
         move |error| match error {
             HostError::Ended(Status::Cancelled) => FreezeError::Cancelled,
             error => self.failed(step, PluginFailure::Host(error)),
@@ -387,7 +387,7 @@ fn stopped(voice: &Voice, host: &mut Host, frame: u64, error: OfflineError) -> F
 }
 
 /// The values of the parameters, whose bits are those of any float.
-fn parameters(stored: &[Parameter]) -> Result<Vec<(u32, f64)>, FreezeError> {
+pub(crate) fn parameters(stored: &[Parameter]) -> Result<Vec<(u32, f64)>, FreezeError> {
     if stored.len() > MAX_ITEMS {
         return Err(FreezeError::TooManyParameters(stored.len()));
     }
