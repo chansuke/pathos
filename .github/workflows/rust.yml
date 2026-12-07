@@ -52,11 +52,12 @@ jobs:
             echo "::endgroup::"
           '
 
-  # The devices and the render need no model, so their tests run here rather
-  # than with the differential tests. Its hash test fails if a render depends on the platform
-  # (ADR 15), so it runs on each architecture and OS that the flake supports.
-  # So do the tests of the plugin host, which starts processes and shares
-  # memory in a way that depends on the system (ADR 41).
+  # The devices, the assets and the render need no model, so their tests run
+  # here rather than with the differential tests. Their hash tests fail if a
+  # render (ADR 15), or the resampler or the id of an asset (ADR 40), depends
+  # on the platform, so they run on each architecture and OS that the flake
+  # supports. So do the tests of the plugin host, which starts processes and
+  # shares memory in a way that depends on the system (ADR 41).
   render:
     strategy:
       fail-fast: false
@@ -72,8 +73,8 @@ jobs:
         with:
           cmd-format: nix develop -c {0}
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Test the devices and the render
-        run: nix develop -c cargo test --locked -p pathos-dsp -p pathos-render
+      - name: Test the devices, the assets and the render
+        run: nix develop -c cargo test --locked -p pathos-dsp -p pathos-assets -p pathos-render
       - name: Test the plugin host
         run: nix develop -c cargo test --locked -p pathos-plugin-ipc -p pathos-plugin-host
 

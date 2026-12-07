@@ -26,6 +26,16 @@ exclude_re = [
     # Every caller of `lufs` keeps only loudness above a finite gate, so the
     # minus infinity that `>=` gives for silence never leaves the function.
     "replace > with >= in lufs",
+    # `sample_bytes` splits the samples into pieces of 16 * 1024 for speed.
+    # With 16 + 1024 the pieces are shorter, but together they are the same
+    # bytes, so the id and the stored file do not change. Keep that the only
+    # `*` of the function.
+    'replace \* with \+ in sample_bytes',
+    # When a chunk of a WAV file ends too early, the file has ended too. The
+    # loop of `wav::read` stops there, or, with `>`, when it then finds no
+    # further chunk, so the result is the same. Keep that the only `<` of the
+    # function.
+    'src/wav\.rs:.*replace < with > in read$',
     # With each of these, a thread of the app waits for something that never
     # comes, or looks for it again and again without a wait. No deadline of a
     # test ends that thread, so only the time limit of the mutants does.
