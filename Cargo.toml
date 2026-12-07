@@ -32,8 +32,11 @@ members = [
     "crates/pathos-dsp",
     "crates/pathos-measure",
     "crates/pathos-playback",
+    "crates/pathos-plugin-host",
+    "crates/pathos-plugin-ipc",
     "crates/pathos-reaper",
     "crates/pathos-render",
+    "crates/pathos-test-plugin",
 ]
 
 [workspace.package]

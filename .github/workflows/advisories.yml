@@ -19,4 +19,4 @@ jobs:
           persist-credentials: false
       - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
       - name: Check advisories
-        run: nix develop -c cargo deny check advisories
+        run: nix develop -c cargo deny --workspace check advisories

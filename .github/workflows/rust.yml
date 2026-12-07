@@ -34,7 +34,7 @@ jobs:
             echo "::endgroup::"
 
             echo "::group::Check licenses, advisories and sources"
-            cargo deny check
+            cargo deny --workspace check
             echo "::endgroup::"
 
             # Every crate except pathos-core (which runs against the Lean model
@@ -44,10 +44,11 @@ jobs:
             echo "::endgroup::"
 
             # The loom tests run every interleaving of the snapshot hand-off
-            # within their bound and check the invariants of
-            # tla/SnapshotHandoff.tla (ADR 18).
-            echo "::group::Test playback hand-off under loom"
-            RUSTFLAGS="${RUSTFLAGS:-} --cfg loom" cargo test --locked -p pathos-playback --release --target-dir target/loom
+            # and of the ring of plugin blocks within their bound, and check
+            # the invariants of tla/SnapshotHandoff.tla (ADR 18) and of
+            # tla/PluginBlocks.tla (ADR 41).
+            echo "::group::Test the hand-off and the ring under loom"
+            RUSTFLAGS="${RUSTFLAGS:-} --cfg loom" cargo test --locked -p pathos-playback -p pathos-plugin-ipc --release --target-dir target/loom
             echo "::endgroup::"
           '
 
@@ -55,7 +56,8 @@ jobs:
   # here rather than with the differential tests. Their hash tests fail if a
   # render (ADR 15), or the resampler or the id of an asset (ADR 40), depends
   # on the platform, so they run on each architecture and OS that the flake
-  # supports.
+  # supports. So do the tests of the plugin host, which starts processes and
+  # shares memory in a way that depends on the system (ADR 41).
   render:
     strategy:
       fail-fast: false
@@ -73,6 +75,8 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Test the devices, the assets and the render
         run: nix develop -c cargo test --locked -p pathos-dsp -p pathos-assets -p pathos-render
+      - name: Test the plugin host
+        run: nix develop -c cargo test --locked -p pathos-plugin-ipc -p pathos-plugin-host
 
   # Checks that the flake's default package builds (Cargo build flags, runtime
   # wrappers, and bundled assets).
