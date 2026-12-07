@@ -539,7 +539,7 @@ mod tests {
         let score = controller.score(rate);
         let mut block = [[0.0_f32; 2]; 64];
         // Metronome is on, so the start of bar 1 produces a non-silent click.
-        score.render(0, &mut block);
+        score.render(&mut score.new_state(), 0, &mut block);
         assert!(block.iter().any(|&[l, r]| l != 0.0 || r != 0.0));
 
         controller.toggle_loop();

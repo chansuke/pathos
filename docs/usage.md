@@ -36,13 +36,17 @@ bottom, and the keys or the latest message at the bottom. Use `Cmd` instead of `
 ## Playback
 
 - `Space` or the play button plays and stops, and `Home` or the button before
-  it returns to the start. Playback matches the offline render sample for
-  sample.
+  it returns to the start. Playback from the start matches the offline render
+  sample for sample. After a jump to another place, a note is heard from its
+  next start.
+- An edit during playback, such as a new volume, stops the notes that sound
+  and is heard on the notes that start after it. Turning the loop or the
+  metronome on or off stops them too.
 - The top bar shows where the playhead is, as bar, beat and sixteenth, the
   time from the start, and the tempo there.
 - `L` or the `Loop` button loops the selected clip, or every clip when none is
-  selected, and stops looping when a loop is on. The ruler marks the loop. The
-  loop is not saved in the project.
+  selected, and stops looping when a loop is on. The ruler marks the loop. At
+  its end the notes that sound fade out. The loop is not saved in the project.
 - `K` or the `Metronome` button turns the metronome on and off. It clicks on every beat during playback,
   higher on the first beat of each bar, and is not in a rendered file.
 

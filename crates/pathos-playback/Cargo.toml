@@ -13,6 +13,9 @@ cpal = "0.18"
 pathos-core = { path = "../pathos-core", version = "0.1.0" }
 pathos-render = { path = "../pathos-render", version = "0.1.0" }
 
+[dev-dependencies]
+proptest = "1"
+
 [target.'cfg(loom)'.dependencies]
 loom = "0.7"
 

@@ -12,7 +12,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample, StreamConfig};
 use pathos_render::Score;
 
-use crate::engine::{Engine, Transport};
+use crate::engine::{Engine, Snapshot, Transport};
 use crate::handoff::{Publisher, handoff};
 
 /// The samples converted at once from the engine's `f32` to the device's
@@ -38,7 +38,7 @@ fn error(context: &str) -> impl FnOnce(cpal::Error) -> OutputError {
 pub struct Output {
     // Dropped first, so that the audio thread is gone before the publisher.
     _stream: cpal::Stream,
-    publisher: Publisher<Score>,
+    publisher: Publisher<Snapshot>,
     transport: Arc<Transport>,
     sample_rate: NonZeroU32,
 }
@@ -83,9 +83,10 @@ impl Output {
         &self.transport
     }
 
-    /// Plays `score` from the next block on.
+    /// Plays `score` from the next block on. The notes that sound stop, and
+    /// one that started before the block is not heard, as after a seek.
     pub fn publish(&self, score: Score) {
-        self.publisher.publish(score);
+        self.publisher.publish(score.into());
         self.collect();
     }
 

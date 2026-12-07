@@ -10,12 +10,13 @@ permissions:
   contents: read
 
 env:
-  # A pull request mutates only the lines it changes, in the core, the agent
-  # interface, the editor, the measurements and the render: one name and its
-  # paths per line. The schedule mutates the core, the agent interface and
-  # the editor in full (ADR 13).
+  # A pull request mutates only the lines it changes, in the core, the
+  # devices, the agent interface, the editor, the measurements and the
+  # render: one name and its paths per line. The schedule mutates the core,
+  # the agent interface and the editor in full (ADR 13).
   PARTS: |
     core crates/pathos-core
+    dsp crates/pathos-dsp
     agent crates/pathos-agent
     editor src/editor.rs
     measure crates/pathos-measure
@@ -106,6 +107,7 @@ jobs:
             args=()
             case $name in
               core) package=pathos-core ;;
+              dsp) package=pathos-dsp ;;
               agent) package=pathos-agent ;;
               editor)
                 package=pathos
