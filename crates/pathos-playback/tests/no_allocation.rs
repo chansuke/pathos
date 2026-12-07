@@ -9,9 +9,10 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use pathos_core::{Command, Edit, History, PPQ};
-use pathos_playback::engine::{Engine, Transport};
+use pathos_playback::engine::{Engine, Snapshot, Transport};
 use pathos_playback::handoff::handoff;
 use pathos_playback::output::{buffer_len, fill_device};
+use pathos_playback::state::States;
 use pathos_render::Score;
 
 thread_local! {
@@ -90,6 +91,7 @@ fn filling_blocks_neither_allocates_nor_frees() {
     let (publisher, player) = handoff();
     let transport = Arc::new(Transport::default());
     let mut engine = Engine::new(player, transport.clone());
+    let mut states = States::default();
     let mut out_mono = vec![0.0; 10_000];
     let mut out_stereo = vec![0.0; 10_000 * 2];
     let mut out_quad = vec![0.0; 10_000 * 4];
@@ -111,7 +113,8 @@ fn filling_blocks_neither_allocates_nor_frees() {
     }
 
     // Stopped with a published score.
-    publisher.publish(Score::new(history.present(), rate).into());
+    let score = Score::new(history.present(), rate);
+    publisher.publish(Snapshot::new(score, &mut states));
     publisher.collect();
     transport.stop();
     let made = allocations(|| {
@@ -133,7 +136,7 @@ fn filling_blocks_neither_allocates_nor_frees() {
                 .looped(0..PPQ)
                 .with_metronome()
         };
-        publisher.publish(score.into());
+        publisher.publish(Snapshot::new(score, &mut states));
         publisher.collect();
         transport.seek(edit * 1000);
         // Taking a new score, rendering in parts and retiring the old score,
@@ -174,7 +177,7 @@ fn filling_blocks_neither_allocates_nor_frees() {
     let score = Score::new(history.present(), rate).looped(4 * PPQ..4 * PPQ + 1);
     let looped = score.looped_frames().unwrap();
     assert!(looped.end - looped.start < 240, "shorter than a fade");
-    publisher.publish(score.into());
+    publisher.publish(Snapshot::new(score, &mut states));
     publisher.collect();
     transport.seek(looped.start);
     let made = allocations(|| {
@@ -210,4 +213,97 @@ fn filling_blocks_neither_allocates_nor_frees() {
         });
         assert_eq!(made, 0, "fill_device channels={channels}");
     }
+}
+
+/// Edits add, change and remove tracks while 128 notes of each sound. The
+/// engine checks each of these notes against the new snapshot.
+#[test]
+fn an_edit_during_playback_neither_allocates_nor_frees() {
+    let rate = NonZeroU32::new(48_000).unwrap();
+    let (publisher, player) = handoff();
+    let transport = Arc::new(Transport::default());
+    let mut engine = Engine::new(player, transport.clone());
+    let mut states = States::default();
+    let mut history = History::default();
+    let mut out = vec![0.0; 2 * 1000];
+    transport.play();
+    // Plays a new snapshot and returns whether its last block sounds.
+    let mut play = |history: &History, what: &str| {
+        let score = Score::new(history.present(), rate);
+        publisher.publish(Snapshot::new(score, &mut states));
+        let made = allocations(|| {
+            for _ in 0..3 {
+                engine.fill(&mut out[..2 * 256], 2);
+            }
+            engine.fill(&mut out, 2);
+        });
+        assert_eq!(made, 0, "{what}");
+        publisher.collect();
+        out.iter().any(|&sample| sample != 0.0)
+    };
+
+    let add_note = |id, start, pitch| {
+        Edit::Apply(Command::AddNote {
+            id,
+            start,
+            length: 8 * PPQ,
+            pitch,
+            velocity: 90,
+        })
+    };
+    // A track with its clip and its notes.
+    let edits = 2 + 128;
+    for track in 0..3 {
+        history.edit(Edit::Apply(Command::AddTrack)).unwrap();
+        history
+            .edit(Edit::Apply(Command::AddClip {
+                track,
+                start: 0,
+                length: 16 * PPQ,
+            }))
+            .unwrap();
+        // At 120 BPM and 48 kHz a tick is 25 frames, so the notes of each
+        // track start in the first block that plays it.
+        let start = transport.position().div_ceil(25);
+        for pitch in 0..128 {
+            history.edit(add_note(track, start, pitch)).unwrap();
+        }
+        assert!(play(&history, "a new track"));
+    }
+
+    // Half of the notes of the second track go, so they are released, and the
+    // other half stays.
+    let start = history.present().notes(1).next().unwrap().start;
+    for pitch in (0..128).step_by(2) {
+        let remove = Command::RemoveNote {
+            id: 1,
+            start,
+            pitch,
+        };
+        history.edit(Edit::Apply(remove)).unwrap();
+    }
+    assert!(play(&history, "removed notes"));
+    for _ in 0..64 + edits {
+        history.edit(Edit::Undo).unwrap();
+    }
+    assert!(play(&history, "a removed track"));
+    for _ in 0..edits {
+        history.edit(Edit::Redo).unwrap();
+    }
+    assert!(play(&history, "a track that came back"));
+
+    // The first change is past the end of every note, and the second moves
+    // their ends, so all are released.
+    let tempo = Command::SetTempo {
+        tick: 10_000,
+        us_per_quarter: 400_000,
+    };
+    history.edit(Edit::Apply(tempo)).unwrap();
+    assert!(play(&history, "a tempo past the notes"));
+    let tempo = Command::SetTempo {
+        tick: 1000,
+        us_per_quarter: 400_000,
+    };
+    history.edit(Edit::Apply(tempo)).unwrap();
+    assert!(!play(&history, "another tempo"));
 }
