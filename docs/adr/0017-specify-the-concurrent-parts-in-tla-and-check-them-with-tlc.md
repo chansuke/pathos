@@ -126,7 +126,9 @@ Answers to the questions this record left open:
   snapshots and a queue of 3 had 16 268 states and took about 2 seconds, while
   at 40 snapshots and a queue of 6 TLC had not finished after 20 minutes;
   `tla/SnapshotHandoff.cfg` now checks `Snapshots = 30` and `Capacity = 1`
-  (10 447 distinct states in a few seconds).
+  (19 932 distinct states in a few seconds). `tla/SharedStates.cfg` checks the
+  states that the snapshots share (ADR 39) at `Snapshots = 5` and `Tracks = 2`
+  (777 469 distinct states in about a minute and a half on four cores).
 
 The first comparison of tla-ts 0.0.10 with TLC 1.7.4, on `SnapshotHandoff`
 with one worker:

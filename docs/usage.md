@@ -39,9 +39,13 @@ bottom, and the keys or the latest message at the bottom. Use `Cmd` instead of `
   it returns to the start. Playback from the start matches the offline render
   sample for sample. After a jump to another place, a note is heard from its
   next start.
-- An edit during playback, such as a new volume, stops the notes that sound
-  and is heard on the notes that start after it. Turning the loop or the
-  metronome on or off stops them too.
+- An edit during playback is heard from the next block of audio, and the
+  tracks it does not change sound as before. A note that sounds goes on with a
+  new volume or pan. It fades out when the edit removes it, changes where it
+  starts or ends or its pitch, or mutes its track. A new velocity is heard
+  from the next start of the note, and so is a new note that starts before the
+  playhead. Turning the loop or the metronome on or off leaves the notes that
+  sound.
 - The top bar shows where the playhead is, as bar, beat and sixteenth, the
   time from the start, and the tempo there.
 - `L` or the `Loop` button loops the selected clip, or every clip when none is
