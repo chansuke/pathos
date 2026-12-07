@@ -1,13 +1,16 @@
-//! The devices that make and process sound (ADR 38).
+//! The devices that make and process sound (ADR 38), and the conversion of
+//! audio to another sample rate (ADR 40).
 //!
 //! The arithmetic uses only addition, subtraction, multiplication, division,
 //! comparison, the absolute value and conversions of `f32` and `f64`, which
 //! IEEE 754 and Rust define exactly, and no function of the platform's math
-//! library. A device therefore makes the same samples bit for bit on every
-//! platform (ADR 15).
+//! library. The samples are therefore the same bit for bit on every platform
+//! (ADR 15).
 
+mod resample;
 mod triangle;
 
+pub use resample::{MAX_RATIO, ResampleError, resample};
 pub use triangle::{FREQUENCIES, MAX_VOICES, Tone, Triangle, Voices};
 
 /// One sample of the left and of the right channel (ADR 21).

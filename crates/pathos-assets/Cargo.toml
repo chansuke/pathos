@@ -1,0 +1,21 @@
+[package]
+name = "pathos-assets"
+description = "The audio that a project of pathos refers to (ADR 40)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+sha2 = { version = "0.11", default-features = false }
+symphonia = { version = "0.6", default-features = false, features = ["flac"] }
+
+[dev-dependencies]
+flacenc = { version = "0.5", default-features = false }
+hound = "3"
+proptest = "1"
+
+[lints]
+workspace = true

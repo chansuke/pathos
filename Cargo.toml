@@ -27,6 +27,7 @@ workspace = true
 [workspace]
 members = [
     "crates/pathos-agent",
+    "crates/pathos-assets",
     "crates/pathos-core",
     "crates/pathos-dsp",
     "crates/pathos-measure",
@@ -41,6 +42,17 @@ edition = "2024"
 rust-version = "1.99"
 license = "MIT"
 repository = "https://github.com/chansuke/pathos"
+
+# The resampler computes its weights when it starts, which takes most of the
+# time of its tests without optimization.
+[profile.dev.package.pathos-dsp]
+opt-level = 2
+
+# On a broken FLAC file, the decoder can overflow in several places. A release
+# build wraps there, and with this a debug build wraps too. The import relies
+# on the MD5 hash in the file to refuse a wrong result (ADR 40).
+[profile.dev.package.symphonia-bundle-flac]
+overflow-checks = false
 
 # Each crate takes these with `[lints] workspace = true`. clippy.toml lists the
 # methods that are banned and what to call instead.
