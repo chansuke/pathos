@@ -63,8 +63,8 @@ MiniSat, with three or four harnesses running side by side:
 * The Kani workflow lists the harnesses with `cargo kani list` and splits them
   by name. Each harness whose name has `note`, `split_clip`, `plugin` or
   `freeze` runs in its own job, so that these run side by side and each has a
-  runner's memory to itself. The others run one after another in one job. A
-  job named `verify` passes when every harness has passed.
+  runner's memory to itself. The others run one at a time in four batch jobs.
+  A job named `verify` passes when every harness has passed.
 
 This amends ADR 11: Kani checks a split only on clips without notes.
 
