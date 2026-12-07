@@ -9,10 +9,65 @@ on:
 permissions:
   contents: read
 
+env:
+  # A pull request mutates only the lines it changes, in the core, the
+  # devices, the agent interface, the editor, the measurements, the render
+  # and the exchange with the plugin host: one name and its paths per line.
+  # The schedule mutates the core, the agent interface and the editor in
+  # full (ADR 13).
+  PARTS: |
+    core crates/pathos-core
+    dsp crates/pathos-dsp
+    agent crates/pathos-agent
+    editor src/editor.rs
+    measure crates/pathos-measure
+    render crates/pathos-render
+    plugin-ipc crates/pathos-plugin-ipc
+
 jobs:
-  mutants:
+  # Whether there is anything to mutate, so that a pull request that changes
+  # none of the parts does not start the shards.
+  select:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.select.outputs.run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Look for changes to the parts
+        id: select
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          run=false
+          if [ "$EVENT" != pull_request ]; then
+            run=true
+          else
+            while read -r name paths; do
+              [ -n "$name" ] || continue
+              # shellcheck disable=SC2086 # one argument per path
+              git diff --quiet "$BASE_SHA...HEAD" -- $paths || run=true
+            done <<< "$PARTS"
+          fi
+          echo "run=$run" | tee -a "$GITHUB_OUTPUT"
+
+  # Each shard selects the same mutants and tests every Nth of them, so the
+  # shards together test each mutant once. The schedule mutates far more, so
+  # it uses more shards.
+  shard:
+    needs: select
+    if: ${{ needs.select.outputs.run == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(github.event_name == 'pull_request' && '[0, 1, 2, 3]' || '[0, 1, 2, 3, 4, 5, 6, 7]') }}
+    name: shard (${{ matrix.shard }}/${{ strategy.job-total }})
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -26,10 +81,6 @@ jobs:
           save-if: false
       - name: Build the Lean model
         run: nix develop -c lake -d spec build
-      # A pull request mutates only the lines it changes, in the core, the
-      # devices, the agent interface, the editor, the measurements, the
-      # render and the exchange with the plugin host; the schedule mutates the core, the agent interface and the
-      # editor in full (ADR 13).
       - name: Select the mutants
         env:
           EVENT: ${{ github.event_name }}
@@ -41,23 +92,17 @@ jobs:
           fi
           : > "$RUNNER_TEMP/packages.txt"
           while read -r name paths; do
+            [ -n "$name" ] || continue
             # shellcheck disable=SC2086 # one argument per path
             git diff "$BASE_SHA...HEAD" -- $paths > "$RUNNER_TEMP/$name.diff"
             [ -s "$RUNNER_TEMP/$name.diff" ] && echo "$name" >> "$RUNNER_TEMP/packages.txt"
-          done <<'LIST'
-          core crates/pathos-core
-          dsp crates/pathos-dsp
-          agent crates/pathos-agent
-          editor src/editor.rs
-          measure crates/pathos-measure
-          render crates/pathos-render
-          plugin-ipc crates/pathos-plugin-ipc
-          LIST
+          done <<< "$PARTS"
           cat "$RUNNER_TEMP/packages.txt"
       - name: Check that the tests catch each mutant
         env:
           EVENT: ${{ github.event_name }}
           PATHOS_MODEL: ${{ github.workspace }}/spec/.lake/build/bin/pathos-model
+          SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
         run: |
           status=0
           while read -r name; do
@@ -80,13 +125,16 @@ jobs:
             esac
             [ "$EVENT" = pull_request ] && args+=(--in-diff "$RUNNER_TEMP/$name.diff")
             nix develop -c cargo mutants -p "$package" --test-package "$package" \
+              --shard "$SHARD" --sharding round-robin \
               -o "$RUNNER_TEMP/$name" "${args[@]}" || status=1
           done < "$RUNNER_TEMP/packages.txt"
           exit "$status"
       - name: Report the mutants the tests missed
         if: ${{ !cancelled() }}
+        env:
+          SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
         run: |
-          echo "### Mutants" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Mutants, shard $SHARD" >> "$GITHUB_STEP_SUMMARY"
           for out in "$RUNNER_TEMP"/*/mutants.out; do
             [ -d "$out" ] || continue
             name=$(basename "$(dirname "$out")")
@@ -100,3 +148,24 @@ jobs:
               fi
             } >> "$GITHUB_STEP_SUMMARY"
           done
+
+  # The check that a pull request requires: every shard ran and passed, or
+  # none had to run.
+  mutants:
+    needs: [select, shard]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every shard to pass
+        env:
+          SELECT_RESULT: ${{ needs.select.result }}
+          RUN: ${{ needs.select.outputs.run }}
+          SHARD_RESULT: ${{ needs.shard.result }}
+        run: |
+          test "$SELECT_RESULT" = success
+          case $RUN in
+            true) test "$SHARD_RESULT" = success ;;
+            false) test "$SHARD_RESULT" = skipped ;;
+            *) exit 1 ;;
+          esac
