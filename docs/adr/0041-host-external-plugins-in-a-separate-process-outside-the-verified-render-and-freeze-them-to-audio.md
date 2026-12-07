@@ -53,6 +53,55 @@ the host dies, the app keeps playing the other tracks and can start the host
 again. A plugin's own window is opened by the host process as a window of its
 own, not inside the window that gpui draws.
 
+Each plugin has a host process of its own, so a crash costs one track. The app
+talks to it over a socket that the host inherits, since plugins print to the
+standard output. The messages have a version and a largest length, and neither
+process trusts what the other sends. The app ends a host that breaks the
+protocol, does not answer in time, or leaves a block of playback waiting for
+two seconds. A host ends at once when the app does, even while its plugin
+hangs. The app finds the host's program in the folder of its own.
+
+The shared memory has no name that another process could open, its size cannot
+change, and each host gets new memory, so an old host cannot reach that of a
+new one. It holds a ring of four slots, all of it atomics, and each slot has
+two sequence numbers: the app sets one when the block is ready for the host,
+and the host sets the other when the result is ready. A result is used only if
+the second number is exactly that of the block, so it is never played as
+another block. `tla/PluginBlocks.tla` specifies the ring. After each block that
+it sends, the app wakes the host with one write to a pipe that does not wait.
+The write is lost only when the pipe is full of bytes that the host has not
+read, and the host looks for blocks after it has read, so it still sees the
+block.
+
+Every block carries its notes and parameter changes at exact frames:
+
+* In playback, each call of the audio thread sends one block and plays the
+  result of the block that the call before it sent, so the delay is one block.
+  All blocks have the same length. A result that is not ready is silence and
+  is never played later.
+* A block is not sent when the ring is full or the block is not valid. Its
+  notes and parameter changes are then lost, the app is told, and it sends the
+  parameters again. The next block that is sent first tells the host to stop
+  every key that had a note-on since the notes were last stopped, so no note
+  hangs. Notes that should have gone on are cut short.
+* A seek drops the result that is due and resets the plugin before the next
+  block that is sent.
+* A block that the plugin fails to process, or that holds a sample that is not
+  finite, is silence and is reported.
+
+Freezing sends one block at a time to a host of its own and waits for each, up
+to a deadline and unless it is cancelled. It gives every frame or an error,
+and after an error it gives nothing more. The plugin is told that it renders
+offline if it has CLAP's render extension, and it is reset before frame 0,
+after its state was loaded. The app drops as many frames from the start as the
+latency that the plugin reports. A restart that the plugin asks for during
+playback is done between blocks, and the app is told the new latency; during
+a freeze it is put off.
+
+At first, the host takes only instruments: no audio input, one output that is
+stereo or mono, and notes in CLAP's form or as MIDI. A mono output plays on
+both sides. Other plugins are refused with the reason.
+
 The formats come in this order:
 
 1. CLAP, because it is a C interface under the MIT license, the same on Linux
@@ -106,10 +155,15 @@ plugin otherwise.
   to play on, with silence on the plugin's track.
 * A test renders a project with a frozen plugin track without the plugin and
   expects the stored hash.
-* `tests/architecture.rs` allows the crates that bind plugin formats only as
-  dependencies of `pathos-plugin-host`.
-* `tests/no_allocation.rs` covers the audio thread while it exchanges blocks
-  with the host.
+* `tests/architecture.rs` and `deny.toml` allow the crates that bind plugin
+  formats only as dependencies of `pathos-plugin-host` and of the plugin that
+  its tests load, which is never shipped.
+* CI checks `tla/PluginBlocks.tla` with TLC: the app never takes a result that
+  is being written, plays a block out of place, waits for the host or loses a
+  note-off for good, and a host that has not stopped does every block. The
+  loom tests of `pathos-plugin-ipc` check the ring on weak memory.
+* `crates/pathos-plugin-host/tests/no_allocation.rs` covers the audio thread
+  while it exchanges blocks with the host.
 * Locally, as for ADR 34, REAPER loads the same plugin with the same state
   from a converted project, and the two renders are compared by measurements,
   to check the host's timing of events and its compensation of delay.

@@ -1,0 +1,210 @@
+//! The process that loads one plugin for pathos (ADR 41). pathos starts it
+//! and passes it the control channel, the shared memory and the wake-up
+//! pipes. It is of no use alone.
+//!
+//! It has three threads. The main thread makes every call into the plugin
+//! that CLAP reserves for it. The audio thread processes the blocks. A third
+//! one reads the control channel and ends the process when the channel
+//! closes, so that a plugin that hangs cannot outlive the app.
+
+mod audio;
+mod callbacks;
+mod plugin;
+
+use std::os::fd::AsFd;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::mpsc::{self, TryRecvError};
+use std::thread;
+use std::time::Duration;
+
+use pathos_plugin_ipc::channel::{Channel, ChannelError};
+use pathos_plugin_ipc::memory::SharedRing;
+use pathos_plugin_ipc::message::{Reply, Request};
+use pathos_plugin_ipc::process::{HostEnds, end_now, inherit};
+use pathos_plugin_ipc::ring::Receiver;
+use pathos_plugin_ipc::wait::{Deadline, Sleeper, Waker};
+
+use crate::audio::Exchange;
+use crate::callbacks::Asked;
+use crate::plugin::{Failure, Plugin, failed};
+
+/// Ends the process when it is dropped, so that it does not go on without one
+/// of its threads. A panic drops it too.
+pub struct EndsWithThread;
+
+impl Drop for EndsWithThread {
+    fn drop(&mut self) {
+        end_now();
+    }
+}
+
+/// How long the app may take to read what the host sends.
+const SEND_LIMIT: Duration = Duration::from_secs(60);
+
+fn main() -> ExitCode {
+    let started = inherit(std::env::args_os().skip(1)).and_then(Host::new);
+    match started {
+        Ok((host, requests)) => host.run(&requests),
+        Err(error) => {
+            eprintln!("pathos-plugin-host: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// What the first activation takes.
+struct Ends {
+    ring: SharedRing,
+    sleeper: Sleeper,
+    done: Waker,
+}
+
+struct Host {
+    control: Channel,
+    asked: Arc<Asked>,
+    waker: Waker,
+    ends: Option<Ends>,
+    plugin: Option<Plugin>,
+}
+
+impl Host {
+    /// Starts the thread that reads the control channel. It wakes the main
+    /// thread, which is this one, after each request.
+    fn new(ends: HostEnds) -> std::io::Result<(Self, mpsc::Receiver<Request>)> {
+        let mut requests = Channel::try_from(ends.control.as_fd().try_clone_to_owned()?)?;
+        let (sender, receiver) = mpsc::channel();
+        let main = thread::current();
+        thread::Builder::new()
+            .name("control".to_owned())
+            .spawn(move || {
+                // Only this thread finds out that the app is gone.
+                let _ends = EndsWithThread;
+                loop {
+                    match requests.receive(Deadline::after(Duration::MAX)) {
+                        Ok(request) => {
+                            if sender.send(request).is_err() {
+                                return;
+                            }
+                            main.unpark();
+                        }
+                        Err(ChannelError::TimedOut) => {}
+                        // The app is gone, or it broke the protocol.
+                        Err(_) => end_now(),
+                    }
+                }
+            })?;
+        let host = Self {
+            control: ends.control,
+            asked: Asked::new(),
+            waker: ends.waker,
+            ends: Some(Ends {
+                ring: ends.ring,
+                sleeper: ends.sleeper,
+                done: ends.done,
+            }),
+            plugin: None,
+        };
+        Ok((host, receiver))
+    }
+
+    fn run(mut self, requests: &mpsc::Receiver<Request>) -> ExitCode {
+        self.send(&Reply::Ready);
+        loop {
+            match requests.try_recv() {
+                Ok(Request::Shutdown) => return ExitCode::SUCCESS,
+                Ok(request) => {
+                    let reply = self.answer(request);
+                    self.send(&reply.unwrap_or_else(|reason| failed(&reason)));
+                }
+                // A wake-up that comes after the look above ends the next
+                // `park` at once, so none is lost.
+                Err(TryRecvError::Empty) => {
+                    if !self.serve() {
+                        return ExitCode::FAILURE;
+                    }
+                    thread::park();
+                }
+                Err(TryRecvError::Disconnected) => return ExitCode::FAILURE,
+            }
+        }
+    }
+
+    /// Does what the plugin has asked for. Returns `false` if the plugin
+    /// cannot go on.
+    fn serve(&mut self) -> bool {
+        let Some(plugin) = &mut self.plugin else {
+            return true;
+        };
+        match plugin.serve() {
+            Ok(news) => {
+                for news in news {
+                    self.send(&news);
+                }
+                true
+            }
+            Err(reason) => {
+                eprintln!("pathos-plugin-host: {reason}");
+                false
+            }
+        }
+    }
+
+    fn send(&mut self, reply: &Reply) {
+        match self.control.send(reply, Deadline::after(SEND_LIMIT)) {
+            Ok(()) => {}
+            Err(ChannelError::NotSent(error)) => {
+                let reason = failed(&format!("the answer cannot be sent: {error}"));
+                if self
+                    .control
+                    .send(&reason, Deadline::after(SEND_LIMIT))
+                    .is_err()
+                {
+                    end_now();
+                }
+            }
+            Err(_) => end_now(),
+        }
+    }
+
+    fn answer(&mut self, request: Request) -> Result<Reply, Failure> {
+        match request {
+            Request::List { file } => return plugin::list(&file).map(Reply::Plugins),
+            Request::Load { file, id } => {
+                if self.plugin.is_some() {
+                    return Err("this host has a plugin already".to_owned());
+                }
+                let waker = self.waker.as_fd().try_clone_to_owned();
+                let waker = waker.map_err(|error| error.to_string())?.into();
+                let plugin = Plugin::load(&file, &id, self.asked.clone(), waker)?;
+                self.plugin = Some(plugin);
+                return Ok(Reply::Done);
+            }
+            _ => {}
+        }
+        let plugin = self.plugin.as_mut().ok_or("no plugin is loaded")?;
+        match request {
+            Request::Activate(activation) => {
+                let ends = self.ends.take().ok_or("the plugin was activated before")?;
+                let exchange = Exchange {
+                    receiver: Receiver::new(ends.ring, activation.max_frames as usize),
+                    sleeper: ends.sleeper,
+                    done: ends.done,
+                    keys: 0,
+                    time: 0,
+                };
+                plugin.activate(activation, exchange).map(Reply::Latency)
+            }
+            Request::SaveState => plugin.save_state().map(Reply::State),
+            Request::LoadState(state) => plugin.load_state(&state).map(|()| Reply::Done),
+            Request::Parameters => Ok(Reply::Parameters(plugin.parameters())),
+            Request::Latency if !plugin.is_active() => {
+                Err("the latency is known only once the plugin is active".to_owned())
+            }
+            Request::Latency => Ok(Reply::Latency(plugin.latency())),
+            Request::List { .. } | Request::Load { .. } | Request::Shutdown => {
+                Err("the request was handled before".to_owned())
+            }
+        }
+    }
+}
