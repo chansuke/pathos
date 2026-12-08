@@ -5,11 +5,11 @@
 use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
 use std::os::fd::AsFd;
 use std::sync::mpsc;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
 
-use pathos_plugin_ipc::block::{Event, EventKind, Frame};
+use pathos_plugin_ipc::block::{Event, EventKind, Frame, Transport};
 use pathos_plugin_ipc::memory::SharedRing;
 use pathos_plugin_ipc::ring::{Before, Receiver, Sender, Taken};
 use pathos_plugin_ipc::wait::pipe;
@@ -27,10 +27,18 @@ const MAX: usize = 256;
 /// allocations is that of all of them.
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
+/// A test that failed may have left its audio thread running, which the
+/// count would see, so the tests after it fail at once.
+fn alone() -> MutexGuard<'static, ()> {
+    ONE_AT_A_TIME
+        .lock()
+        .expect("an earlier test with an audio thread failed")
+}
+
 /// The app's end and the plugin.
 struct Test {
     // It is dropped first, while the audio thread can still be woken.
-    plugin: Plugin,
+    plugin: Option<Plugin>,
     sender: Sender<SharedRing>,
     waker: Waker,
     done: mpsc::Receiver<()>,
@@ -38,7 +46,7 @@ struct Test {
 }
 
 fn activate(id: &str, mode: Mode) -> Test {
-    let alone = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let alone = alone();
     let name = format!("{DLL_PREFIX}pathos_test_plugin{DLL_SUFFIX}");
     let file = std::env::current_exe().unwrap().with_file_name(name);
     let (sleeper, waker) = pipe().unwrap();
@@ -63,7 +71,7 @@ fn activate(id: &str, mode: Mode) -> Test {
     allocations::start_again();
     plugin.activate(activation, exchange).unwrap();
     Test {
-        plugin,
+        plugin: Some(plugin),
         sender: Sender::new(ring),
         waker,
         done: receives,
@@ -71,13 +79,39 @@ fn activate(id: &str, mode: Mode) -> Test {
     }
 }
 
+impl Drop for Test {
+    /// Stopping the audio thread of a test that failed can wait for ever,
+    /// since what failed can be the wake-up that stops it. So that the test
+    /// ends, its plugin is left behind.
+    fn drop(&mut self) {
+        if thread::panicking() {
+            std::mem::forget(self.plugin.take());
+        }
+    }
+}
+
 impl Test {
+    fn plugin(&mut self) -> &mut Plugin {
+        self.plugin
+            .as_mut()
+            .expect("the plugin is dropped only with the test")
+    }
+
     /// Sends one block, and returns its result once it is done.
     fn process(&mut self, event: Option<EventKind>, frames: usize) -> (Taken, Vec<Frame>) {
+        self.process_in_song(event, None, frames)
+    }
+
+    fn process_in_song(
+        &mut self,
+        event: Option<EventKind>,
+        transport: Option<Transport>,
+        frames: usize,
+    ) -> (Taken, Vec<Frame>) {
         let event = event.map(|kind| Event { frame: 0, kind });
         let sent = self
             .sender
-            .send(frames, event.as_slice(), Before::default())
+            .send(frames, event.as_slice(), transport, Before::default())
             .unwrap();
         self.waker.wake();
         self.done.recv_timeout(Duration::from_secs(15)).unwrap();
@@ -110,8 +144,13 @@ fn expected(age: u64) -> Frame {
 fn the_audio_thread_neither_allocates_nor_frees_with_many_ports() {
     for id in [ID, MOST_PORTS, MOST_CHANNELS] {
         let mut test = activate(id, Mode::Playback);
-        for frames in [1, MAX, 17, MAX] {
-            let (taken, out) = test.process(on(), frames);
+        let song = Transport {
+            beats: 1.5,
+            seconds: 0.75,
+            tempo: 120.0,
+        };
+        for (frames, song) in [(1, None), (MAX, None), (17, Some(song)), (MAX, Some(song))] {
+            let (taken, out) = test.process_in_song(on(), song, frames);
             assert_eq!(taken, Taken::Sound, "{id}");
             assert_ne!(out, vec![[0.0; 2]; frames], "{id}");
         }
@@ -119,7 +158,7 @@ fn the_audio_thread_neither_allocates_nor_frees_with_many_ports() {
         assert_eq!(allocations::count(), 0, "{id}");
     }
     // The count does see what an audio thread does.
-    let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let _alone = alone();
     allocations::start_again();
     thread::spawn(|| {
         crate::callbacks::become_audio_thread();
@@ -137,18 +176,25 @@ fn no_block_is_processed_between_a_change_of_the_ports_and_the_restart() {
         let mut test = activate(OUTPUTS, Mode::Playback);
         let (taken, _) = test.process(change(PORTS_NOW, INPUTS), MAX);
         assert_eq!(taken, Taken::Sound);
-        test.plugin.call_back();
-        test.plugin.asked.restart.store(asks_too, Ordering::Release);
+        test.plugin().call_back();
+        test.plugin()
+            .asked
+            .restart
+            .store(asks_too, Ordering::Release);
         for _ in 0..3 {
             assert_eq!(test.process(on(), MAX).0, Taken::Failed);
         }
-        assert_eq!(test.plugin.serve(), Ok(vec![Reply::Restarted(0)]));
+        assert_eq!(test.plugin().serve(), Ok(vec![Reply::Restarted(0)]));
         let (taken, out) = test.process(on(), MAX);
         assert_eq!(taken, Taken::Sound);
         for (age, out) in (0..).zip(out) {
             assert_eq!(out, expected(age));
         }
-        assert_eq!(test.plugin.serve(), Ok(Vec::new()), "one restart is enough");
+        assert_eq!(
+            test.plugin().serve(),
+            Ok(Vec::new()),
+            "one restart is enough"
+        );
     }
 }
 
@@ -157,7 +203,7 @@ fn a_change_of_the_ports_in_a_freeze_is_a_failure_with_the_reason() {
     let mut test = activate(OUTPUTS, Mode::Offline);
     test.process(change(PORTS_NOW, INPUTS), MAX);
     let reason = "the plugin changed its audio ports while it rendered offline";
-    assert_eq!(test.plugin.serve(), Err(reason.to_owned()));
+    assert_eq!(test.plugin().serve(), Err(reason.to_owned()));
     assert_eq!(test.process(on(), MAX).0, Taken::Failed);
 }
 
@@ -167,6 +213,6 @@ fn ports_that_are_not_supported_after_a_restart_are_a_failure_with_the_reason() 
     test.process(change(PORTS, SURROUND), MAX);
     let reason = "only mono and stereo are supported, and the main output of this plugin has \
                   6 channels";
-    assert_eq!(test.plugin.serve(), Err(reason.to_owned()));
-    assert!(!test.plugin.is_active());
+    assert_eq!(test.plugin().serve(), Err(reason.to_owned()));
+    assert!(!test.plugin().is_active());
 }

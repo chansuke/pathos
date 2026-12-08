@@ -3,8 +3,9 @@
 //!
 //! For playback, [`Host::playback`] gives a [`Playback`] for the audio thread,
 //! and a thread that may wait calls [`Host::check`] regularly. For freezing,
-//! start a host of its own, load the plugin and the state, and take an
-//! [`Offline`] from [`Host::offline`].
+//! start a host of its own, load the plugin and the state, set the parameters
+//! that changed since the state, and take an [`Offline`] from
+//! [`Host::offline`].
 
 use std::ffi::OsString;
 use std::fmt;
@@ -19,7 +20,7 @@ use std::time::Duration;
 
 use rustix::event::PollFlags;
 
-use crate::block::{Event, Frame};
+use crate::block::{Event, Frame, Transport};
 use crate::channel::{Channel, ChannelError};
 use crate::memory::SharedRing;
 use crate::message::{Activation, BadMessage, Mode, Parameter, PluginInfo, Reply, Request};
@@ -77,6 +78,8 @@ pub enum Status {
     Running,
     /// The app stopped it.
     Stopped,
+    /// The app cancelled a wait for it, so it was killed.
+    Cancelled,
     /// It exited or crashed by itself.
     Exited(ExitStatus),
     /// It did not answer in time, so it was killed.
@@ -90,6 +93,7 @@ impl fmt::Display for Status {
         match self {
             Self::Running => write!(f, "the plugin host runs"),
             Self::Stopped => write!(f, "the plugin host was stopped"),
+            Self::Cancelled => write!(f, "the work of the plugin host was cancelled"),
             Self::Exited(status) => write!(f, "the plugin host ended: {status}"),
             Self::Hung => write!(f, "the plugin host did not answer in time"),
             Self::Broken(reason) => write!(f, "the plugin host broke the protocol: {reason}"),
@@ -174,7 +178,7 @@ struct Run {
 }
 
 impl Run {
-    fn start(program: &HostProgram) -> io::Result<Self> {
+    fn start(program: &HostProgram, cancel: Option<Cancel>) -> io::Result<Self> {
         let (control, host_control) = UnixStream::pair()?;
         let (ring, memory) = SharedRing::create()?;
         let (sleeper, waker) = pipe()?;
@@ -198,7 +202,7 @@ impl Run {
         // an error that `Waker::wake` ignores.
         Ok(Self {
             process,
-            control: Channel::new(control)?,
+            control: Channel::cancellable(control, cancel)?,
             ring,
             waker,
             done: Some(done),
@@ -230,6 +234,7 @@ impl Run {
 /// it ends the process and reaps it.
 pub struct Host {
     program: HostProgram,
+    cancel: Option<Cancel>,
     run: Option<Run>,
     status: Status,
     news: News,
@@ -241,8 +246,29 @@ pub struct Host {
 impl Host {
     /// Starts a host and waits until it is ready.
     pub fn start(program: HostProgram, deadline: Deadline) -> Result<Self, HostError> {
+        Self::start_with(program, None, deadline)
+    }
+
+    /// The same, but `cancel` ends every wait for this host, and for those
+    /// that [`restart`](Self::restart) starts. The call that finds it ends
+    /// the host with [`Status::Cancelled`]. Nothing is started if it was
+    /// cancelled before.
+    pub fn start_cancellable(
+        program: HostProgram,
+        cancel: Cancel,
+        deadline: Deadline,
+    ) -> Result<Self, HostError> {
+        Self::start_with(program, Some(cancel), deadline)
+    }
+
+    fn start_with(
+        program: HostProgram,
+        cancel: Option<Cancel>,
+        deadline: Deadline,
+    ) -> Result<Self, HostError> {
         let mut host = Self {
             program,
+            cancel,
             run: None,
             status: Status::Stopped,
             news: News::default(),
@@ -254,7 +280,13 @@ impl Host {
     }
 
     fn start_run(&mut self, deadline: Deadline) -> Result<(), HostError> {
-        self.run = Some(Run::start(&self.program).map_err(HostError::Start)?);
+        if let Some(cancel) = &self.cancel
+            && cancel.is_cancelled().map_err(HostError::Io)?
+        {
+            return Err(self.end(Status::Cancelled));
+        }
+        let run = Run::start(&self.program, self.cancel.clone());
+        self.run = Some(run.map_err(HostError::Start)?);
         self.status = Status::Running;
         self.news = News::default();
         match self.reply(deadline)? {
@@ -367,6 +399,19 @@ impl Host {
             }
             other => Err(self.unexpected(&other)),
         }
+    }
+
+    /// Sets the parameters with these identifiers all at once. The plugin must
+    /// be loaded and must not have been activated, so that a latency that
+    /// changes with them applies from the first frame. Load a state before.
+    /// If one of them cannot be set, the plugin gets none. A restart does not
+    /// set them again.
+    pub fn set_parameters(
+        &mut self,
+        parameters: &[(u32, f64)],
+        deadline: Deadline,
+    ) -> Result<(), HostError> {
+        self.request_done(&Request::SetParameters(parameters.to_vec()), deadline)
     }
 
     pub fn parameters(&mut self, deadline: Deadline) -> Result<Vec<Parameter>, HostError> {
@@ -540,6 +585,7 @@ impl Host {
             ChannelError::NotSent(error) => HostError::TooLong(error),
             ChannelError::Closed => self.end_exited(),
             ChannelError::TimedOut => self.end(Status::Hung),
+            ChannelError::Cancelled => self.end(Status::Cancelled),
             ChannelError::Bad(_) | ChannelError::Io(_) => {
                 self.end(Status::Broken(error.to_string()))
             }
@@ -634,7 +680,7 @@ impl Playback {
             let (true, false) = (self.player.is_due(), ended) else {
                 return Ok(false);
             };
-            if wait([self.done.as_fd()], PollFlags::IN, deadline)?.is_none() {
+            if wait([(self.done.as_fd(), PollFlags::IN)], deadline)?.is_none() {
                 return Ok(self.player.is_ready());
             }
             let (true, false) = (self.done.sleep()?, deadline.has_passed()) else {
@@ -716,12 +762,13 @@ impl Offline {
     }
 
     /// Fills `out` with the frames of the next block, whose events are
-    /// `events`. Blocks can have different lengths. The plugin is reset
+    /// `events`. `transport` is the song at its first frame. Blocks can have different lengths. The plugin is reset
     /// before the first one. After any error but [`OfflineError::Invalid`],
     /// every later call fails.
     pub fn render(
         &mut self,
         events: &[Event],
+        transport: Transport,
         out: &mut [Frame],
         deadline: Deadline,
         cancel: &Cancel,
@@ -729,7 +776,7 @@ impl Offline {
         if self.progress == Progress::Failed {
             return Err(OfflineError::AfterAnError);
         }
-        let result = self.try_render(events, out, deadline, cancel);
+        let result = self.try_render(events, transport, out, deadline, cancel);
         match result {
             Ok(()) => self.progress = Progress::Later,
             Err(OfflineError::Invalid) => {}
@@ -741,6 +788,7 @@ impl Offline {
     fn try_render(
         &mut self,
         events: &[Event],
+        transport: Transport,
         out: &mut [Frame],
         deadline: Deadline,
         cancel: &Cancel,
@@ -752,7 +800,8 @@ impl Offline {
             stop_notes: false,
             reset: self.progress == Progress::First,
         };
-        let sent = match self.sender.send(out.len(), events, before) {
+        let transport = Some(transport);
+        let sent = match self.sender.send(out.len(), events, transport, before) {
             Ok(sent) => sent,
             Err(NotSent::Invalid) => return Err(OfflineError::Invalid),
             // Each block is taken before the next is sent, so a full ring
@@ -779,8 +828,8 @@ impl Offline {
             if self.ended.load(Ordering::Acquire) {
                 return Err(OfflineError::Ended);
             }
-            let files = [cancel.as_fd(), self.done.as_fd()];
-            match wait(files, PollFlags::IN, deadline).map_err(OfflineError::Io)? {
+            let files = [cancel.as_fd(), self.done.as_fd()].map(|file| (file, PollFlags::IN));
+            match wait(files, deadline).map_err(OfflineError::Io)? {
                 None => return Err(OfflineError::TimedOut),
                 Some(0) => return Err(OfflineError::Cancelled),
                 Some(_) => {}
@@ -858,11 +907,15 @@ mod tests {
     /// A host whose process stops itself at once and so never answers. The
     /// test answers for it, through the other end of its channel.
     fn fake() -> (Host, Channel, UnixStream) {
-        fake_that("kill -STOP $$")
+        fake_that("kill -STOP $$", None)
+    }
+
+    fn cancellable_fake(cancel: &Cancel) -> (Host, Channel, UnixStream) {
+        fake_that("kill -STOP $$", Some(cancel.clone()))
     }
 
     /// The same, but its process runs a script.
-    fn fake_that(script: &str) -> (Host, Channel, UnixStream) {
+    fn fake_that(script: &str, cancel: Option<Cancel>) -> (Host, Channel, UnixStream) {
         let mut command = Command::new("sh");
         command.args(["-c", script, "sh"]);
         let (control, theirs) = UnixStream::pair().unwrap();
@@ -881,7 +934,7 @@ mod tests {
             program: HostProgram::new("sh"),
             run: Some(Run {
                 process,
-                control: Channel::new(control).unwrap(),
+                control: Channel::cancellable(control, cancel.clone()).unwrap(),
                 ring,
                 waker,
                 done: Some(done),
@@ -889,6 +942,7 @@ mod tests {
                 mode: None,
                 watch: Watch::default(),
             }),
+            cancel,
             status: Status::Running,
             news: News::default(),
             loaded: None,
@@ -898,8 +952,78 @@ mod tests {
         (host, Channel::new(theirs).unwrap(), raw)
     }
 
+    const START: Transport = Transport {
+        beats: 0.0,
+        seconds: 0.0,
+        tempo: 120.0,
+    };
+
     fn passed() -> Deadline {
         Deadline::after(Duration::ZERO)
+    }
+
+    fn is_cancelled<T>(result: &Result<T, HostError>) -> bool {
+        matches!(result, Err(HostError::Ended(Status::Cancelled)))
+    }
+
+    #[test]
+    fn nothing_is_started_after_a_cancel() {
+        let cancel = Cancel::new().unwrap();
+        cancel.cancel();
+        let program = HostProgram::new("/nonexistent/pathos-plugin-host");
+        let started = Host::start_cancellable(program, cancel.clone(), soon());
+        assert!(is_cancelled(&started), "{:?}", started.err());
+
+        let (mut host, _control, _raw) = cancellable_fake(&cancel);
+        host.program = HostProgram::new("/nonexistent/pathos-plugin-host");
+        assert!(is_cancelled(&host.restart(soon())));
+        assert_eq!(*host.status(), Status::Cancelled);
+    }
+
+    #[test]
+    fn a_cancel_ends_the_host_even_if_its_answer_is_there() {
+        type Ask = fn(&mut Host) -> Option<Status>;
+        let asks: [Ask; 2] = [
+            |host| match host.latency(soon()) {
+                Err(HostError::Ended(status)) => Some(status),
+                _ => None,
+            },
+            |host| Some(host.check(Duration::ZERO).clone()),
+        ];
+        for ask in asks {
+            let cancel = Cancel::new().unwrap();
+            let (mut host, mut control, _raw) = cancellable_fake(&cancel);
+            let ended = host.run.as_ref().map(|run| run.ended.clone()).unwrap();
+            control.send(&Reply::StateChanged, soon()).unwrap();
+            control.send(&Reply::Latency(5), soon()).unwrap();
+            cancel.cancel();
+            assert_eq!(ask(&mut host), Some(Status::Cancelled));
+            assert_eq!(host.process_id(), None);
+            assert!(ended.load(Ordering::Acquire), "the audio thread is told");
+            assert!(is_cancelled(&host.parameters(soon())), "it stays so");
+        }
+    }
+
+    /// The answer is sent only after the cancel, so a request that returns it
+    /// did not look at the cancel between two messages.
+    #[test]
+    fn a_cancel_is_found_while_messages_keep_arriving() {
+        let cancel = Cancel::new().unwrap();
+        let (mut host, mut control, _raw) = cancellable_fake(&cancel);
+        let sends = std::thread::spawn(move || {
+            // The socket does not hold this many, so some have been read.
+            for _ in 0..100_000 {
+                control.send(&Reply::StateChanged, soon()).unwrap();
+            }
+            cancel.cancel();
+            // The host can end before it has taken these.
+            for reply in [Reply::StateChanged, Reply::Latency(5)] {
+                let _ = control.send(&reply, soon());
+            }
+        });
+        let result = host.latency(soon());
+        assert!(is_cancelled(&result), "{result:?}");
+        sends.join().unwrap();
     }
 
     #[test]
@@ -947,7 +1071,7 @@ mod tests {
             (host, ends, wakes)
         };
         let is_left = |done: &Sleeper| {
-            let ready = wait([done.as_fd()], PollFlags::IN, passed());
+            let ready = wait([(done.as_fd(), PollFlags::IN)], passed());
             ready.unwrap().is_some()
         };
         let mut out = [[0.0; 2]; 4];
@@ -955,7 +1079,7 @@ mod tests {
         let (_host, ends, _wakes) = start(Mode::Offline);
         let mut offline = Offline::new(ends);
         let cancel = Cancel::new().unwrap();
-        let error = offline.render(&[], &mut out, passed(), &cancel);
+        let error = offline.render(&[], START, &mut out, passed(), &cancel);
         assert!(matches!(error, Err(OfflineError::TimedOut)), "{error:?}");
         assert!(is_left(&offline.done), "offline");
 
@@ -977,14 +1101,14 @@ mod tests {
         let (playback, _) = host.playback(48_000, 4, soon()).unwrap();
         wakes.wake();
         assert!(!playback.wait_until_ready(passed()).unwrap());
-        let left = wait([playback.done.as_fd()], PollFlags::IN, passed());
+        let left = wait([(playback.done.as_fd(), PollFlags::IN)], passed());
         assert_eq!(left.unwrap(), Some(0), "the byte was read");
     }
 
     #[test]
     fn a_host_that_exits_is_found_even_if_its_channel_stays_open() {
         use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
-        let (mut host, _control, _raw) = fake_that("exit 3");
+        let (mut host, _control, _raw) = fake_that("exit 3", None);
         let id = host.process_id().and_then(|id| i32::try_from(id).ok());
         let pid = WaitId::Pid(id.and_then(Pid::from_raw).unwrap());
         // It waits for the exit and leaves the process to be reaped.
@@ -1013,10 +1137,11 @@ mod tests {
     #[test]
     fn an_answer_to_another_request_ends_the_host() {
         type Ask = fn(&mut Host) -> Option<HostError>;
-        let asks: [Ask; 6] = [
+        let asks: [Ask; 7] = [
             |host| host.list(Path::new("a"), soon()).err(),
             |host| host.load(Path::new("a"), "a", soon()).err(),
             |host| host.save_state(soon()).err(),
+            |host| host.set_parameters(&[(1, 0.5)], soon()).err(),
             |host| host.parameters(soon()).err(),
             |host| host.latency(soon()).err(),
             |host| host.playback(48_000, 64, soon()).err(),
@@ -1082,7 +1207,7 @@ mod tests {
             let mut ends = host.activate(48_000, 4, mode, soon()).unwrap().0;
             assert_eq!(*host.check(HANG * 2), Status::Running, "no block waits");
             let mut sender = Sender::new(ends.ring.clone());
-            sender.send(4, &[], Before::default()).unwrap();
+            sender.send(4, &[], None, Before::default()).unwrap();
             ends.max_frames = 4;
             let expected = if hangs { Status::Hung } else { Status::Running };
             assert_eq!(*host.check(HANG), expected);
@@ -1135,6 +1260,7 @@ mod tests {
         let texts = [
             (Status::Running.to_string(), "runs"),
             (Status::Stopped.to_string(), "stopped"),
+            (Status::Cancelled.to_string(), "cancelled"),
             (exited.to_string(), "signal: 9"),
             (Status::Hung.to_string(), "in time"),
             (

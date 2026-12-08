@@ -6,6 +6,7 @@ use std::ffi::CStr;
 use clack_extensions::audio_ports::{
     AudioPortFlags, AudioPortInfo, AudioPortInfoWriter, AudioPortType,
 };
+use clack_plugin::plugin::features::{AUDIO_EFFECT, INSTRUMENT, STEREO as STEREO_FEATURE};
 use clack_plugin::prelude::*;
 
 #[derive(Clone, Copy)]
@@ -37,9 +38,21 @@ const MONO: Port = typed(1, c"mono");
 const STEREO: Port = typed(2, c"stereo");
 const WIDE: Port = port(64);
 
+/// What the plugin does when the host wants to render offline.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Offline {
+    Works,
+    /// It says that it works only in real time.
+    RealTimeOnly,
+    /// It refuses only once the host sets the mode.
+    Refuses,
+}
+
 /// What one plugin of the file has.
 pub struct Layout {
     pub id: &'static str,
+    /// The list of features, or `None` if the plugin has no list.
+    pub features: Option<&'static [&'static CStr]>,
     pub inputs: &'static [Port],
     pub outputs: &'static [Port],
     /// The output with the flag for the main one.
@@ -51,6 +64,10 @@ pub struct Layout {
     /// The same, but the plugin changes in its first `on_main_thread` after
     /// the activation.
     pub becomes_later: Option<&'static str>,
+    /// Whether making the plugin hangs. It first starts another process and
+    /// prints [`HANGS`](crate::HANGS).
+    pub hangs: bool,
+    pub offline: Offline,
 }
 
 impl Layout {
@@ -85,12 +102,15 @@ impl Layout {
 
 const DEFAULT: Layout = Layout {
     id: crate::ID,
+    features: Some(&[INSTRUMENT]),
     inputs: &[],
     outputs: &[STEREO],
     flagged: Some(0),
     takes_notes: true,
     becomes: None,
     becomes_later: None,
+    hangs: false,
+    offline: Offline::Works,
 };
 
 pub const OUTPUTS: &str = "pathos.test-plugin.outputs";
@@ -127,6 +147,10 @@ pub const TOO_MANY_CHANNELS: &str = "pathos.test-plugin.too-many-channels";
 pub const EFFECT: &str = "pathos.test-plugin.effect";
 /// Says in every activation that its ports have changed.
 pub const RESTLESS: &str = "pathos.test-plugin.restless";
+pub const REAL_TIME_ONLY: &str = "pathos.test-plugin.real-time-only";
+pub const REFUSES_OFFLINE: &str = "pathos.test-plugin.refuses-offline";
+/// Cannot be loaded, since making it hangs.
+pub const HANGS_ON_LOAD: &str = "pathos.test-plugin.hangs-on-load";
 
 const MANY_CHANNELS: [Port; 17] = {
     let mut ports = [WIDE; 17];
@@ -135,15 +159,17 @@ const MANY_CHANNELS: [Port; 17] = {
 };
 
 /// The plugins of the file. A layout is set by its index.
-pub const LAYOUTS: [Layout; 23] = [
+pub const LAYOUTS: [Layout; 26] = [
     DEFAULT,
     Layout {
         id: OUTPUTS,
+        features: None,
         outputs: &[STEREO, STEREO, MONO],
         ..DEFAULT
     },
     Layout {
         id: ONE_INPUT,
+        features: Some(&[STEREO_FEATURE, INSTRUMENT]),
         inputs: &[STEREO],
         ..DEFAULT
     },
@@ -162,12 +188,14 @@ pub const LAYOUTS: [Layout; 23] = [
     },
     Layout {
         id: NO_FLAG,
+        features: Some(&[]),
         outputs: &[port(2), MONO],
         flagged: None,
         ..DEFAULT
     },
     Layout {
         id: MONO_MAIN,
+        features: Some(&[c"instruments", c"an instrument"]),
         outputs: &[MONO, STEREO],
         ..DEFAULT
     },
@@ -262,6 +290,7 @@ pub const LAYOUTS: [Layout; 23] = [
     },
     Layout {
         id: EFFECT,
+        features: Some(&[AUDIO_EFFECT]),
         inputs: &[STEREO],
         takes_notes: false,
         ..DEFAULT
@@ -269,6 +298,21 @@ pub const LAYOUTS: [Layout; 23] = [
     Layout {
         id: RESTLESS,
         becomes: Some(RESTLESS),
+        ..DEFAULT
+    },
+    Layout {
+        id: REAL_TIME_ONLY,
+        offline: Offline::RealTimeOnly,
+        ..DEFAULT
+    },
+    Layout {
+        id: REFUSES_OFFLINE,
+        offline: Offline::Refuses,
+        ..DEFAULT
+    },
+    Layout {
+        id: HANGS_ON_LOAD,
+        hangs: true,
         ..DEFAULT
     },
 ];

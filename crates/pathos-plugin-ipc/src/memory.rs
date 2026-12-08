@@ -111,7 +111,7 @@ mod tests {
         let mut host = Receiver::new(SharedRing::map(&file).unwrap(), 2);
         drop(file);
         let mut sender = Sender::new(app);
-        let sent = sender.send(2, &[], Before::default()).unwrap();
+        let sent = sender.send(2, &[], None, Before::default()).unwrap();
         let block = host.receive().unwrap().unwrap();
         block.finish(Some([&[0.1, 0.2], &[0.3, 0.4]]));
         let mut out = [[0.0; 2]; 2];
@@ -124,7 +124,7 @@ mod tests {
         let (old, _) = SharedRing::create().unwrap();
         let (new, _) = SharedRing::create().unwrap();
         let mut sender = Sender::new(old);
-        sender.send(1, &[], Before::default()).unwrap();
+        sender.send(1, &[], None, Before::default()).unwrap();
         assert!(Receiver::new(new, 1).receive().unwrap().is_none());
     }
 

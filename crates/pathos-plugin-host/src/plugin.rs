@@ -15,6 +15,7 @@ use clack_extensions::note_ports::{NoteDialect, NotePortInfoBuffer, PluginNotePo
 use clack_extensions::params::{ParamInfoBuffer, PluginParams};
 use clack_extensions::render::{PluginRender, RenderMode};
 use clack_extensions::state::PluginState;
+use clack_host::plugin::features::INSTRUMENT;
 use clack_host::prelude::*;
 use pathos_plugin_ipc::message::{
     Activation, MAX_BODY, MAX_ITEMS, MAX_TEXT, Mode, Parameter, PluginInfo, Reply,
@@ -24,6 +25,7 @@ use pathos_plugin_ipc::wait::Waker;
 
 use crate::audio::{AudioThread, Exchange, Form, Stopped};
 use crate::callbacks::{Asked, Callbacks, MainThread, Shared, take};
+use crate::parameters;
 use crate::ports::Layout;
 
 /// How often a plugin may ask for a restart while it is activated, before the
@@ -70,6 +72,7 @@ pub fn list(file: &Path) -> Result<Vec<PluginInfo>, Failure> {
         (!id.is_empty() && id.len() <= MAX_TEXT).then(|| PluginInfo {
             id: id.to_owned(),
             name: text(descriptor.name().unwrap_or_default().to_bytes()),
+            instrument: descriptor.features().any(|feature| feature == INSTRUMENT),
         })
     });
     Ok(plugins.take(MAX_ITEMS).collect())
@@ -178,8 +181,13 @@ impl Plugin {
             if render.has_realtime_requirement(&handle) {
                 return Err("the plugin works only in real time, so it cannot be frozen".to_owned());
             }
-            // A plugin that refuses renders as it does for playback.
-            let _ = render.set(&handle, RenderMode::Offline);
+            // It would go on as for playback, and can leave out sound that is
+            // not ready in real time.
+            if render.set(&handle, RenderMode::Offline).is_err() {
+                return Err(
+                    "the plugin refuses to render offline, so it cannot be frozen".to_owned(),
+                );
+            }
         }
         let mut activated = self.activate_instance(activation)?;
         // What the plugin asks for at once is done before the first block,
@@ -280,6 +288,19 @@ impl Plugin {
         state
             .load(&self.instance.plugin_handle(), &mut &*saved)
             .map_err(|_| "the plugin could not load the state".to_owned())
+    }
+
+    /// Sets all of the parameters in one flush, or none. CLAP lets the main
+    /// thread flush them only while the plugin is inactive.
+    pub fn set_parameters(&mut self, values: &[(u32, f64)]) -> Result<(), Failure> {
+        let params: PluginParams = self.extension().ok_or("the plugin has no parameters")?;
+        let mut plugin = self
+            .instance
+            .inactive_plugin_handle()
+            .ok_or("the plugin is active, so only a block can set them")?;
+        let events = parameters::events(&params, &plugin, values)?;
+        params.flush(&mut plugin, &events.as_input(), &mut OutputEvents::void());
+        Ok(())
     }
 
     pub fn parameters(&mut self) -> Vec<Parameter> {

@@ -15,11 +15,13 @@ use std::time::Duration;
 use pathos_plugin_ipc::app::{
     HANG, Host, HostError, HostProgram, Offline, OfflineError, Playback, Played, Status,
 };
-use pathos_plugin_ipc::block::{Event, EventKind, Frame};
+use pathos_plugin_ipc::block::{Event, EventKind, Frame, Transport};
 use pathos_plugin_ipc::message::VERSION;
 use pathos_plugin_ipc::ring::{NotSent, SLOTS, Taken};
 use pathos_plugin_ipc::wait::{Cancel, Deadline};
-use pathos_test_plugin::ports::LAYOUTS;
+use pathos_test_plugin::ports::{
+    EFFECT, LAYOUTS, MONO_MAIN, NO_FLAG, OUTPUTS, REAL_TIME_ONLY, REFUSES_OFFLINE,
+};
 use pathos_test_plugin::{
     CALLBACKS, DEFAULT_GAIN, FAULT, FAULT_CRASH, FAULT_FAILED, FAULT_HANG, FAULT_LATE,
     FAULT_NOT_FINITE, GAIN, ID, LATENCY, NAME, OFFLINE, sample,
@@ -29,6 +31,13 @@ const RATE: u32 = 48_000;
 const BLOCK: usize = 128;
 const SIGNAL_KILL: i32 = 9;
 const SIGNAL_ABORT: i32 = 6;
+
+/// The start of a song, for tests whose plugin does not use it.
+const START: Transport = Transport {
+    beats: 0.0,
+    seconds: 0.0,
+    tempo: 120.0,
+};
 
 /// Long enough for a busy machine. Only a failure waits for all of it.
 fn soon() -> Deadline {
@@ -66,9 +75,13 @@ fn load() -> Host {
     host
 }
 
+/// Activates the plugin for playback. Only a block can then set its
+/// parameters, so a request to set them shows that it is active.
 fn play() -> (Host, Playback) {
     let mut host = load();
     let (playback, _) = host.playback(RATE, BLOCK as u32, soon()).unwrap();
+    let set = host.set_parameters(&[], soon());
+    assert!(matches!(set, Err(HostError::Refused(_))), "{set:?}");
     (host, playback)
 }
 
@@ -102,11 +115,31 @@ fn value(host: &mut Host, id: u32) -> f64 {
     parameters.iter().find(|p| p.id == id).unwrap().value
 }
 
+/// Activates the plugin for freezing, and checks that the plugin is told.
+fn freeze(host: &mut Host, rate: u32, block: usize) -> (Offline, u32) {
+    let activated = host.offline(rate, block as u32, soon()).unwrap();
+    assert_eq!(value(host, OFFLINE), 1.0, "the plugin is told");
+    activated
+}
+
 /// Exchanges a block once the block before it is done.
 fn exchange(playback: &mut Playback, events: &[Event]) -> (Played, Vec<Frame>) {
-    playback.wait_until_ready(soon()).unwrap();
+    assert!(playback.wait_until_ready(soon()).unwrap(), "not done");
     let mut out = vec![[9.0; 2]; BLOCK];
     (playback.exchange(events, false, &mut out), out)
+}
+
+/// Sends the first block, before which there is none to wait for, and
+/// returns the silence that it gives.
+fn send_first(playback: &mut Playback, events: &[Event]) -> Vec<Frame> {
+    let mut out = vec![[9.0; 2]; BLOCK];
+    match playback.exchange(events, false, &mut out) {
+        Played::Exchanged(exchanged) => {
+            assert_eq!((exchanged.taken, exchanged.sent), (Taken::Nothing, Ok(())));
+        }
+        Played::Ended => panic!("the host has ended"),
+    }
+    out
 }
 
 fn taken(played: Played) -> Taken {
@@ -157,7 +190,9 @@ fn render(offline: &mut Offline, events: &[Event], frames: usize, block: usize) 
                 ..*event
             })
             .collect();
-        offline.render(&events, out, soon(), &cancel).unwrap();
+        offline
+            .render(&events, START, out, soon(), &cancel)
+            .unwrap();
     }
     out
 }
@@ -168,9 +203,8 @@ fn offline_gives_every_expected_sample_for_all_block_sizes_and_rates() {
     for rate in [44_100, 48_000, 96_000] {
         for block in [1, 37, 128, 1024] {
             let mut host = load();
-            let (mut offline, latency) = host.offline(rate, block as u32, soon()).unwrap();
+            let (mut offline, latency) = freeze(&mut host, rate, block);
             assert_eq!(latency, 0);
-            assert_eq!(value(&mut host, OFFLINE), 1.0, "the plugin is told");
             let events = [
                 on(5, 1, 60),
                 on(700, 2, 72),
@@ -193,6 +227,33 @@ fn offline_gives_every_expected_sample_for_all_block_sizes_and_rates() {
 }
 
 #[test]
+fn a_plugin_that_does_not_render_offline_is_refused_only_for_a_freeze() {
+    for (id, expected) in [
+        (
+            REAL_TIME_ONLY,
+            "the plugin works only in real time, so it cannot be frozen",
+        ),
+        (
+            REFUSES_OFFLINE,
+            "the plugin refuses to render offline, so it cannot be frozen",
+        ),
+    ] {
+        let mut host = start();
+        host.load(&plugin(), id, soon()).unwrap();
+        match host.offline(RATE, BLOCK as u32, soon()) {
+            Err(HostError::Refused(reason)) => assert_eq!(reason, expected),
+            other => panic!("{id}: {:?}", other.map(|_| ())),
+        }
+        let latency = host.latency(soon());
+        assert!(matches!(latency, Err(HostError::Refused(_))), "{latency:?}");
+
+        let mut host = start();
+        host.load(&plugin(), id, soon()).unwrap();
+        host.playback(RATE, BLOCK as u32, soon()).unwrap();
+    }
+}
+
+#[test]
 fn playback_gives_the_expected_samples_one_block_late() {
     let (_host, mut playback) = play();
     let blocks = [
@@ -202,14 +263,10 @@ fn playback_gives_the_expected_samples_one_block_late() {
         vec![],
         vec![],
     ];
-    let mut heard = Vec::new();
-    for events in &blocks {
+    let mut heard = send_first(&mut playback, &blocks[0]);
+    for events in &blocks[1..] {
         let (played, out) = exchange(&mut playback, events);
-        let first = heard.is_empty();
-        assert_eq!(
-            taken(played),
-            if first { Taken::Nothing } else { Taken::Sound }
-        );
+        assert_eq!(taken(played), Taken::Sound);
         heard.extend(out);
     }
     for (frame, heard) in (0u64..).zip(&heard) {
@@ -227,7 +284,7 @@ fn playback_gives_the_expected_samples_one_block_late() {
 #[test]
 fn a_seek_resets_the_plugin_and_drops_the_block_that_is_due() {
     let (_host, mut playback) = play();
-    exchange(&mut playback, &[on(0, 1, 60)]);
+    send_first(&mut playback, &[on(0, 1, 60)]);
     assert!(playback.wait_until_ready(soon()).unwrap());
     let mut out = [[9.0; 2]; BLOCK];
     let played = playback.exchange(&[], true, &mut out);
@@ -245,6 +302,13 @@ fn the_plugins_of_a_file_are_listed_and_bad_files_are_errors() {
     let expected: Vec<_> = LAYOUTS.iter().map(|layout| (layout.id, NAME)).collect();
     assert_eq!(found, expected);
     assert_eq!(found[0], (ID, NAME));
+    // These have no list of features, an empty one, features with other
+    // names that hold the word, and another feature.
+    let others = [OUTPUTS, NO_FLAG, MONO_MAIN, EFFECT];
+    for plugin in &plugins {
+        let expected = !others.contains(&&plugin.id[..]);
+        assert_eq!(plugin.instrument, expected, "{}", plugin.id);
+    }
 
     let not_a_plugin = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
     for file in [Path::new("/nonexistent/a.clap"), &not_a_plugin] {
@@ -301,7 +365,7 @@ fn the_host_calls_the_plugin_back_on_its_main_thread() {
 fn the_state_and_the_parameters_survive_a_restart() {
     let (mut host, mut playback) = play();
     let first = host.process_id().unwrap();
-    exchange(&mut playback, &[set(GAIN, 0.25)]);
+    send_first(&mut playback, &[set(GAIN, 0.25)]);
     assert!(playback.wait_until_ready(soon()).unwrap());
     assert_eq!(value(&mut host, GAIN), 0.25);
     let state = host.save_state(soon()).unwrap();
@@ -318,7 +382,7 @@ fn the_state_and_the_parameters_survive_a_restart() {
 #[test]
 fn a_change_of_latency_restarts_the_plugin_and_is_reported() {
     let (mut host, mut playback) = play();
-    exchange(&mut playback, &[set(LATENCY, 64.0)]);
+    send_first(&mut playback, &[set(LATENCY, 64.0)]);
     assert!(playback.wait_until_ready(soon()).unwrap());
     // The plugin asked for the restart while it did the block. Each answer
     // gives the host's main thread a turn, and it serves the plugin between
@@ -338,7 +402,7 @@ fn a_change_of_latency_restarts_the_plugin_and_is_reported() {
     let state = host.save_state(soon()).unwrap();
     let mut host = load();
     host.load_state(state, soon()).unwrap();
-    let (mut offline, latency) = host.offline(RATE, BLOCK as u32, soon()).unwrap();
+    let (mut offline, latency) = freeze(&mut host, RATE, BLOCK);
     assert_eq!(latency, 64);
     let out = render(&mut offline, &[on(0, 1, 60)], BLOCK, BLOCK);
     assert_eq!((out[63], out[64]), ([0.0; 2], expected(0, RATE, 60)));
@@ -347,7 +411,7 @@ fn a_change_of_latency_restarts_the_plugin_and_is_reported() {
 #[test]
 fn a_host_that_is_killed_leaves_silence_and_a_new_one_sounds() {
     let (mut host, mut playback) = play();
-    exchange(&mut playback, &[on(0, 1, 60)]);
+    send_first(&mut playback, &[on(0, 1, 60)]);
     kill_child(host.process_id().unwrap());
     let mut out = [[9.0; 2]; BLOCK];
     for _ in 0..2 * SLOTS {
@@ -363,7 +427,7 @@ fn a_host_that_is_killed_leaves_silence_and_a_new_one_sounds() {
 
     host.restart(soon()).unwrap();
     let (mut playback, _) = host.playback(RATE, BLOCK as u32, soon()).unwrap();
-    exchange(&mut playback, &[on(0, 1, 60)]);
+    send_first(&mut playback, &[on(0, 1, 60)]);
     let (_, out) = exchange(&mut playback, &[]);
     assert_eq!(out[0], expected(0, RATE, 60));
 }
@@ -371,7 +435,7 @@ fn a_host_that_is_killed_leaves_silence_and_a_new_one_sounds() {
 #[test]
 fn a_plugin_that_crashes_ends_only_its_host() {
     let (mut host, mut playback) = play();
-    exchange(&mut playback, &[set(FAULT, FAULT_CRASH)]);
+    send_first(&mut playback, &[set(FAULT, FAULT_CRASH)]);
     // The host can still answer until the crash, which closes its pipe.
     assert!(!playback.wait_until_ready(soon()).unwrap());
     match wait_for_end(&mut host) {
@@ -383,7 +447,7 @@ fn a_plugin_that_crashes_ends_only_its_host() {
 #[test]
 fn a_hang_gives_silence_and_the_host_is_ended() {
     let (mut host, mut playback) = play();
-    exchange(&mut playback, &[set(FAULT, FAULT_HANG)]);
+    send_first(&mut playback, &[set(FAULT, FAULT_HANG)]);
     let mut out = [[9.0; 2]; BLOCK];
     for sent in 1..2 * SLOTS {
         let Played::Exchanged(exchanged) = playback.exchange(&[], false, &mut out) else {
@@ -405,7 +469,7 @@ fn a_hang_gives_silence_and_the_host_is_ended() {
 #[test]
 fn a_late_block_is_silence_and_no_block_is_played_out_of_place() {
     let (mut host, mut playback) = play();
-    exchange(&mut playback, &[on(0, 1, 60)]);
+    send_first(&mut playback, &[on(0, 1, 60)]);
     let (_, out) = exchange(&mut playback, &[set(FAULT, FAULT_LATE)]);
     assert_eq!(out[0], expected(0, RATE, 60));
     let mut out = [[9.0; 2]; BLOCK];
@@ -424,7 +488,7 @@ fn a_late_block_is_silence_and_no_block_is_played_out_of_place() {
 #[test]
 fn a_full_ring_loses_no_note_off() {
     let (mut host, mut playback) = play();
-    exchange(&mut playback, &[on(0, 1, 60)]);
+    send_first(&mut playback, &[on(0, 1, 60)]);
     exchange(&mut playback, &[set(FAULT, FAULT_LATE)]);
     let mut out = [[9.0; 2]; BLOCK];
     for _ in 1..SLOTS {
@@ -454,7 +518,7 @@ fn a_full_ring_loses_no_note_off() {
 #[test]
 fn a_failed_block_and_one_that_is_not_finite_are_silence_and_reported() {
     let (_host, mut playback) = play();
-    exchange(&mut playback, &[on(0, 1, 60)]);
+    send_first(&mut playback, &[on(0, 1, 60)]);
     for (fault, expected) in [
         (FAULT_NOT_FINITE, Taken::NotFinite),
         (FAULT_FAILED, Taken::Failed),
@@ -495,16 +559,18 @@ fn offline_gives_an_error_for_a_crash_a_hang_a_cancel_and_a_failure() {
     ];
     for (fault, deadline, cancel, is_expected) in cases {
         let mut host = load();
-        let (mut offline, _) = host.offline(RATE, BLOCK as u32, soon()).unwrap();
+        let (mut offline, _) = freeze(&mut host, RATE, BLOCK);
         let mut out = [[9.0; 2]; BLOCK];
         let mut too_long = [[0.0; 2]; BLOCK + 1];
-        let invalid = offline.render(&[], &mut too_long, soon(), &goes_on);
+        let invalid = offline.render(&[], START, &mut too_long, soon(), &goes_on);
         assert!(matches!(invalid, Err(OfflineError::Invalid)), "{invalid:?}");
-        offline.render(&[], &mut out, soon(), &goes_on).unwrap();
-        let error = offline.render(&[set(FAULT, fault)], &mut out, deadline, cancel);
+        offline
+            .render(&[], START, &mut out, soon(), &goes_on)
+            .unwrap();
+        let error = offline.render(&[set(FAULT, fault)], START, &mut out, deadline, cancel);
         let error = error.unwrap_err();
         assert!(is_expected(&error), "{fault}: {error:?}");
-        let after = offline.render(&[], &mut out, soon(), &goes_on);
+        let after = offline.render(&[], START, &mut out, soon(), &goes_on);
         assert!(
             matches!(after, Err(OfflineError::AfterAnError)),
             "{after:?}"

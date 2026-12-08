@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 /// The version of the messages and of the shared memory. Change it with
 /// either.
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 4;
 /// The largest body of a message. The state of a plugin is the largest one.
 pub const MAX_BODY: usize = 64 << 20;
 pub(crate) const HEADER: usize = 8;
@@ -44,6 +44,9 @@ pub struct Activation {
 pub struct PluginInfo {
     pub id: String,
     pub name: String,
+    /// Whether the plugin says that it is an instrument. Loading it does not
+    /// depend on this.
+    pub instrument: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -70,6 +73,8 @@ pub enum Request {
     Activate(Activation),
     SaveState,
     LoadState(Vec<u8>),
+    /// Sets the parameters with these identifiers, before the activation.
+    SetParameters(Vec<(u32, f64)>),
     Parameters,
     Latency,
     Shutdown,
@@ -178,6 +183,10 @@ impl Body {
         self.0.extend(value.to_le_bytes());
     }
 
+    fn bool(&mut self, value: bool) {
+        self.0.push(value.into());
+    }
+
     fn f64(&mut self, value: f64) {
         self.0.extend(value.to_le_bytes());
     }
@@ -226,6 +235,14 @@ impl<'a> Reader<'a> {
 
     fn u32(&mut self) -> Result<u32, BadMessage> {
         Ok(u32::from_le_bytes(self.array()?))
+    }
+
+    fn bool(&mut self) -> Result<bool, BadMessage> {
+        match self.array()? {
+            [0] => Ok(false),
+            [1] => Ok(true),
+            _ => Err(BadMessage::BadBody),
+        }
     }
 
     fn f64(&mut self) -> Result<f64, BadMessage> {
@@ -301,6 +318,14 @@ impl Message for Request {
             Self::Parameters => 6,
             Self::Latency => 7,
             Self::Shutdown => 8,
+            Self::SetParameters(parameters) => {
+                body.items(parameters, |body, (id, value)| {
+                    body.u32(*id);
+                    body.f64(*value);
+                    Ok(())
+                })?;
+                9
+            }
         })
     }
 
@@ -325,6 +350,7 @@ impl Message for Request {
             6 => Self::Parameters,
             7 => Self::Latency,
             8 => Self::Shutdown,
+            9 => Self::SetParameters(body.items(|body| Ok((body.u32()?, body.f64()?)))?),
             _ => return Err(BadMessage::UnknownKind(kind)),
         })
     }
@@ -338,7 +364,9 @@ impl Message for Reply {
             Self::Plugins(plugins) => {
                 body.items(plugins, |body, plugin| {
                     body.text(plugin.id.as_bytes())?;
-                    body.text(plugin.name.as_bytes())
+                    body.text(plugin.name.as_bytes())?;
+                    body.bool(plugin.instrument);
+                    Ok(())
                 })?;
                 103
             }
@@ -383,6 +411,7 @@ impl Message for Reply {
                 Ok(PluginInfo {
                     id: body.text()?,
                     name: body.text()?,
+                    instrument: body.bool()?,
                 })
             })?),
             104 => Self::State(body.rest()),
@@ -455,6 +484,7 @@ mod tests {
             activate(Mode::Offline),
             Request::SaveState,
             Request::LoadState(vec![1, 2, 3]),
+            Request::SetParameters(vec![(1, 0.5), (u32::MAX, f64::NEG_INFINITY)]),
             Request::Parameters,
             Request::Latency,
             Request::Shutdown,
@@ -468,6 +498,11 @@ mod tests {
         let plugin = PluginInfo {
             id: "a.b".to_owned(),
             name: "é".to_owned(),
+            instrument: true,
+        };
+        let effect = PluginInfo {
+            instrument: false,
+            ..plugin.clone()
         };
         let parameter = Parameter {
             id: 7,
@@ -480,7 +515,7 @@ mod tests {
         for reply in [
             Reply::Ready,
             Reply::Done,
-            Reply::Plugins(vec![plugin.clone(), plugin]),
+            Reply::Plugins(vec![plugin, effect]),
             Reply::State(Vec::new()),
             Reply::Parameters(vec![parameter]),
             Reply::Latency(64),
@@ -515,6 +550,7 @@ mod tests {
             (102, &[0]),
             (103, &too_many),
             (103, &[1, 0, 0, 0]),
+            (103, &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]),
             (107, &too_long),
             (107, &[2, 0, 0, 0, b'a']),
             (107, &[1, 0, 0, 0, 0xff]),
@@ -525,6 +561,10 @@ mod tests {
         let mode = [1, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0];
         let activate = bytes(VERSION, 3, 12, &mode);
         assert_eq!(Request::from_bytes(&activate), Err(BadMessage::BadBody));
+        for body in [&too_many[..], &[1, 0, 0, 0, 7, 0, 0, 0, 0]] {
+            let parameters = bytes(VERSION, 9, body.len() as u32, body);
+            assert_eq!(Request::from_bytes(&parameters), Err(BadMessage::BadBody));
+        }
     }
 
     #[test]
@@ -538,10 +578,14 @@ mod tests {
         let info = PluginInfo {
             id: String::new(),
             name: String::new(),
+            instrument: true,
         };
         let plugins = |count| Reply::Plugins(vec![info.clone(); count]).to_bytes();
         assert!(plugins(MAX_ITEMS).is_ok());
         assert_eq!(plugins(MAX_ITEMS + 1), Err(BadMessage::TooLong));
+        let parameters = |count| Request::SetParameters(vec![(1, 0.5); count]).to_bytes();
+        assert!(parameters(MAX_ITEMS).is_ok());
+        assert_eq!(parameters(MAX_ITEMS + 1), Err(BadMessage::TooLong));
     }
 
     proptest! {

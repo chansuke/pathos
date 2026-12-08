@@ -9,6 +9,7 @@
 
 mod audio;
 mod callbacks;
+mod parameters;
 mod plugin;
 mod ports;
 
@@ -198,6 +199,7 @@ impl Host {
             }
             Request::SaveState => plugin.save_state().map(Reply::State),
             Request::LoadState(state) => plugin.load_state(&state).map(|()| Reply::Done),
+            Request::SetParameters(values) => plugin.set_parameters(&values).map(|()| Reply::Done),
             Request::Parameters => Ok(Reply::Parameters(plugin.parameters())),
             Request::Latency if !plugin.is_active() => {
                 Err("the latency is known only once the plugin is active".to_owned())
