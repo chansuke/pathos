@@ -87,8 +87,10 @@ fn act(host: &mut Host, act: f64) -> pathos_plugin_ipc::app::News {
     use pathos_plugin_ipc::message::Change;
     use pathos_test_plugin::WINDOW_ACT;
 
-    host.set_parameters(&[(WINDOW_ACT, act)], soon()).unwrap();
+    // What the plugin said before the act is dropped first: news that the
+    // act brings may come before `set_parameters` returns.
     let _before = host.take_news();
+    host.set_parameters(&[(WINDOW_ACT, act)], soon()).unwrap();
     wait_for(host, |news| news.changes.contains(&Change::Other))
 }
 
@@ -847,9 +849,9 @@ mod cocoa {
             return;
         };
         let (_playback, _) = host.playback(48_000, 128, soon()).unwrap();
+        let _before = host.take_news();
         host.set_parameters(&[(WINDOW_ACT, ACT_CLICK)], soon())
             .unwrap();
-        let _before = host.take_news();
         let values = |news: &News| -> Vec<Change> {
             let changes = news.changes.iter().copied();
             changes.filter(|it| *it != Change::Other).collect()
