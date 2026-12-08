@@ -6,20 +6,26 @@ use std::num::NonZeroU32;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use pathos_agent::{Proposals, Request, Response};
-use pathos_core::{AssetRef, Command, ContentHash, Document, Edit, Tick};
+use pathos_core::{AssetRef, Command, ContentHash, Document, Edit, PluginFormat, Project, Tick};
 use pathos_folder::{FolderError, load_audio};
+use pathos_live::session::{Fixed, NotLoaded, Status, Unkept};
+use pathos_live::voice::Voice;
 use pathos_playback::engine::Snapshot;
+use pathos_playback::live::Format;
 use pathos_playback::state::States;
 use pathos_plugins::find::{Catalog, InstalledPlugin, PluginSearch};
 use pathos_plugins::freeze::{self, FreezeEnd, FreezeProgress, Ready};
 use pathos_plugins::jobs::{Job, JobKind, JobNews, Jobs, NotStarted, Outcome};
+use pathos_plugins::live::{LiveNews, LiveRun, LiveStart, Parameter};
 use pathos_render::{Audio, AudioCache, Score, TrackState};
 
-use crate::editor::{self, Editor, Input, Key};
+use crate::editor::{self, Editor, Input, Key, Slide};
 use crate::file::{self, Saved};
 use crate::layout::Hit;
+use crate::live::{Live, Window, window_title};
 use crate::readout;
 
 /// The outcome of the last save, open or freeze, shown until the next
@@ -44,6 +50,8 @@ pub enum Action {
     Rewind,
     ToggleLoop,
     ToggleMetronome,
+    /// Takes back the value that the user drags on a plugin's parameter.
+    CancelSlide,
     ClosePanel,
     /// Adds a character to the filter of the plugin panel.
     Filter(char),
@@ -156,6 +164,8 @@ pub struct Controller {
     audio: AudioCache,
     /// The search or freeze that runs, if any (ADR 41).
     jobs: Jobs,
+    /// The plugins that the user loaded to play live (ADR 41).
+    live: Live,
     /// The panel that was opened. Its track can be gone after an undo.
     panel: Option<PluginPanel>,
     /// The audio of the last freeze, which its thread has loaded and
@@ -164,6 +174,23 @@ pub struct Controller {
     /// Why the last snapshot could not be made. Playback stays stopped until
     /// one can, so that no other version of the project is heard.
     unplayable: Option<String>,
+    /// The file that a save writes again once the captures of the live
+    /// plugins that it asked for have ended.
+    saving: Option<PathBuf>,
+    /// The track that is frozen, at its playback rate, once the capture of
+    /// its live plugin has ended.
+    freezing: Option<(u64, Option<NonZeroU32>)>,
+    /// A freeze whose plugin's changes could not be kept, which `Use
+    /// project settings` freezes without them.
+    unkept_freeze: Option<u64>,
+    /// The job that the window starts next.
+    next_job: Option<Job>,
+    /// The track whose `Unload` discards changes of its plugin, once the
+    /// user clicks it again.
+    unloading: Option<u64>,
+    /// The drag of a live plugin's parameter in the panel, and the value it
+    /// has reached, once it moved.
+    slide: Option<(Slide, Option<f64>)>,
 }
 
 impl Controller {
@@ -176,6 +203,9 @@ impl Controller {
         shift: bool,
         typed: Option<&str>,
     ) -> Option<Action> {
+        if self.slide.is_some() && key == "escape" {
+            return Some(Action::CancelSlide);
+        }
         let has_proposal = self.proposals.shown(self.editor.document()).is_some();
         let of_proposal = has_proposal && matches!(key, "enter" | "escape");
         if self.panel().is_some() && !secondary && !of_proposal {
@@ -199,6 +229,7 @@ impl Controller {
             let tracks = self.editor.history().present().track_count();
             self.states.keep(tracks as usize);
             self.notice = None;
+            self.edited();
             true
         } else {
             // A dragged volume or pan changed, or was let go without an edit.
@@ -219,8 +250,25 @@ impl Controller {
         self.notice = None;
         self.proposals.invalidate();
         self.jobs.cancel();
+        self.live.open();
         self.panel = None;
         self.prepared = None;
+        self.saving = None;
+        self.freezing = None;
+        self.unkept_freeze = None;
+        self.next_job = None;
+        self.unloading = None;
+        self.slide = None;
+    }
+
+    /// Brings the live plugins to the project after an accepted edit, an
+    /// undo or a redo, before another one can come.
+    fn edited(&mut self) {
+        let project = self.editor.history().present();
+        self.live.keep(project.track_count() as usize);
+        let folder = self.saved.folder();
+        let voice_of = |track| Voice::of(project, track);
+        self.live.sync(voice_of, folder.as_ref());
     }
 
     /// Looks for plugins as `search` says from now on, or cannot for its
@@ -242,6 +290,128 @@ impl Controller {
     fn open_panel(&mut self, track: u64) {
         let filter = String::new();
         self.panel = Some(PluginPanel { track, filter });
+        self.list_parameters();
+    }
+
+    /// Asks the live plugin of the panel's track for its parameters, if it
+    /// said something since it last listed them, unless the user drags one.
+    fn list_parameters(&mut self) {
+        if let Some(track) = self.panel().map(|panel| panel.track)
+            && self.slide.is_none()
+        {
+            self.live.list(track);
+        }
+    }
+
+    /// The parameters of the live plugin of the panel's track that pass the
+    /// filter of the panel, each with the value that the panel shows: the
+    /// one that the user drags, else the project's, else the plugin's last
+    /// one. `None` if the plugin has not listed them, or why it could not.
+    pub fn parameters(&self) -> Option<Result<Vec<Parameter>, String>> {
+        let panel = self.panel()?;
+        let track = panel.track;
+        let listed = match self.live.parameters(track)? {
+            Ok(listed) => listed,
+            Err(reason) => return Some(Err(reason.clone())),
+        };
+        let filter = panel.filter.to_lowercase();
+        let project = self.editor.history().present();
+        let stored: Vec<_> = project.parameters(track).collect();
+        let shown = listed
+            .iter()
+            .filter(|it| it.name.to_lowercase().contains(&filter));
+        let shown = shown.map(|parameter| {
+            let dragged = self.slide.and_then(|(slide, reached)| {
+                let same = (slide.track, slide.id) == (track, parameter.id);
+                reached.filter(|_| same)
+            });
+            let stored = stored.iter().find(|it| it.id == parameter.id);
+            let stored = stored.map(|it| f64::from_bits(it.value));
+            Parameter {
+                value: dragged.or(stored).unwrap_or(parameter.value),
+                ..parameter.clone()
+            }
+        });
+        Some(Ok(shown.collect()))
+    }
+
+    /// Whether the user can drag the values of the live plugin of `track`,
+    /// or why not.
+    pub fn editable(&self, track: u64) -> Result<(), Fixed> {
+        self.live.editable(track)
+    }
+
+    /// Starts a drag at `x` of `parameter` of the live plugin of the panel's
+    /// track, if it may be set and its range is finite. Returns whether it
+    /// started.
+    pub fn begin_slide(&mut self, parameter: &Parameter, x: f32) -> bool {
+        let Some(track) = self.panel().map(|panel| panel.track) else {
+            return false;
+        };
+        if parameter.read_only || self.live.editable(track).is_err() {
+            return false;
+        }
+        let range = (parameter.min, parameter.max);
+        let slide = Slide::new(track, parameter.id, x, parameter.value, range);
+        self.slide = slide.map(|slide| (slide, None));
+        self.slide.is_some()
+    }
+
+    /// Whether the user drags a parameter of a live plugin.
+    pub fn sliding(&self) -> bool {
+        self.slide.is_some()
+    }
+
+    /// Moves the drag to `x`, which the plugin hears. Returns whether its
+    /// value changed.
+    pub fn slide_to(&mut self, x: f32) -> bool {
+        let Some((slide, reached)) = &mut self.slide else {
+            return false;
+        };
+        let value = slide.value_at(x);
+        if *reached == Some(value) {
+            return false;
+        }
+        *reached = Some(value);
+        let folder = self.saved.folder();
+        self.live
+            .preview(slide.track, slide.id, value, folder.as_ref());
+        true
+    }
+
+    /// Ends the drag: its value becomes one edit, unless the project has it
+    /// or it did not move. Returns whether the project changed.
+    pub fn end_slide(&mut self) -> bool {
+        let Some((slide, reached)) = self.slide.take() else {
+            return false;
+        };
+        let voice = Voice::of(self.editor.history().present(), slide.track);
+        let Some(value) = reached else {
+            self.live.cancel(slide.track);
+            return false;
+        };
+        let command = self
+            .live
+            .commit(slide.track, (slide.id, value), voice.as_ref());
+        let changed = command.is_some_and(|command| self.editor.edit(Edit::Apply(command)));
+        if changed {
+            self.notice = None;
+        }
+        // The plugin gets the newest value if it lacks it, or the project's
+        // voice if the edit was not accepted.
+        self.edited();
+        self.list_parameters();
+        changed
+    }
+
+    /// Ends the drag after `Escape`: the plugin goes back to the project's
+    /// voice, and the project does not change.
+    pub fn cancel_slide(&mut self) {
+        if let Some((slide, _)) = self.slide.take() {
+            self.live.cancel(slide.track);
+            self.edited();
+            self.list_parameters();
+        }
     }
 
     pub fn close_panel(&mut self) {
@@ -289,6 +459,7 @@ impl Controller {
         let changed = self.editor.edit(Edit::Apply(command(track)));
         if changed {
             self.notice = None;
+            self.edited();
         }
         changed
     }
@@ -323,6 +494,10 @@ impl Controller {
             };
         }
         let plugin = self.editor.history().present().plugin(track);
+        let frozen = plugin.is_some_and(|plugin| plugin.freeze.is_some());
+        if let Some(label) = plugin.and(self.live.label(track, frozen)) {
+            return label.into();
+        }
         match plugin.map(|plugin| plugin.freeze) {
             None => "PLUGIN".into(),
             Some(None) => "NOT FROZEN".into(),
@@ -347,8 +522,32 @@ impl Controller {
     /// Makes the job that freezes the track of the panel, as
     /// [`scan_plugins`](Self::scan_plugins) does. Its audio is prepared for
     /// playback at `playback_rate`.
+    /// If its live plugin changed something that the project does not have,
+    /// that is kept first, and the job comes from
+    /// [`take_job`](Self::take_job) once it is; a freeze never freezes
+    /// other settings than the project's.
     pub fn freeze(&mut self, playback_rate: Option<NonZeroU32>) -> Option<Job> {
         let track = self.panel()?.track;
+        self.unkept_freeze = None;
+        if self.live.modified(track) {
+            let folder = self.saved.folder();
+            self.live.keep_settings(track, folder.as_ref());
+            if self.live.is_capturing(track) {
+                self.freezing = Some((track, playback_rate));
+                let keeping = format!(
+                    "Keeping the changes in the plugin of Track {} before the freeze",
+                    track + 1
+                );
+                self.notice = Some(Notice::Frozen(keeping));
+            } else {
+                self.refuse_freeze(track);
+            }
+            return None;
+        }
+        self.freeze_track(track, playback_rate)
+    }
+
+    fn freeze_track(&mut self, track: u64, playback_rate: Option<NonZeroU32>) -> Option<Job> {
         let folder = self.saved.folder();
         let document = self.editor.document();
         let job = self.jobs.freeze(document, track, folder, playback_rate);
@@ -371,6 +570,7 @@ impl Controller {
     /// Cancels the search or freeze that runs.
     pub fn cancel_job(&mut self) {
         self.jobs.cancel();
+        self.load_found();
     }
 
     /// Takes what a job says, and returns whether a new snapshot should be
@@ -378,14 +578,16 @@ impl Controller {
     pub fn hear(&mut self, news: JobNews) -> bool {
         let folder = self.saved.folder();
         let document = self.editor.document();
-        match self.jobs.hear(news, document, folder.as_ref()) {
+        let changed = match self.jobs.hear(news, document, folder.as_ref()) {
             Outcome::Nothing | Outcome::Scanned(Ok(())) => false,
             Outcome::Scanned(Err(error)) => self.fail("list the plugins", &error),
             Outcome::Frozen { track, result } => match result {
                 Ok(ready) => self.put(track, ready),
                 Err(error) => self.fail(&freeze_of(track), &error),
             },
-        }
+        };
+        self.load_found();
+        changed
     }
 
     /// Says that the thread of the job `number` has ended, or could not start
@@ -398,6 +600,292 @@ impl Controller {
         };
         let stopped = || io::Error::other("it stopped unexpectedly");
         self.fail(&what, &error.unwrap_or_else(stopped));
+        self.load_found();
+    }
+
+    /// Whether `track`'s plugin cannot be loaded now, and why, as far as
+    /// the project and the audio device, whose blocks are `format`, show.
+    pub fn cannot_load(&self, track: u64, format: &Result<Format, String>) -> Option<String> {
+        let project = self.editor.history().present();
+        if let Err(reason) = playable_live(project, track) {
+            return Some(reason);
+        }
+        format.as_ref().err().cloned()
+    }
+
+    /// Starts the plugin of the panel's track after the user's click on
+    /// `Load`, with blocks of `format`. The panel says why it cannot. If no
+    /// search has listed the plugins, this gives that search for the window
+    /// to start, and the plugin starts once the search has found it.
+    pub fn load(&mut self, format: Result<Format, String>) -> Option<Job> {
+        let track = self.panel()?.track;
+        let what = format!("load the plugin of Track {}", track + 1);
+        if let Some(reason) = self.cannot_load(track, &format) {
+            self.notice = Some(Notice::Failed(format!("cannot {what}: {reason}")));
+            return None;
+        }
+        let voice = Voice::of(self.editor.history().present(), track)?;
+        let clicks = vec![self.live.click(track, &voice)];
+        self.queue_loads(clicks, format.ok()?, &what)
+    }
+
+    /// Puts the user's `clicks` in the queue, after a search if none has
+    /// listed the plugins yet, which this gives for the window to start.
+    fn queue_loads(
+        &mut self,
+        clicks: Vec<pathos_live::session::Click>,
+        format: Format,
+        what: &str,
+    ) -> Option<Job> {
+        if self.jobs.catalog().is_some() {
+            self.notice = None;
+            self.live.queue(clicks, format);
+            self.load_found();
+            return None;
+        }
+        let job = self.jobs.scan();
+        let job = self.begun(what, job)?;
+        self.live.queue(clicks, format);
+        Some(job)
+    }
+
+    /// Counts the late blocks of the live plugins at the window's time
+    /// `now`, once a frame.
+    pub fn watch_live(&mut self, now: Duration) {
+        self.live.watch(now);
+    }
+
+    /// Whether the panel changes with time: a plugin that ended starts
+    /// again, or a track says `LATE`.
+    pub fn live_changes(&self) -> bool {
+        self.live.next_poll().is_some() || self.live.shows_late()
+    }
+
+    /// How many plugins a click on `Load all` would start now.
+    pub fn load_all_count(&self) -> usize {
+        let project = self.editor.history().present();
+        self.live.to_load_all(project).len()
+    }
+
+    /// Starts every unfrozen CLAP plugin that is not loaded, one after
+    /// another, after the user's click on `Load all`, as
+    /// [`load`](Self::load) does.
+    pub fn load_all(&mut self, format: Result<Format, String>) -> Option<Job> {
+        let what = "load the plugins";
+        let format = match format {
+            Ok(format) => format,
+            Err(reason) => {
+                self.notice = Some(Notice::Failed(format!("cannot {what}: {reason}")));
+                return None;
+            }
+        };
+        let clicks = self.live.to_load_all(self.editor.history().present());
+        self.queue_loads(clicks, format, what)
+    }
+
+    /// Ends the plugin of the panel's track, after the user's click on
+    /// `Unload`. If its plugin changed something that the project does not
+    /// have, the first click only says so, and a second one discards it.
+    /// Returns whether playback changes.
+    pub fn unload(&mut self) -> bool {
+        let Some(track) = self.panel().map(|panel| panel.track) else {
+            return false;
+        };
+        if self.live.modified(track) && self.unloading != Some(track) {
+            self.unloading = Some(track);
+            self.notice = Some(Notice::Failed(format!(
+                "the plugin of Track {} changed what the project does not have; \
+                 Keep settings keeps it, Unload again discards it",
+                track + 1
+            )));
+            return false;
+        }
+        self.unloading = None;
+        self.live.unload(track);
+        true
+    }
+
+    /// Keeps in the project what the plugin of the panel's track changed,
+    /// after the user's click on `Keep settings`, also if that takes the
+    /// redo away.
+    pub fn keep_settings(&mut self) {
+        let Some(track) = self.panel().map(|panel| panel.track) else {
+            return;
+        };
+        let folder = self.saved.folder();
+        self.live.keep_settings(track, folder.as_ref());
+    }
+
+    /// The own window of `track`'s live plugin.
+    pub fn plugin_window(&self, track: u64) -> Window {
+        self.live.window(track)
+    }
+
+    /// Opens the own window of the live plugin of the panel's track, after
+    /// the user's click on `Open window`. Its title names the plugin as the
+    /// last search found it, or by its identifier, and the track.
+    pub fn open_plugin_window(&mut self) {
+        let Some(track) = self.panel().map(|panel| panel.track) else {
+            return;
+        };
+        let project = self.editor.history().present();
+        let Some(plugin) = project.plugin(track) else {
+            return;
+        };
+        let catalog = self.jobs.catalog();
+        let found = catalog.and_then(|it| it.find(plugin.format, &plugin.identifier));
+        let name = found.map_or_else(|| plugin.identifier.to_string(), |it| it.name.clone());
+        self.live.open_window(track, window_title(&name, track));
+    }
+
+    /// Closes the own window of the plugin of the panel's track, after the
+    /// user's click on `Close window`.
+    pub fn close_plugin_window(&mut self) {
+        if let Some(track) = self.panel().map(|panel| panel.track) {
+            self.live.close_window(track);
+        }
+    }
+
+    /// What the plugin of `track` changed that the project does not have,
+    /// if anything.
+    pub fn live_unkept(&self, track: u64) -> Option<Unkept> {
+        self.live.unkept(track)
+    }
+
+    /// Whether `Use project settings` freezes `track` without the changes
+    /// of its plugin, which could not be kept.
+    pub fn can_freeze_without_changes(&self, track: u64) -> bool {
+        self.unkept_freeze == Some(track)
+    }
+
+    /// Starts the plugin of the panel's track again with the project's
+    /// settings, without what it changed, and makes the job that freezes
+    /// the track, after the user's click on `Use project settings`.
+    pub fn use_project_settings(&mut self, playback_rate: Option<NonZeroU32>) -> Option<Job> {
+        let track = self.panel()?.track;
+        self.unkept_freeze = None;
+        let voice = Voice::of(self.editor.history().present(), track)?;
+        let folder = self.saved.folder();
+        self.live.restart(track, voice, folder.as_ref());
+        self.freeze_track(track, playback_rate)
+    }
+
+    /// The job that the window starts next, such as a freeze that waited
+    /// for the capture of its live plugin.
+    pub fn take_job(&mut self) -> Option<Job> {
+        self.next_job.take()
+    }
+
+    /// Goes on with what waited for captures of live plugins: a save, and
+    /// a freeze, which does not freeze settings that the project lacks.
+    fn after_captures(&mut self) {
+        if self.saving.is_some() && !self.live.capturing() {
+            self.finish_save();
+        }
+        let Some((track, rate)) = self.freezing else {
+            return;
+        };
+        if self.live.is_capturing(track) {
+            return;
+        }
+        self.freezing = None;
+        if self.live.modified(track) {
+            self.refuse_freeze(track);
+        } else {
+            self.next_job = self.freeze_track(track, rate);
+        }
+    }
+
+    /// Says why `track` is not frozen: its plugin has changes that the
+    /// project does not have.
+    fn refuse_freeze(&mut self, track: u64) {
+        self.unkept_freeze = Some(track);
+        self.notice = Some(Notice::Failed(format!(
+            "cannot {}: {}; Keep settings, or Use project settings to freeze without the changes",
+            freeze_of(track),
+            self.live.describe(track),
+        )));
+    }
+
+    /// Starts the plugins that wait for their turn, from the files that the
+    /// last search found, or forgets them if no search can find them.
+    fn load_found(&mut self) {
+        let Some(catalog) = self.jobs.catalog() else {
+            if self.jobs.running().is_none() {
+                self.live.clear_queue();
+            }
+            return;
+        };
+        let project = self.editor.history().present();
+        let folder = self.saved.folder();
+        let found =
+            |click: &pathos_live::session::Click| plugin_file(project, catalog, click.track());
+        self.live.advance(found, folder.as_ref());
+    }
+
+    /// The runs that the window starts on threads of their own, and passes
+    /// to [`live_spawned`](Self::live_spawned).
+    pub fn take_live_starts(&mut self) -> Vec<LiveStart> {
+        self.live.take_starts()
+    }
+
+    /// Takes the thread of `track`'s `run`, or why it did not start, at the
+    /// window's time `now`.
+    pub fn live_spawned(
+        &mut self,
+        track: u64,
+        run: u64,
+        thread: io::Result<LiveRun>,
+        now: Duration,
+    ) {
+        self.live.spawned(track, run, thread, now);
+        self.load_found();
+    }
+
+    /// Takes what a live run says at `now`. A clean gesture of its plugin
+    /// becomes an edit of the project, as one of the user's would: it is one
+    /// step of undo and clears the redo. Returns whether playback changes.
+    /// A captured state that the project lacks becomes one edit too, unless
+    /// it would take the redo away and the user did not ask with `Keep
+    /// settings`. A save or a freeze that waited for the capture goes on.
+    pub fn hear_live(&mut self, news: LiveNews, now: Duration) -> bool {
+        let redo = self.editor.history().redo_depth() > 0;
+        let folder = self.saved.folder();
+        let mut changed = self.live.hear(news, now, redo, folder.as_ref());
+        for command in self.live.take_edits() {
+            if self.editor.edit(Edit::Apply(command)) {
+                self.edited();
+                changed = true;
+            }
+        }
+        self.after_captures();
+        self.load_found();
+        self.list_parameters();
+        changed
+    }
+
+    /// Starts each run that ended and whose wait is over at `now`, and asks
+    /// for each capture that is due.
+    pub fn poll_live(&mut self, now: Duration) {
+        let folder = self.saved.folder();
+        self.live.poll(now, folder.as_ref());
+    }
+
+    /// When the window calls [`poll_live`](Self::poll_live) next.
+    pub fn next_live_poll(&self) -> Option<Duration> {
+        self.live.next_poll()
+    }
+
+    /// Whether `track`'s plugin may run: the user allowed it, or a click
+    /// waits for its turn.
+    pub fn live_status(&self, track: u64) -> (Status, bool) {
+        (self.live.status(track), self.live.is_queued(track))
+    }
+
+    /// What the panel says of `track`'s live plugin, and why it ended or
+    /// did not start.
+    pub fn describe_live(&self, track: u64) -> (String, Vec<String>) {
+        (self.live.describe(track), self.live.errors(track))
     }
 
     /// Shows why something failed. It returns `false`, since nothing changed.
@@ -417,6 +905,7 @@ impl Controller {
         self.notice = Some(Notice::Frozen(frozen_notice(track, ready.end, freeze)));
         if changed {
             self.prepared = ready.playback.map(|audio| (ready.hash, audio));
+            self.edited();
         }
         changed
     }
@@ -455,7 +944,7 @@ impl Controller {
     /// Checks whether opening another file is allowed; if there are unsaved
     /// changes, records a failure notice and returns `false`.
     pub fn can_open(&mut self) -> bool {
-        if self.saved.modified(self.editor.document()) {
+        if self.needs_close_confirmation() {
             self.notice = Some(Notice::Failed(
                 "there are unsaved changes; save them first".into(),
             ));
@@ -466,13 +955,52 @@ impl Controller {
     }
 
     /// Saves the open document to `path`, updating `notice` with the outcome.
+    /// Then it asks the live plugins for the changes that the project does
+    /// not have yet, also those that waited for the project's folder, and
+    /// the save is written again once they have answered
+    /// ([`saving_live`](Self::saving_live)).
     pub fn save_to(&mut self, path: PathBuf) -> bool {
+        let saved = self.write(path.clone());
+        let folder = self.saved.folder();
+        if saved && self.live.capture_all(folder.as_ref()) {
+            self.saving = Some(path);
+        }
+        saved
+    }
+
+    fn write(&mut self, path: PathBuf) -> bool {
         let saved = self.saved.save(path.clone(), self.editor.document());
         self.notice = Some(match &saved {
             Ok(()) => Notice::Saved(path),
             Err(error) => Notice::Failed(format!("cannot save {}: {error}", path.display())),
         });
         saved.is_ok()
+    }
+
+    /// Whether a save waits for live plugins to answer.
+    pub fn saving_live(&self) -> bool {
+        self.saving.is_some()
+    }
+
+    /// Ends the save that waited for the live plugins, also if one did not
+    /// answer: writes the edits that their changes made, and names the
+    /// plugins whose changes the project does not have. Returns whether
+    /// nothing is left unsaved.
+    pub fn finish_save(&mut self) -> bool {
+        if let Some(path) = self.saving.take() {
+            let written = !self.saved.modified(self.editor.document()) || self.write(path.clone());
+            let unkept = self.live.modified_tracks();
+            if written && !unkept.is_empty() {
+                let tracks: Vec<_> = unkept.iter().map(|track| (track + 1).to_string()).collect();
+                self.notice = Some(Notice::Failed(format!(
+                    "saved {}, but not the changes in the plugins of Track {}; \
+                     Keep settings keeps them",
+                    path.display(),
+                    tracks.join(", ")
+                )));
+            }
+        }
+        !self.needs_close_confirmation()
     }
 
     /// Applies the shown proposal to the document (ADR 35) and returns whether
@@ -484,6 +1012,7 @@ impl Controller {
             Ok(changed) => {
                 if changed {
                     self.notice = None;
+                    self.edited();
                 }
                 changed
             }
@@ -529,7 +1058,8 @@ impl Controller {
         match score {
             Ok(score) => {
                 self.unplayable = None;
-                Some(Snapshot::new(score, &mut self.states))
+                let live = self.live.ends();
+                Some(Snapshot::with_live(score, &mut self.states, live))
             }
             Err(error) => {
                 self.unplayable = Some(format!("cannot play: {error}"));
@@ -564,9 +1094,10 @@ impl Controller {
     }
 
     /// Whether the document has unsaved changes that require confirmation
-    /// before closing the window.
+    /// before closing the window, which include changes of live plugins that
+    /// the project does not have.
     pub fn needs_close_confirmation(&self) -> bool {
-        self.saved.modified(self.editor.document())
+        self.saved.modified(self.editor.document()) || !self.live.modified_tracks().is_empty()
     }
 
     /// The file name shown in the top bar and close prompt.
@@ -614,6 +1145,37 @@ fn choices(catalog: &Catalog, filter: &str) -> Vec<Choice> {
     passing.map(choice).collect()
 }
 
+/// Whether `track` of `project` has a plugin that can play live, or why
+/// not.
+fn playable_live(project: &Project, track: u64) -> Result<(), String> {
+    let plugin = project.plugin(track).ok_or("the track has no plugin")?;
+    if plugin.format != PluginFormat::Clap {
+        return Err(NotLoaded::NotClap(plugin.format).to_string());
+    }
+    if plugin.freeze.is_some() {
+        return Err("the track is frozen, so it plays its frozen audio".to_owned());
+    }
+    Ok(())
+}
+
+/// The voice of `track`'s plugin now and the file that `catalog` has of
+/// it, or why it cannot play live.
+fn plugin_file(
+    project: &Project,
+    catalog: &Catalog,
+    track: u64,
+) -> Result<(Voice, PathBuf), String> {
+    playable_live(project, track)?;
+    let voice = Voice::of(project, track).ok_or("the track has no plugin")?;
+    let Some(found) = catalog.find(voice.format, &voice.identifier) else {
+        let (format, identifier) = (voice.format, voice.identifier);
+        return Err(format!(
+            "{format} plugin {identifier} was not found by the last search"
+        ));
+    };
+    Ok((voice, found.file.clone()))
+}
+
 fn freeze_of(track: u64) -> String {
     format!("freeze Track {}", track + 1)
 }
@@ -645,6 +1207,8 @@ mod tests {
     use pathos_folder::{freeze, set_state};
     use pathos_playback::engine::{Engine, Transport};
     use pathos_playback::handoff::{Publisher, handoff};
+    use pathos_playback::live::LiveState;
+    use pathos_plugins::live::Said;
 
     use super::*;
 
@@ -1677,5 +2241,646 @@ mod tests {
         let Response::Proposed { .. } = controller.handle_request(setting) else {
             panic!("expected Proposed");
         };
+    }
+
+    const FORMAT: Format = Format {
+        rate: RATE,
+        block: 512,
+    };
+
+    /// Whether `track`'s plugin is off and no click on it waits.
+    fn is_off(controller: &Controller, track: u64) -> bool {
+        controller.live_status(track) == (pathos_live::session::Status::Off, false)
+    }
+
+    /// Without an audio device nothing loads. The first click searches, and
+    /// starts the plugin once the search has found it. Neither a search
+    /// that does not find it nor a click after it starts a run.
+    #[test]
+    fn load_searches_first_and_starts_only_what_it_finds() {
+        let scratch = Scratch::new("load");
+        let mut controller = with_panel(&scratch, &FROZEN);
+        let no_device = Err("there is no audio output: gone".to_owned());
+        assert!(controller.load(no_device).is_none());
+        let said = "cannot load the plugin of Track 1: there is no audio output: gone";
+        assert_eq!(controller.status(None), Some((said.into(), true)));
+        assert!(controller.jobs().running().is_none());
+        assert!(is_off(&controller, 0));
+
+        let job = controller.load(Ok(FORMAT)).unwrap();
+        assert_eq!(controller.status(None), None);
+        assert_eq!(controller.job_label(), Some("Searching for plugins".into()));
+        let waits = (pathos_live::session::Status::Off, true);
+        assert_eq!(controller.live_status(0), waits);
+        assert!(controller.take_live_starts().is_empty());
+        assert!(!run(&mut controller, job));
+        assert!(controller.take_live_starts().is_empty());
+        assert!(is_off(&controller, 0));
+        let missing = "clap plugin synth was not found by the last search";
+        assert_eq!(controller.describe_live(0).1, [missing]);
+
+        assert!(controller.load(Ok(FORMAT)).is_none(), "it has searched");
+        assert!(controller.take_live_starts().is_empty());
+        assert_eq!(controller.describe_live(0).1, [missing]);
+    }
+
+    /// A search that is cancelled, or one that cannot start since a freeze
+    /// runs, starts nothing.
+    #[test]
+    fn a_click_whose_search_does_not_run_starts_nothing() {
+        let scratch = Scratch::new("load-cancel");
+        let mut controller = with_panel(&scratch, &FROZEN);
+        let job = controller.load(Ok(FORMAT)).unwrap();
+        controller.cancel_job();
+        assert!(is_off(&controller, 0));
+        assert!(!run(&mut controller, job));
+        assert!(controller.take_live_starts().is_empty());
+
+        let mut controller = with_panel(&scratch, &FROZEN);
+        let freezing = controller.freeze(None).unwrap();
+        assert!(controller.load(Ok(FORMAT)).is_none());
+        let busy =
+            "cannot load the plugin of Track 1: another search or freeze runs; cancel it first";
+        assert_eq!(controller.status(None), Some((busy.into(), true)));
+        assert!(is_off(&controller, 0));
+        assert!(!run(&mut controller, freezing));
+        assert!(controller.take_live_starts().is_empty());
+    }
+
+    /// Only an unfrozen CLAP plugin can play live, from the first file of
+    /// the search that has it.
+    #[test]
+    fn only_an_unfrozen_clap_plugin_plays_live_from_its_file() {
+        let project = document(&[
+            "add-track",
+            "set-plugin 0 clap synth",
+            "add-track",
+            "set-plugin 1 au synth",
+            "add-track",
+            "add-track",
+            "set-plugin 3 clap other",
+        ]);
+        let project = project.history().present();
+        let installed = |identifier, file: &str| InstalledPlugin {
+            format: pathos_core::PluginFormat::Clap,
+            identifier: pathos_core::PluginIdentifier::new(identifier).unwrap(),
+            name: identifier.into(),
+            file: PathBuf::from(file),
+            instrument: true,
+        };
+        let catalog = Catalog {
+            plugins: vec![installed("synth", "/a.clap"), installed("synth", "/b.clap")],
+            problems: Vec::new(),
+        };
+        let (voice, file) = plugin_file(project, &catalog, 0).unwrap();
+        assert_eq!(
+            (voice, file),
+            (Voice::of(project, 0).unwrap(), "/a.clap".into())
+        );
+        let au = "only a CLAP plugin can play live, and this one is au";
+        assert_eq!(plugin_file(project, &catalog, 1).unwrap_err(), au);
+        let none = "the track has no plugin";
+        assert_eq!(plugin_file(project, &catalog, 2).unwrap_err(), none);
+        let missing = "clap plugin other was not found by the last search";
+        assert_eq!(plugin_file(project, &catalog, 3).unwrap_err(), missing);
+
+        let frozen = Controller {
+            editor: Editor::new(frozen()),
+            ..Controller::default()
+        };
+        let reason = "the track is frozen, so it plays its frozen audio";
+        assert_eq!(frozen.cannot_load(0, &Ok(FORMAT)), Some(reason.into()));
+        let project = frozen.editor.history().present();
+        assert_eq!(plugin_file(project, &catalog, 0).unwrap_err(), reason);
+        let unfrozen = Controller {
+            editor: Editor::new(document(&FROZEN)),
+            ..Controller::default()
+        };
+        assert_eq!(unfrozen.cannot_load(0, &Ok(FORMAT)), None);
+        let no_device = Err("no device".to_owned());
+        assert_eq!(
+            unfrozen.cannot_load(0, &no_device),
+            Some("no device".into())
+        );
+    }
+
+    const TWO_PLUGINS: [&str; 4] = [
+        "add-track",
+        "set-plugin 0 clap synth",
+        "add-track",
+        "set-plugin 1 clap bass",
+    ];
+
+    const NOW: Duration = Duration::from_secs(1);
+
+    /// Starts track 0's plugin as a click does once a search has found it,
+    /// and returns its start.
+    fn loaded(controller: &mut Controller) -> LiveStart {
+        let project = controller.editor.history().present();
+        let voice = Voice::of(project, 0).unwrap();
+        let click = controller.live.click(0, &voice);
+        controller.live.queue(vec![click], FORMAT);
+        let file = |_: &pathos_live::session::Click| Ok((voice.clone(), "/synth.clap".into()));
+        controller.live.advance(file, None);
+        let mut started = controller.take_live_starts();
+        assert_eq!(started.len(), 1);
+        started.remove(0)
+    }
+
+    fn propose(controller: &mut Controller, command: &str) {
+        let request = Request::Propose {
+            summary: String::new(),
+            commands: vec![command.to_owned()],
+            anchor: None,
+        };
+        let Response::Proposed { .. } = controller.handle_request(request) else {
+            panic!("not proposed");
+        };
+        assert!(controller.apply_proposal());
+    }
+
+    /// Playing, an agent's proposal, undo, redo and opening a project start
+    /// no plugin. A plugin that is gone ends, and coming back does not start
+    /// it. A new voice of a loaded plugin whose run has no thread yet starts
+    /// it again with that voice, and news of another document changes
+    /// nothing.
+    #[test]
+    fn only_a_click_starts_a_plugin() {
+        let scratch = Scratch::new("only-click");
+        let mut controller = with_panel(&scratch, &TWO_PLUGINS);
+        let mut playback = Playback::new();
+        assert!(!playback.sounds(&mut controller));
+        assert_eq!(controller.load_all_count(), 2);
+        loaded(&mut controller);
+        assert_eq!(controller.load_all_count(), 1);
+        assert_eq!(controller.plugin_label(0), "LOADING");
+        assert_eq!(controller.plugin_label(1), "NOT FROZEN");
+        assert!(!playback.sounds(&mut controller));
+        propose(&mut controller, "set-plugin-parameter 1 3 0");
+        assert!(controller.handle(Input::Key(Key::Undo)));
+        assert!(controller.handle(Input::Key(Key::Redo)));
+        assert!(controller.take_live_starts().is_empty());
+        assert!(is_off(&controller, 1));
+
+        assert!(controller.remove_plugin());
+        assert!(is_off(&controller, 0));
+        assert!(controller.handle(Input::Key(Key::Undo)));
+        assert!(controller.take_live_starts().is_empty());
+        assert!(is_off(&controller, 0));
+
+        let first = loaded(&mut controller);
+        propose(&mut controller, "set-plugin-parameter 0 3 0");
+        let again = controller.take_live_starts();
+        assert_eq!(again.len(), 1);
+        assert_eq!((again[0].track, again[0].run), (0, first.run + 1));
+        let voice = Voice::of(controller.editor.history().present(), 0);
+        assert_eq!(Some(&again[0].voice), voice.as_ref());
+
+        let path = scratch.0.join("song.pathos");
+        controller.replace(document(&TWO_PLUGINS), path);
+        assert!(controller.take_live_starts().is_empty());
+        assert!(is_off(&controller, 0));
+        let said = Said::Failed("old".into());
+        let (document, track, run) = (again[0].document, 0, again[0].run);
+        let old = LiveNews {
+            document,
+            track,
+            run,
+            said,
+        };
+        assert!(!controller.hear_live(old, NOW));
+        let nothing = ("Not loaded".to_owned(), Vec::new());
+        assert_eq!(controller.describe_live(0), nothing);
+        assert!(controller.take_live_starts().is_empty());
+    }
+
+    /// `Load all` starts only the unfrozen CLAP plugins, searches first,
+    /// and starts nothing without an audio device. A freeze leaves a loaded
+    /// plugin, whose track says `FROZEN`.
+    #[test]
+    fn load_all_leaves_frozen_tracks_and_needs_a_device() {
+        let scratch = Scratch::new("load-all");
+        let mut controller = with_panel(&scratch, &["add-track"]);
+        let mut document = frozen();
+        for line in ["add-track", "set-plugin 1 clap bass", "add-track"] {
+            document.edit(line.parse().unwrap()).unwrap();
+        }
+        controller.editor = Editor::new(document);
+        assert_eq!(controller.load_all_count(), 1);
+        let no_device = Err("there is no audio output: gone".to_owned());
+        assert!(controller.load_all(no_device).is_none());
+        let said = "cannot load the plugins: there is no audio output: gone";
+        assert_eq!(controller.status(None), Some((said.into(), true)));
+        assert!(controller.jobs().running().is_none());
+
+        let job = controller.load_all(Ok(FORMAT)).unwrap();
+        let off = pathos_live::session::Status::Off;
+        assert_eq!(controller.live_status(0), (off, false));
+        assert_eq!(controller.live_status(1), (off, true));
+        assert!(!run(&mut controller, job));
+        assert!(controller.take_live_starts().is_empty());
+        let missing = "clap plugin bass was not found by the last search";
+        assert_eq!(controller.describe_live(1).1, [missing]);
+
+        let mut controller = with_panel(&scratch, &FROZEN);
+        let start = loaded(&mut controller);
+        assert_eq!(controller.load_all_count(), 0);
+        let end = |format, report| LiveState::new(Box::new(NoHost), format, report);
+        assert!(
+            controller
+                .live
+                .ready(start.document, 0, start.run, 0, NOW, end)
+        );
+        assert_eq!(controller.plugin_label(0), "LIVE");
+        assert!(controller.put(0, ready(RATE, FreezeEnd::Quiet)));
+        assert_eq!(controller.plugin_label(0), "FROZEN");
+        assert!(controller.take_live_starts().is_empty());
+        let live = pathos_live::session::Status::Live;
+        assert_eq!(controller.live_status(0).0, live);
+    }
+
+    /// A clean gesture of a live plugin becomes one edit of the project,
+    /// which is not sent back to the plugin and which an undo takes back.
+    /// Any other change of the plugin makes its track say `MODIFIED`.
+    #[test]
+    fn a_clean_gesture_of_a_live_plugin_is_one_edit() {
+        use pathos_plugins::live::Change;
+
+        let scratch = Scratch::new("gesture");
+        let mut controller = with_panel(&scratch, &TWO_PLUGINS);
+        let start = loaded(&mut controller);
+        let end = |format, report| LiveState::new(Box::new(NoHost), format, report);
+        let (document, run, number) = (start.document, start.run, start.number);
+        assert!(controller.live.ready(document, 0, run, 0, NOW, end));
+        let say = |change| LiveNews {
+            document,
+            track: 0,
+            run,
+            said: Said::Changed { number, change },
+        };
+        assert!(!controller.hear_live(say(Change::Begin(3)), NOW));
+        let value = Change::Value { id: 3, value: 0.5 };
+        assert!(!controller.hear_live(say(value), NOW));
+        let parameters = |controller: &Controller| {
+            let voice = Voice::of(controller.editor.history().present(), 0);
+            voice.unwrap().parameters
+        };
+        assert_eq!(parameters(&controller), []);
+        let end = Change::End { id: 3, value: 0.5 };
+        assert!(controller.hear_live(say(end), NOW));
+        let kept = pathos_core::Parameter {
+            id: 3,
+            value: 0.5_f64.to_bits(),
+        };
+        assert_eq!(parameters(&controller), [kept]);
+        assert!(
+            controller.take_live_starts().is_empty(),
+            "nothing is sent back"
+        );
+        assert_eq!(controller.plugin_label(0), "LIVE");
+
+        assert!(!controller.hear_live(say(Change::Other), NOW));
+        assert_eq!(controller.plugin_label(0), "MODIFIED");
+        // This run has not said whether its saves compare, so only `Keep
+        // settings` keeps the change.
+        let said = "Live - changed in the plugin; its saves differ, so only Keep settings keeps it";
+        assert_eq!(controller.describe_live(0).0, said);
+
+        assert!(controller.handle(Input::Key(Key::Undo)));
+        assert_eq!(parameters(&controller), []);
+    }
+
+    /// Track 0's plugin, playing with a thread and comparable saves, which
+    /// has listed its gain and a read-only count. Gives what its run says.
+    fn listed(scratch: &Scratch) -> (Controller, impl Fn(Said) -> LiveNews) {
+        use pathos_live::settled::Saves;
+        use pathos_plugin_ipc::app::HostProgram;
+
+        let mut controller = with_panel(scratch, &TWO_PLUGINS);
+        let start = loaded(&mut controller);
+        let (document, run) = (start.document, start.run);
+        let thread = start.spawn(HostProgram::new("/nonexistent/pathos-plugin-host"), |_| {});
+        controller.live_spawned(0, run, thread, NOW);
+        let end = |format, report| LiveState::new(Box::new(NoHost), format, report);
+        assert!(controller.live.ready(document, 0, run, 0, NOW, end));
+        let say = move |said| LiveNews {
+            document,
+            track: 0,
+            run,
+            said,
+        };
+        assert_eq!(controller.parameters(), None);
+        assert!(!controller.hear_live(say(Said::Saves(Saves::Comparable)), NOW));
+        let gain = Parameter {
+            id: 3,
+            name: "Gain".to_owned(),
+            min: 0.0,
+            max: 2.0,
+            default: 1.0,
+            value: 1.0,
+            read_only: false,
+        };
+        let count = Parameter {
+            id: 4,
+            name: "Count".to_owned(),
+            read_only: true,
+            ..gain.clone()
+        };
+        let listed = Said::Parameters(Ok(vec![gain, count]));
+        assert!(!controller.hear_live(say(listed), NOW));
+        (controller, say)
+    }
+
+    /// The values that the panel shows of the parameters of track 0's plugin.
+    fn shown(controller: &Controller) -> Vec<(u32, f64)> {
+        let shown = controller.parameters().unwrap().unwrap();
+        shown.iter().map(|it| (it.id, it.value)).collect()
+    }
+
+    /// A drag of a parameter's slider is heard while it moves, and becomes
+    /// one edit when it is let go, which an undo takes back. A drag that
+    /// `Escape` ends, or that ends where it began, makes no edit. The panel
+    /// shows the dragged value, then the project's.
+    #[test]
+    fn a_drag_of_a_parameter_is_one_edit() {
+        let scratch = Scratch::new("slide");
+        let (mut controller, _) = listed(&scratch);
+        assert_eq!(shown(&controller), [(3, 1.0), (4, 1.0)]);
+        let list = controller.parameters().unwrap().unwrap();
+        assert!(!controller.begin_slide(&list[1], 10.0), "read-only");
+        assert!(!controller.sliding());
+        let gain = &list[0];
+        assert!(controller.begin_slide(gain, 10.0));
+        assert!(controller.sliding());
+        assert!(controller.slide_to(10.0 + editor::SLIDER_WIDTH / 4.0));
+        assert!(!controller.slide_to(10.0 + editor::SLIDER_WIDTH / 4.0));
+        assert_eq!(shown(&controller), [(3, 1.5), (4, 1.0)]);
+        assert_eq!(controller.editor.history().undo_depth(), 4);
+        let escape = controller.route_key("escape", false, false, None);
+        assert_eq!(escape, Some(Action::CancelSlide));
+        assert!(controller.end_slide());
+        assert!(!controller.sliding());
+        assert_eq!(controller.editor.history().undo_depth(), 5);
+        let value = |controller: &Controller| {
+            let voice = Voice::of(controller.editor.history().present(), 0).unwrap();
+            voice
+                .parameters
+                .iter()
+                .map(|it| (it.id, f64::from_bits(it.value)))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(value(&controller), [(3, 1.5)]);
+        assert_eq!(shown(&controller), [(3, 1.5), (4, 1.0)]);
+        assert!(controller.take_live_starts().is_empty(), "no restart");
+
+        assert!(controller.begin_slide(gain, 10.0));
+        assert!(controller.slide_to(0.0));
+        controller.cancel_slide();
+        assert!(!controller.sliding());
+        assert_eq!(value(&controller), [(3, 1.5)]);
+        assert!(
+            controller.take_live_starts().is_empty(),
+            "the project has a value"
+        );
+        assert_eq!(
+            controller.route_key("escape", false, false, None),
+            Some(Action::ClosePanel)
+        );
+
+        assert!(controller.begin_slide(&shown_gain(&controller), 10.0));
+        assert!(!controller.end_slide(), "it did not move");
+        // The undo of the first value of a parameter loads the whole voice
+        // again, which the plugin lists anew.
+        assert!(controller.handle(Input::Key(Key::Undo)));
+        assert_eq!(value(&controller), []);
+        assert_eq!(controller.take_live_starts().len(), 1);
+        assert_eq!(controller.parameters(), None);
+    }
+
+    fn shown_gain(controller: &Controller) -> Parameter {
+        controller.parameters().unwrap().unwrap().remove(0)
+    }
+
+    /// The filter of the panel lists the parameters with its text in their
+    /// names. A plugin that cannot save its state takes no drag, and the
+    /// list of an old run is not kept.
+    #[test]
+    fn the_panel_filters_the_parameters_and_a_plugin_without_state_takes_no_drag() {
+        use pathos_live::settled::Saves;
+
+        let scratch = Scratch::new("slide-filter");
+        let (mut controller, say) = listed(&scratch);
+        let gain = shown_gain(&controller);
+        for typed in "GA".chars() {
+            controller.filter(Some(typed));
+        }
+        assert_eq!(shown(&controller), [(3, 1.0)]);
+        controller.filter(Some('x'));
+        assert_eq!(shown(&controller), []);
+
+        let failed = Saves::Failed("the plugin has no state".to_owned());
+        assert!(!controller.hear_live(say(Said::Saves(failed)), NOW));
+        let fixed = Fixed::CannotSave("the plugin has no state".to_owned());
+        assert_eq!(controller.editable(0), Err(fixed));
+        assert!(!controller.begin_slide(&gain, 10.0));
+
+        let old = LiveNews {
+            run: 99,
+            ..say(Said::Parameters(Err("old".to_owned())))
+        };
+        assert!(!controller.hear_live(old, NOW));
+        let failed = say(Said::Parameters(Err("it hung".to_owned())));
+        assert!(!controller.hear_live(failed, NOW));
+        assert_eq!(controller.parameters(), Some(Err("it hung".to_owned())));
+    }
+
+    /// Track 0's plugin of a saved project, ready and with comparable saves,
+    /// which has changed something that one value cannot say. Gives what
+    /// its run says next, and the state that a capture of it stores.
+    fn changed_live(scratch: &Scratch) -> (Controller, impl Fn(Said) -> LiveNews, ContentHash) {
+        use pathos_live::settled::Saves;
+        use pathos_plugins::live::Change;
+
+        let mut controller = with_panel(scratch, &TWO_PLUGINS);
+        let start = loaded(&mut controller);
+        let end = |format, report| LiveState::new(Box::new(NoHost), format, report);
+        let (document, run) = (start.document, start.run);
+        assert!(controller.live.ready(document, 0, run, 0, NOW, end));
+        let say = move |said| LiveNews {
+            document,
+            track: 0,
+            run,
+            said,
+        };
+        assert!(!controller.hear_live(say(Said::Saves(Saves::Comparable)), NOW));
+        let number = start.number;
+        let other = Said::Changed {
+            number,
+            change: Change::Other,
+        };
+        assert!(!controller.hear_live(say(other), NOW));
+        assert_eq!(controller.plugin_label(0), "MODIFIED");
+        let state = plugin_state();
+        controller
+            .saved
+            .folder()
+            .unwrap()
+            .store_state(&state)
+            .unwrap();
+        let hash = ContentHash::from_bytes(state.id().to_bytes());
+        (controller, say, hash)
+    }
+
+    fn state_of(controller: &Controller) -> Option<ContentHash> {
+        let project = controller.editor.history().present();
+        project.plugin(0).and_then(|plugin| plugin.state)
+    }
+
+    /// A save writes the project, asks the live plugin for its change, and
+    /// writes the project again with it. Until then, closing the window
+    /// asks first.
+    #[test]
+    fn a_save_keeps_what_a_live_plugin_changed() {
+        let scratch = Scratch::new("live-save");
+        let (mut controller, say, hash) = changed_live(&scratch);
+        assert!(controller.needs_close_confirmation());
+        let path = scratch.0.join("song.pathos");
+        assert!(controller.save_to(path.clone()));
+        assert!(controller.saving_live());
+        assert_eq!(controller.plugin_label(0), "CHECKING");
+        assert!(controller.needs_close_confirmation());
+
+        let captured = Said::Captured {
+            ask: 1,
+            number: 1,
+            state: Some(hash),
+        };
+        assert!(controller.hear_live(say(captured), NOW));
+        assert!(!controller.saving_live());
+        assert_eq!(state_of(&controller), Some(hash));
+        assert!(!controller.needs_close_confirmation());
+        assert_eq!(
+            controller.status(None),
+            Some((format!("Saved {}", path.display()), false))
+        );
+        let opened = file::open(&path).unwrap();
+        let plugin = opened.history().present().plugin(0).copied();
+        assert_eq!(plugin.and_then(|plugin| plugin.state), Some(hash));
+    }
+
+    /// A save does not take the redo away to keep a plugin's change: it says
+    /// which plugin's changes it did not keep, and the window still asks
+    /// before it closes.
+    #[test]
+    fn a_save_names_the_plugins_whose_changes_it_did_not_keep() {
+        let scratch = Scratch::new("live-save-redo");
+        let (mut controller, say, hash) = changed_live(&scratch);
+        assert!(controller.handle(Input::Key(Key::AddTrack)));
+        assert!(controller.handle(Input::Key(Key::Undo)));
+        let path = scratch.0.join("song.pathos");
+        assert!(controller.save_to(path.clone()));
+        let captured = Said::Captured {
+            ask: 1,
+            number: 1,
+            state: Some(hash),
+        };
+        assert!(!controller.hear_live(say(captured), NOW));
+        assert!(!controller.saving_live());
+        assert_eq!(state_of(&controller), None);
+        let said = format!(
+            "saved {}, but not the changes in the plugins of Track 1; Keep settings keeps them",
+            path.display()
+        );
+        assert_eq!(controller.status(None), Some((said, true)));
+        assert!(controller.needs_close_confirmation());
+        assert!(!controller.finish_save());
+        assert!(!controller.can_open());
+    }
+
+    /// A freeze first keeps what the live plugin changed, and only then
+    /// freezes, with it.
+    #[test]
+    fn a_freeze_keeps_what_a_live_plugin_changed_first() {
+        let scratch = Scratch::new("live-freeze");
+        let (mut controller, say, hash) = changed_live(&scratch);
+        assert!(controller.freeze(Some(RATE)).is_none());
+        let keeping = "Keeping the changes in the plugin of Track 1 before the freeze";
+        assert_eq!(controller.status(None), Some((keeping.into(), false)));
+        assert!(controller.take_job().is_none());
+        let captured = Said::Captured {
+            ask: 1,
+            number: 1,
+            state: Some(hash),
+        };
+        assert!(controller.hear_live(say(captured), NOW));
+        assert_eq!(state_of(&controller), Some(hash));
+        assert!(controller.take_job().is_some(), "no freeze");
+        let running = controller.jobs().running().map(|(kind, _)| kind);
+        assert_eq!(running, Some(JobKind::Freeze { track: 0 }));
+        assert!(controller.take_job().is_none());
+    }
+
+    /// A freeze whose plugin's changes cannot be kept does not freeze the
+    /// project's settings by itself: the user chooses `Keep settings` or
+    /// `Use project settings`, which starts the plugin again without them.
+    #[test]
+    fn a_freeze_does_not_freeze_other_settings_than_the_plugin_has() {
+        let scratch = Scratch::new("live-freeze-failed");
+        let (mut controller, say, _) = changed_live(&scratch);
+        assert!(controller.freeze(Some(RATE)).is_none());
+        let failed = Said::NotCaptured {
+            ask: 1,
+            reason: "the plugin could not save its state".into(),
+        };
+        assert!(!controller.hear_live(say(failed), NOW));
+        assert!(controller.take_job().is_none());
+        let said = "cannot freeze Track 1: Live - changed in the plugin, not kept: \
+                    the plugin could not save its state; Keep settings, or Use project \
+                    settings to freeze without the changes";
+        assert_eq!(controller.status(None), Some((said.into(), true)));
+        assert!(controller.can_freeze_without_changes(0));
+        assert!(controller.live_unkept(0).is_some());
+
+        assert!(
+            controller.use_project_settings(Some(RATE)).is_some(),
+            "no freeze"
+        );
+        let running = controller.jobs().running().map(|(kind, _)| kind);
+        assert_eq!(running, Some(JobKind::Freeze { track: 0 }));
+        assert!(!controller.can_freeze_without_changes(0));
+        let restarted = controller.take_live_starts();
+        assert_eq!(restarted.len(), 1);
+        assert_eq!(controller.live_unkept(0), None);
+    }
+
+    /// `Unload` of a plugin with changes that the project lacks says so
+    /// first, and discards them only at a second click.
+    #[test]
+    fn unload_asks_before_it_discards_a_plugins_changes() {
+        let scratch = Scratch::new("live-unload");
+        let (mut controller, _, _) = changed_live(&scratch);
+        assert!(!controller.unload());
+        let said = "the plugin of Track 1 changed what the project does not have; \
+                    Keep settings keeps it, Unload again discards it";
+        assert_eq!(controller.status(None), Some((said.into(), true)));
+        assert!(controller.live_unkept(0).is_some());
+        assert!(controller.unload());
+        assert!(is_off(&controller, 0));
+        assert!(!controller.needs_close_confirmation());
+    }
+
+    /// A link to a host that has ended.
+    struct NoHost;
+
+    impl pathos_plugin_ipc::ring::Link for NoHost {
+        fn exchange(
+            &mut self,
+            _: &[pathos_plugin_ipc::block::Event],
+            _: Option<pathos_plugin_ipc::block::Transport>,
+            _: bool,
+            _: &mut [pathos_plugin_ipc::block::Frame],
+        ) -> pathos_plugin_ipc::ring::Played {
+            pathos_plugin_ipc::ring::Played::Ended
+        }
     }
 }

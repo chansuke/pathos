@@ -10,8 +10,13 @@ pub mod channel;
 pub mod memory;
 #[cfg(not(loom))]
 pub mod message;
+pub mod output;
 #[cfg(not(loom))]
 pub mod process;
+pub mod queue;
 pub mod ring;
+#[cfg(not(loom))]
+pub mod state;
+pub mod values;
 #[cfg(not(loom))]
 pub mod wait;

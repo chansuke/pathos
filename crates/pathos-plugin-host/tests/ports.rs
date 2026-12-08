@@ -14,10 +14,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use pathos_plugin_ipc::app::{
-    Host, HostError, HostProgram, Offline, OfflineError, Playback, Played, Status,
+    Host, HostError, HostProgram, Offline, OfflineError, Playback, Status,
 };
 use pathos_plugin_ipc::block::{Event, EventKind, Frame, Transport};
-use pathos_plugin_ipc::ring::Taken;
+use pathos_plugin_ipc::ring::{Played, Taken};
 use pathos_plugin_ipc::wait::{Cancel, Deadline};
 use pathos_test_plugin::ports::{
     BECOMES_INPUTS, BECOMES_INPUTS_LATER, EFFECT, HANGS_ON_LOAD, INPUTS, LAYOUTS, MAIN_LATER,
@@ -25,7 +25,9 @@ use pathos_test_plugin::ports::{
     ONE_INPUT, OUTPUTS, REAL_TIME_ONLY, REFUSES_OFFLINE, RESTLESS, SURROUND, SURROUND_TYPE,
     TOO_MANY_CHANNELS, TOO_MANY_INPUTS, TOO_MANY_OUTPUTS, TOO_WIDE, WIDEST, layout,
 };
-use pathos_test_plugin::{DEFAULT_GAIN, ID, PORTS, PORTS_NOW, sample};
+use pathos_test_plugin::{
+    DEFAULT_GAIN, FAULT, FAULT_FRAME, FAULT_PORTS, ID, PORTS, PORTS_NOW, sample,
+};
 
 const RATE: u32 = 48_000;
 const KEY: u8 = 60;
@@ -49,6 +51,7 @@ const START: Transport = Transport {
     beats: 0.0,
     seconds: 0.0,
     tempo: 120.0,
+    playing: true,
 };
 
 /// Those that another test loads.
@@ -126,7 +129,7 @@ fn exchange(playback: &mut Playback, events: &[Event], frames: usize) -> (Taken,
 /// is done.
 fn send(playback: &mut Playback, events: &[Event], frames: usize) -> (Taken, Vec<Frame>) {
     let mut out = vec![[9.0; 2]; frames];
-    match playback.exchange(events, false, &mut out) {
+    match playback.exchange(events, None, false, &mut out) {
         Played::Exchanged(exchanged) => {
             assert_eq!(exchanged.sent, Ok(()));
             (exchanged.taken, out)
@@ -191,6 +194,53 @@ fn offline_gives_the_exact_main_output_of_every_layout_with_silent_inputs() {
             }
         }
     }
+}
+
+/// A song starts a call of the plugin's process, which gets its own frames of
+/// every buffer. The last call has one frame.
+#[test]
+fn each_call_of_a_block_gets_its_frames_of_every_port() {
+    let song = |frame| Event {
+        frame,
+        kind: EventKind::Song(START),
+    };
+    for id in SUPPORTED {
+        let mut host = load(id);
+        let (mut offline, _) = host.offline(RATE, 128, soon()).unwrap();
+        let mut age = 0;
+        for block in 0..2 {
+            let events = [on(), song(1), song(37), song(127)];
+            let events = if block == 0 {
+                &events[..]
+            } else {
+                &events[1..]
+            };
+            let mut out = vec![[9.0; 2]; 128];
+            render(&mut offline, events, &mut out).unwrap();
+            for out in out {
+                assert_eq!(out, expected(id, age), "{id} {age}");
+                age += 1;
+            }
+        }
+    }
+}
+
+/// The plugin changes its ports in the second of three calls, which CLAP
+/// forbids, so the whole block fails, also its first call.
+#[test]
+fn a_change_of_the_ports_in_a_call_fails_its_whole_block() {
+    let mut host = load(ID);
+    let fault = [(FAULT, FAULT_PORTS), (FAULT_FRAME, 300.0)];
+    host.set_parameters(&fault, soon()).unwrap();
+    let (mut playback, _) = host.playback(RATE, 512, soon()).unwrap();
+    let song = |frame| Event {
+        frame,
+        kind: EventKind::Song(START),
+    };
+    send(&mut playback, &[on(), song(200), song(400)], 512);
+    let (taken, out) = exchange(&mut playback, &[], 512);
+    assert_eq!(taken, Taken::Failed);
+    assert_eq!(out, vec![[0.0; 2]; 512]);
 }
 
 #[test]

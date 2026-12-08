@@ -16,6 +16,7 @@ use std::sync::{
 use pathos_render::{Frame, Score, Track, TrackState};
 
 use crate::handoff::Player;
+use crate::live::{LiveEnds, LiveState};
 use crate::state::{StateCell, States};
 
 /// The most frames rendered at once. A longer block is rendered in parts, so
@@ -125,10 +126,14 @@ impl Transport {
 /// The scores share the audio of frozen tracks too (ADR 41). The audio thread
 /// only reads it through the snapshot it plays, and never clones or drops a
 /// reference to it. The UI thread frees every snapshot (ADR 18), and with the
-/// last one that refers to some audio, the audio.
+/// last one that refers to some audio, the audio. The same holds for the
+/// state of the plugin of a track that is not frozen (ADR 41).
 pub struct Snapshot {
     score: Score,
     tracks: Vec<SharedState>,
+    /// For each track, the state of its plugin and its latency, if it plays
+    /// live.
+    live: Vec<Option<(std::sync::Arc<StateCell<LiveState>>, u32)>>,
 }
 
 struct SharedState {
@@ -144,6 +149,13 @@ impl Snapshot {
     /// made with the same `states`. These must all be of one sample rate, and
     /// be published to one [`Engine`] in the order in which they are made.
     pub fn new(score: Score, states: &mut States<TrackState>) -> Self {
+        Self::with_live(score, states, &mut LiveEnds::default())
+    }
+
+    /// A snapshot like that of [`new`](Self::new), which also plays the
+    /// live plugins of `live`, made with the same states, at their
+    /// latencies.
+    pub fn with_live(score: Score, states: &mut States<TrackState>, live: &mut LiveEnds) -> Self {
         let tracks = states
             .of(score.tracks(), Track::new_state)
             .into_iter()
@@ -152,14 +164,65 @@ impl Snapshot {
                 checked: false,
             })
             .collect();
-        Self { score, tracks }
+        let live = live.of(score.tracks().len());
+        Self {
+            score,
+            tracks,
+            live,
+        }
     }
 
-    /// Resets the state of every track.
+    /// Resets the state of every track and stops the blocks of every live
+    /// plugin.
     fn reset(&self) {
         for (track, shared) in self.score.tracks().iter().zip(&self.tracks) {
             if let Some(mut state) = shared.state.take() {
                 track.reset(&mut state);
+            }
+        }
+        self.stop_live();
+    }
+
+    fn stop_live(&self) {
+        for (state, _) in self.live.iter().flatten() {
+            if let Some(mut state) = state.take() {
+                state.stop();
+            }
+        }
+    }
+
+    /// The frames to wait at a start for the live plugins that are heard:
+    /// the longest of their leads.
+    fn hold(&self) -> u64 {
+        let leads = self.live.iter().enumerate().filter_map(|(track, live)| {
+            let (state, latency) = live.as_ref()?;
+            self.score.live(track).filter(|plugin| plugin.heard)?;
+            state.take()?.lead(*latency)
+        });
+        leads.max().unwrap_or(0)
+    }
+
+    /// Pulls the next frames of each live plugin that is heard into `live`,
+    /// while the hearing head is at `start` and stays there for `hold` more
+    /// frames, and adds them to `mix` at their levels. Stops the blocks of
+    /// the others.
+    fn pull_live(&self, start: u64, hold: u64, live: &mut [Frame], mut mix: Option<&mut [Frame]>) {
+        for (track, shared) in self.live.iter().enumerate() {
+            let Some((state, latency)) = shared else {
+                continue;
+            };
+            let Some(mut state) = state.take() else {
+                continue;
+            };
+            let Some(plugin) = self.score.live(track).filter(|plugin| plugin.heard) else {
+                state.stop();
+                continue;
+            };
+            state.pull(plugin, &self.score, *latency, start, hold, live);
+            for (out, sound) in mix.iter_mut().flat_map(|mix| mix.iter_mut()).zip(&*live) {
+                for ((out, sound), level) in out.iter_mut().zip(sound).zip(plugin.levels) {
+                    *out += sound * level;
+                }
             }
         }
     }
@@ -189,15 +252,27 @@ pub struct Engine {
     transport: Arc<Transport>,
     position: u64,
     frames: Box<[Frame]>,
+    /// The frames of one live plugin, before they are added.
+    live: Box<[Frame]>,
+    /// The frames of silence before the song goes on, while the live
+    /// plugins get their first blocks.
+    hold: u64,
+    /// Whether the song played in the last block. If not, it starts with a
+    /// hold.
+    playing: bool,
 }
 
 impl Engine {
     pub fn new(player: Player<Snapshot>, transport: Arc<Transport>) -> Self {
+        let silence = || vec![[0.0; 2]; CHUNK].into_boxed_slice();
         Self {
             player,
             transport,
             position: 0,
-            frames: vec![[0.0; 2]; CHUNK].into_boxed_slice(),
+            frames: silence(),
+            live: silence(),
+            hold: 0,
+            playing: false,
         }
     }
 
@@ -212,6 +287,11 @@ impl Engine {
     /// on (ADR 22, ADR 38). It fills `out` with silence without advancing the
     /// playhead while stopped, before a snapshot is published, or when
     /// `channels` is zero. It does not wait, allocate or free.
+    ///
+    /// The live plugins that are heard add what they give for the same
+    /// frames (ADR 41). When the song starts, also after a seek, it waits
+    /// in silence for the longest of their leads, while they get their
+    /// first blocks. A plugin that is not heard gets no blocks.
     pub fn fill(&mut self, out: &mut [f32], channels: usize) {
         let (playing, seek) = self.transport.begin_block();
         let snapshot = self.player.current();
@@ -220,26 +300,45 @@ impl Engine {
             if let Some(snapshot) = &snapshot {
                 snapshot.reset();
             }
+            self.playing = false;
         }
         match snapshot {
             Some(snapshot) if playing && channels > 0 => {
+                if !self.playing {
+                    self.hold = snapshot.hold();
+                    self.playing = true;
+                }
                 let looped = snapshot.score.looped_frames();
                 let mut out = out;
                 while out.len() >= channels {
                     let mut count = (out.len() / channels).min(CHUNK);
-                    // Stop at the end of the loop if the playhead is before it.
-                    if let Some(looped) = &looped
+                    let held = self.hold > 0;
+                    if held {
+                        count = count.min(self.hold.min(CHUNK as u64) as usize);
+                    } else if let Some(looped) = &looped
                         && self.position < looped.end
                     {
+                        // Stop at the end of the loop if the playhead is
+                        // before it.
                         count = count.min((looped.end - self.position) as usize);
                     }
+                    debug_assert!(count > 0, "each turn takes a frame, so the loop ends");
                     let (block, rest) = out.split_at_mut(count * channels);
                     out = rest;
                     let frames = &mut self.frames[..count];
-                    // The meter shows the song, not the metronome (ADR 25).
-                    snapshot.render_song(self.position, frames);
-                    self.transport.meter(frames);
-                    snapshot.score.add_clicks(self.position, frames);
+                    let live = &mut self.live[..count];
+                    if held {
+                        // Everything is silent, and the live plugins get
+                        // their blocks ready.
+                        frames.fill([0.0; 2]);
+                        snapshot.pull_live(self.position, self.hold, live, None);
+                    } else {
+                        snapshot.render_song(self.position, frames);
+                        snapshot.pull_live(self.position, 0, live, Some(frames));
+                        // The meter shows the song, not the metronome (ADR 25).
+                        self.transport.meter(frames);
+                        snapshot.score.add_clicks(self.position, frames);
+                    }
                     for (out, &[left, right]) in block.chunks_mut(channels).zip(frames.iter()) {
                         match out {
                             [mono] => *mono = (left + right) * 0.5,
@@ -251,6 +350,10 @@ impl Engine {
                             [] => {}
                         }
                     }
+                    if held {
+                        self.hold -= count as u64;
+                        continue;
+                    }
                     self.position += count as u64;
                     if let Some(looped) = &looped
                         && self.position == looped.end
@@ -261,7 +364,13 @@ impl Engine {
                 // Samples short of a whole frame, which a device never asks for.
                 out.fill(0.0);
             }
-            _ => out.fill(0.0),
+            snapshot => {
+                if let Some(snapshot) = snapshot {
+                    snapshot.stop_live();
+                }
+                self.playing = false;
+                out.fill(0.0);
+            }
         }
         self.transport
             .position

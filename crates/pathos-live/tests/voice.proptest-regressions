@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 6b7ebefaa2cb87274d4f1eade5f6f693057470eba87a8f457ed13331699e6eda # shrinks to (has, wants) = (Voice { format: Clap, identifier: PluginIdentifier(synth), state: None, parameters: [] }, Some(Voice { format: Clap, identifier: PluginIdentifier(synth), state: None, parameters: [] }))

@@ -8,6 +8,8 @@
 use clack_extensions::audio_ports::{
     AudioPortFlags, AudioPortInfoBuffer, AudioPortType, PluginAudioPorts,
 };
+use std::ops::Range;
+
 use clack_host::prelude::*;
 use pathos_plugin_ipc::ring::MAX_FRAMES;
 
@@ -165,17 +167,20 @@ impl PortBuffers {
         }
     }
 
-    /// The buffers for a block of `frames` frames, all silent: a plugin may
+    /// The buffers for these frames of a block, all silent: a plugin may
     /// have written into its inputs, and what it leaves unwritten in its
     /// outputs is silence.
-    pub fn silent(&mut self, frames: usize) -> (InputAudioBuffers<'_>, OutputAudioBuffers<'_>) {
+    pub fn silent(
+        &mut self,
+        frames: Range<usize>,
+    ) -> (InputAudioBuffers<'_>, OutputAudioBuffers<'_>) {
         let max_frames = self.max_frames;
         // clack sets the constant mask by the number of the port and not by
         // that of the channel, so no channel is said to be constant.
         let inputs = self.inputs.iter_mut().map(|port| AudioPortBuffer {
             latency: 0,
             channels: AudioPortBufferType::f32_input_only(
-                silent_channels(port, max_frames, frames).map(|buffer| InputChannel {
+                silent_channels(port, max_frames, frames.clone()).map(|buffer| InputChannel {
                     buffer,
                     is_constant: false,
                 }),
@@ -184,7 +189,9 @@ impl PortBuffers {
         let outputs = self.outputs.iter_mut().map(|port| AudioPortBuffer {
             latency: 0,
             channels: AudioPortBufferType::f32_output_only(silent_channels(
-                port, max_frames, frames,
+                port,
+                max_frames,
+                frames.clone(),
             )),
         });
         (
@@ -205,10 +212,10 @@ impl PortBuffers {
 fn silent_channels(
     port: &mut [f32],
     max_frames: usize,
-    frames: usize,
+    frames: Range<usize>,
 ) -> impl Iterator<Item = &mut [f32]> {
     port.chunks_exact_mut(max_frames).map(move |channel| {
-        let channel = &mut channel[..frames];
+        let channel = &mut channel[frames.clone()];
         channel.fill(0.0);
         channel
     })

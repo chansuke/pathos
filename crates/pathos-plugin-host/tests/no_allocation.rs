@@ -9,9 +9,9 @@ use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
 use std::path::Path;
 use std::time::Duration;
 
-use pathos_plugin_ipc::app::{Host, HostProgram, Playback, Played};
-use pathos_plugin_ipc::block::{Event, EventKind};
-use pathos_plugin_ipc::ring::{MAX_EVENTS, NotSent, SLOTS, Taken};
+use pathos_plugin_ipc::app::{Host, HostProgram, Playback};
+use pathos_plugin_ipc::block::{Event, EventKind, Transport};
+use pathos_plugin_ipc::ring::{MAX_EVENTS, NotSent, Played, SLOTS, Taken};
 use pathos_plugin_ipc::wait::Deadline;
 use pathos_test_plugin::{FAULT, FAULT_HANG, ID};
 
@@ -64,10 +64,19 @@ fn soon() -> Deadline {
 
 /// Exchanges a block and checks that this made no allocation or free.
 fn exchange(playback: &mut Playback, events: &[Event], seek: bool) -> Played {
+    exchange_in_song(playback, events, None, seek)
+}
+
+fn exchange_in_song(
+    playback: &mut Playback,
+    events: &[Event],
+    song: Option<Transport>,
+    seek: bool,
+) -> Played {
     let mut out = [[0.0; 2]; BLOCK];
     COUNT.with(|count| count.set(0));
     COUNTING.with(|counting| counting.set(true));
-    let played = playback.exchange(events, seek, &mut out);
+    let played = playback.exchange(events, song, seek, &mut out);
     COUNTING.with(|counting| counting.set(false));
     assert_eq!(COUNT.with(Cell::get), 0, "{played:?}");
     played
@@ -94,14 +103,31 @@ fn exchanging_blocks_neither_allocates_nor_frees() {
     };
     let notes = vec![note; MAX_EVENTS];
     let too_many = vec![note; MAX_EVENTS + 1];
+    let song = Transport {
+        beats: 1.0,
+        seconds: 0.5,
+        tempo: 120.0,
+        playing: true,
+    };
+    // A song at each frame of the block, and a note after the first.
+    let mut songs: Vec<_> = (0..BLOCK as u32)
+        .map(|frame| Event {
+            frame,
+            kind: EventKind::Song(song),
+        })
+        .collect();
+    songs.insert(1, note);
     let mut heard = false;
-    for (events, seek) in [
-        (&notes[..], false),
-        (&[], false),
-        (&[], true),
-        (&too_many, false),
+    for (events, song, seek) in [
+        (&notes[..], None, false),
+        (&[], None, false),
+        (&[], None, true),
+        (&too_many, None, false),
+        (&songs, Some(song), false),
+        (&[], Some(song), false),
     ] {
-        let Played::Exchanged(exchanged) = exchange(&mut playback, events, seek) else {
+        let Played::Exchanged(exchanged) = exchange_in_song(&mut playback, events, song, seek)
+        else {
             panic!("the host has ended");
         };
         heard |= exchanged.taken == Taken::Sound;

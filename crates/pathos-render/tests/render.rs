@@ -16,9 +16,10 @@ use pathos_core::{
     AssetRef, Command, ContentHash, Edit, Event, History, MAX_TICK, PPQ, PluginFormat,
     PluginIdentifier, Project,
 };
+use pathos_dsp::DeviceEvent;
 use pathos_render::{
-    Assets, Audio, AudioCache, AudioError, AudioProblem, FREQUENCIES, Frame, Samples, Score, State,
-    find, unfrozen_tracks,
+    Assets, Audio, AudioCache, AudioError, AudioProblem, FREQUENCIES, Frame, Live, Samples, Score,
+    SongClock, State, find, unfrozen_tracks,
 };
 use proptest::prelude::*;
 
@@ -1896,9 +1897,65 @@ fn a_render_without_the_audio_of_a_frozen_track_is_an_error() {
     assert_eq!(rendered.unfrozen, [2]);
 }
 
+/// The events that the plugin of `live` gets in its first `frames` frames,
+/// which stay silent.
+fn listed(live: &Live, frames: usize) -> Vec<(usize, DeviceEvent)> {
+    let mut state = live.track.new_state();
+    let mut out = vec![[0.0; 2]; frames];
+    live.track.add(&mut state, 0, &mut out);
+    assert!(out.iter().all(|frame| *frame == [0.0; 2]));
+    state.instrument().events().to_vec()
+}
+
+/// A score tells a plugin the song as a freeze does, at the rate of the
+/// score.
+#[test]
+fn a_score_tells_the_song_at_its_rate() {
+    let mut project = project(&[]);
+    for (tick, us_per_quarter) in [(960, 250_000), (1920, 1_000_000)] {
+        project = with(
+            project,
+            Command::SetTempo {
+                tick,
+                us_per_quarter,
+            },
+        );
+    }
+    let rate = NonZeroU32::new(8_000).unwrap();
+    let score = new_score(&project, rate);
+    let clock = SongClock::new(&project, rate);
+    // Ticks 960 and 1920 are at frames 4000 and 6000.
+    for frame in [0, 3999, 4000, 5000, 6000, 9000] {
+        assert_eq!(score.song_at(frame), clock.song_at(frame), "{frame}");
+    }
+    assert_eq!(score.song_at(5000).beats, 1.5);
+    let next = [0, 4000, 6000].map(|frame| score.next_tempo(frame));
+    assert_eq!(next, [Some(4000), Some(6000), None]);
+}
+
+/// A plugin that is not frozen is heard at the levels of its track and the
+/// master, as a frozen one is.
+#[test]
+fn a_live_plugin_has_the_levels_of_its_track() {
+    let mut project = with(project(&[]), set_plugin(1));
+    for command in [
+        Command::SetTrackVolume {
+            track: 1,
+            volume: 500,
+        },
+        Command::SetTrackPan { track: 1, pan: 0 },
+        Command::SetMasterVolume { volume: 500 },
+    ] {
+        project = with(project, command);
+    }
+    let score = new_score(&project, NonZeroU32::new(8_000).unwrap());
+    assert_eq!(score.live(1).unwrap().levels, [0.25, 0.0]);
+}
+
 /// A track is reported exactly when it has a plugin that is not frozen and
 /// would be heard, whether it has notes or not. The render and the score
-/// report the same tracks.
+/// report the same tracks. The score has the plugin and its notes, whether
+/// it is heard or not.
 #[test]
 fn the_unfrozen_tracks_that_would_be_heard_are_reported() {
     let rate = NonZeroU32::new(8_000).unwrap();
@@ -1946,6 +2003,26 @@ fn the_unfrozen_tracks_that_would_be_heard_are_reported() {
                             let plays = frozen || !plugin && notes;
                             assert_eq!(sounds, heard && plays);
                             reported += expected.len();
+
+                            // The plugin plays its notes whatever the mixer.
+                            let live = score.live(0);
+                            assert_eq!(live.is_some(), plugin && !frozen);
+                            assert!(score.live(1).is_none() && score.live(2).is_none());
+                            if let Some(live) = live {
+                                assert_eq!(live.heard, heard);
+                                let events = [
+                                    (
+                                        0,
+                                        DeviceEvent::NoteOn {
+                                            pitch: 60,
+                                            velocity: 100,
+                                            length: 2000,
+                                        },
+                                    ),
+                                    (2000, DeviceEvent::NoteOff { pitch: 60 }),
+                                ];
+                                assert_eq!(listed(live, 3000), events[..2 * usize::from(notes)]);
+                            }
                         }
                     }
                 }

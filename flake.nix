@@ -132,7 +132,12 @@
                   rust-analyzer
                   rustfmt
                 ]
-                ++ lib.optionals stdenv.hostPlatform.isLinux [ mold ];
+                ++ lib.optionals stdenv.hostPlatform.isLinux [
+                  mold
+                  # The tests of plugin windows start a virtual X server of
+                  # their own, and never use the desktop's (ADR 41).
+                  xvfb
+                ];
             }
             // lib.optionalAttrs stdenv.hostPlatform.isLinux {
               LD_LIBRARY_PATH = lib.makeLibraryPath (linuxRuntimeLibs pkgs);

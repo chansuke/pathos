@@ -25,6 +25,7 @@ use std::sync::{Arc as StdArc, Mutex as StdMutex};
 #[cfg(loom)]
 use pathos_playback::engine::Transport;
 use pathos_playback::handoff::handoff;
+use pathos_playback::live::LiveEnds;
 use pathos_playback::state::{StateCell, States};
 
 #[cfg(loom)]
@@ -261,6 +262,93 @@ fn concurrent_runs_share_the_states() {
     }
 }
 
+/// What a snapshot has of the live plugin of one track: its state, and
+/// whether the audio thread plays it, which it does not while the track is
+/// frozen.
+type LiveSnapshot = (Option<(StdArc<StateCell<Sound>>, u32)>, bool);
+
+/// The UI thread gives one track a live state, publishes a snapshot that
+/// plays it, one in which the track is frozen, and then one with the state
+/// of a new run of its plugin, collecting after each, while the audio
+/// thread plays `blocks` blocks. It checks that the audio thread never finds
+/// a state taken or freed, and plays the old state before the new one, and
+/// that each is freed exactly once, by the UI thread: the old one with the
+/// last snapshot that has it, frozen or not.
+fn replace_a_live_state_while_playing(blocks: usize) {
+    let freed = StdArc::new(StdMutex::new(Vec::new()));
+    let audio_freed = freed.clone();
+    let (publisher, mut player) = handoff::<LiveSnapshot>();
+    let audio = thread::spawn(move || {
+        ON_AUDIO_THREAD.with(|on| on.set(true));
+        let mut played = Vec::new();
+        for _ in 0..blocks {
+            let Some((Some((state, _)), true)) = player.current() else {
+                continue;
+            };
+            let sound = state.take().expect("no other thread takes a state");
+            sound.blocks.set(sound.blocks.get() + 1);
+            assert!(
+                audio_freed
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|&(id, _)| id != sound.id),
+                "state {} was used after being freed",
+                sound.id
+            );
+            played.push(sound.id);
+        }
+        ON_AUDIO_THREAD.with(|on| on.set(false));
+        (player, played)
+    });
+
+    let sound = |id| Sound {
+        id,
+        blocks: TrackedCell::new(0),
+        freed: freed.clone(),
+    };
+    let mut live = LiveEnds::default();
+    live.put(0, 1, 0, sound(1));
+    for (run, plays) in [(1, true), (1, false), (2, true)] {
+        if run == 2 {
+            live.put(0, 2, 0, sound(2));
+        }
+        let state = live.of(1).pop().unwrap();
+        assert_eq!(state.as_ref().map(|(_, latency)| *latency), Some(0));
+        publisher.publish((state, plays));
+        publisher.collect();
+    }
+    let (mut player, played) = audio.join().unwrap();
+    assert!(played.is_sorted(), "{played:?}");
+
+    publisher.collect();
+    player.current();
+    publisher.collect();
+    let freed_before_the_end: Vec<_> = freed.lock().unwrap().iter().map(|&(id, _)| id).collect();
+    assert_eq!(freed_before_the_end, [1]);
+    assert!(live.of(1)[0].is_some(), "the snapshot that plays has run 2");
+    drop(player);
+    drop(publisher);
+    let mut all = freed.lock().unwrap().clone();
+    all.sort_unstable();
+    let blocks_of = |id| played.iter().filter(|&&played| played == id).count();
+    assert_eq!(all, [(1, blocks_of(1)), (2, blocks_of(2))]);
+    assert!(live.of(1)[0].is_none(), "no snapshot keeps run 2");
+}
+
+#[cfg(loom)]
+#[test]
+fn every_interleaving_frees_a_replaced_live_state_once() {
+    loom::model(|| replace_a_live_state_while_playing(3));
+}
+
+#[cfg(not(loom))]
+#[test]
+fn concurrent_runs_free_a_replaced_live_state_once() {
+    for _ in 0..200 {
+        replace_a_live_state_while_playing(6);
+    }
+}
 #[cfg(loom)]
 #[test]
 fn every_interleaving_keeps_the_invariants() {

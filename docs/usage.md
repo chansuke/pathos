@@ -42,16 +42,19 @@ bottom, and the keys or the latest message at the bottom. Use `Cmd` instead of `
 Freezing with plugins is an early preview. It is not ready for real
 productions: opening a project still checks every freeze that it ever had, and
 converts its frozen audio before the window reacts. Three minutes take 69 MB,
-also for each freeze that was replaced. There are no windows of plugins and no
-parameters yet, so a plugin plays its state or parameters if the project has
-some, such as from a proposal of an agent, and otherwise its default sound.
+also for each freeze that was replaced. A plugin plays its state or
+parameters if the project has some, such as from its own window, a proposal
+of an agent or a drag in the panel of a loaded plugin, and otherwise its
+default sound.
 
 - The control beside the name of a track shows `PLUGIN` without a plugin, and
   otherwise `NOT FROZEN`, `FREEZING` with the percentage, `SAVING` or
   `FROZEN`. `NOT FROZEN` stands out when the track would be heard but is
   silent. A click opens the panel of its plugin, and `Esc` closes it. The
   percentage is that of the longest possible sound, so it can end early.
-- Plugin code runs only when you click `Search`, `Rescan` or `Freeze`.
+- Plugin code runs only when you click `Search`, `Rescan`, `Freeze`, `Load`
+  or `Load all plugins`. Opening a project or the panel, playing, undo, redo
+  and the proposals of an agent start none.
   `Search` lists the installed CLAP instruments. Type to filter them, and
   click one to set it, which is one step of undo and starts it without a
   state, parameters or a freeze. `Remove plugin` brings the built-in
@@ -80,7 +83,125 @@ some, such as from a proposal of an agent, and otherwise its default sound.
   frozen with parameters that the project has set, since CLAP does not let a
   host restore them.
 - If the program `pathos-plugin-host` is missing beside `pathos`, everything
-  but searching and freezing still works, and the bottom shows its path.
+  but searching, freezing and loading still works, and the bottom shows its
+  path.
+
+### Live plugins
+
+Playing a plugin live is an early preview too. It plays, opens the plugin's
+own window, and keeps what the plugin changes, in its window or by itself,
+in the project. A plugin can use CLAP's timers and file descriptors on its
+main thread, and on macOS its run loop and main queue. A plugin's window on
+macOS has not yet been tried with a real plugin.
+
+- `Load` in the panel starts the plugin of the track in a host process of its
+  own, so that the track plays it live. It needs an audio device. If no
+  search has listed the plugins yet, `Load` searches first and then starts
+  the plugin that it found, unless the project or the plugin changed
+  meanwhile. It does not start while another search or a freeze runs; wait or
+  cancel it. A frozen track plays its frozen audio and cannot be loaded.
+- `Load all plugins` with their number starts every unfrozen CLAP plugin of
+  the project that is not loaded, one after another, so that they do not all
+  load at once. One that fails does not stop the next. A plugin that is set
+  later does not start.
+- The panel says `Not loaded`, `Waits to load`, `Loading`, `Live`,
+  `Restarting`, `Plugin ended - starts again in 5 s` or `Failed`, with why it
+  ended, and counts the blocks of audio that came late or failed. The control
+  beside the name of the track says `LOADING`, `LIVE`, `MODIFIED`,
+  `CHECKING` while the plugin's state is saved, `LATE` for two seconds after
+  a late block, `RESTARTING`, `ENDED` or `FAILED`. A frozen
+  track says `FROZEN`, also while its plugin is live.
+- A plugin is heard one block of audio, at least 512 frames, plus its own
+  delay after the notes are sent, so playback waits that long in silence at
+  its start and after a jump. Other tracks are not delayed. An edit of the
+  notes or the tempo is heard on a live track up to that much later than on
+  the others.
+- A plugin that ended after it played starts again after 1, 5 and 30 seconds,
+  and then only with `Load again`. One that could not start needs
+  `Load again` at once.
+- A change of the plugin's parameters, such as from an undo or a proposal,
+  reaches the playing plugin at the start of its next block of audio, without
+  a restart. The undo of a parameter's first value, and a change of the
+  state, start the plugin again with all of its settings. Removing or
+  changing the plugin, or opening a project, ends it, and an undo does not
+  start it again.
+  `Unload` ends it at once, also while it loads.
+- The plugin plays what the project has: its state and parameters if the
+  project has some, and otherwise its default sound.
+- While a plugin is loaded, its panel lists its parameters in place of the
+  instruments, with the name, the value as a number and a slider of each.
+  Type to filter them by name. Drag a slider to hear the value at once;
+  letting the button go keeps the last value as one edit, which an undo takes
+  back, and a click without a drag keeps nothing. `Esc` during a drag takes
+  the plugin back to the project's settings without an edit: if the project
+  has no value of that parameter, this loads the plugin again. A parameter
+  that the plugin does not let a host set shows `read-only`, and a plugin
+  that cannot save its state shows its values but takes no drag. Unload the
+  plugin to choose another instrument.
+- `Open window` in the panel of a live plugin shows the plugin's own window.
+  Its host process opens it as a window of its own, named after the plugin
+  and the track, so it does not stay over the window of pathos. On Linux the
+  plugin is embedded in an X11 window, also on a Wayland desktop through
+  XWayland. A plugin that cannot be embedded gets a floating window of its
+  own, on Wayland or on X11; on a Wayland desktop without XWayland, only
+  such a plugin has a window. On macOS the plugin is embedded in a Cocoa
+  window, or floats in one of its own; the host shows no icon in the Dock
+  and no menu. Some plugins have no window, or none for the display; the
+  panel then says why, and the list of parameters still works. While a menu
+  of the plugin is open, or its window is being resized or shows a dialog
+  on macOS, the plugin's other requests, timers and work for its main
+  thread wait until it is done. If a change of a parameter, a save or a
+  window request waits more than 10 seconds then, pathos ends the plugin as
+  one that hangs and starts it again, and what was changed in the plugin
+  and not yet kept is lost. pathos can ask for a save by itself after the
+  plugin changed, so close such a dialog within a few seconds on macOS.
+  ADR 41 says why the host does not answer during it yet.
+  The window's close button, `Esc` in it, and `Close window` in the panel
+  close only the window, not the plugin or its sound. `Unload`, a restart of
+  the plugin and a change that starts it again close it too. A knob turned
+  in the window is kept as any other change of the plugin, below.
+- When the plugin reports a gesture that sets one parameter, from its start
+  to its end, the project keeps the last value as one edit, which an undo
+  takes back. A gesture to the value that the project has already, or one
+  that a newer change of the project overtook, makes no edit.
+- Anything else that the plugin changes by itself, such as two gestures at
+  once, a preset, a value that it does not let a host record, a gesture that
+  stays open for ten seconds, or more changes than the host can hold, makes
+  the track say `MODIFIED`. Once the plugin has been quiet for a second, at
+  most ten seconds after the change, pathos saves the plugin's state into the
+  project's folder and keeps it as one `set-plugin-state` edit, which an undo
+  takes back. If the state is the one that the plugin had after it last
+  loaded or kept its settings, there is no edit. A plugin that keeps marking
+  its state is checked less often, up to every 30 seconds.
+- Such a check never takes away a redo, and it needs a plugin that saves the
+  same bytes twice for the same settings. Otherwise the panel says why and
+  shows `Keep settings`, which keeps the state, also when that takes the
+  redo away. So does a save that failed, such as before the project was
+  saved for the first time: the panel then says
+  `Save the project to keep these settings`.
+- A save asks each live plugin for its changes, waits up to twelve seconds
+  while the window stays usable, and saves the project again with them. If a
+  change is not kept, the bottom names its track, and closing the window or
+  opening another project still asks first. `Freeze` keeps the plugin's
+  changes first and then freezes the track with them. If they cannot be
+  kept, it does not freeze; `Use project settings` starts the plugin again
+  without its changes and freezes the project's settings. `Unload` of a
+  plugin with changes that the project lacks asks first; a second `Unload`
+  discards them.
+- A plugin does not say whether a change while it gets new settings, such as
+  after an undo, is an echo of them or the user's own. pathos counts it as
+  part of those settings, so such a change is kept only with the next one.
+  pathos cannot know about a change that a plugin makes without reporting
+  it; `Keep settings` keeps those too. A state can sound different on
+  another machine, since a plugin can use other files or random values.
+- A plugin without CLAP's state extension keeps none of its changes, since
+  CLAP does not let a host restore its values; they are lost when it is
+  unloaded.
+- A device that asks for more than 8192 frames at once cannot play a live
+  plugin. A plugin that was loaded while the device asked for fewer gets late
+  blocks; `Unload` and `Load` it again. pathos does not notice a plugin
+  whose main thread hangs while playback is stopped, since it asks nothing
+  of it then; its blocks are checked during playback.
 
 ## Playback
 

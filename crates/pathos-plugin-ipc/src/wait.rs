@@ -23,6 +23,11 @@ impl Deadline {
         Self(now() + limit.min(Duration::from_secs(3600)))
     }
 
+    /// The earlier of the two moments.
+    pub(crate) fn earlier(self, other: Self) -> Self {
+        Self(self.0.min(other.0))
+    }
+
     /// Whether the moment has passed. A loop that can go on without a wait
     /// must ask this, since the other process can always have something
     /// ready.
@@ -39,8 +44,33 @@ impl Deadline {
     clippy::disallowed_methods,
     reason = "a wait can end early and go on, so only the clock says how much of its limit is left"
 )]
-fn now() -> Instant {
+pub(crate) fn now() -> Instant {
     Instant::now()
+}
+
+/// The most time that one look at a host counts. A sleep of the system or a
+/// delay of the thread that looks then cannot alone count as a hang.
+pub const MOST_PER_LOOK: Duration = Duration::from_millis(200);
+
+/// The time between two looks at a host, each at most [`MOST_PER_LOOK`].
+#[derive(Debug)]
+pub(crate) struct Stopwatch(pub(crate) Instant);
+
+impl Stopwatch {
+    pub(crate) fn start() -> Self {
+        Self(now())
+    }
+
+    /// The time since the last lap, or since the start.
+    pub(crate) fn lap(&mut self) -> Duration {
+        self.lap_at(now())
+    }
+
+    fn lap_at(&mut self, now: Instant) -> Duration {
+        let elapsed = now.saturating_duration_since(self.0);
+        self.0 = now;
+        elapsed.min(MOST_PER_LOOK)
+    }
 }
 
 /// Waits until one of `files` is ready for its flags or is closed, and
@@ -212,6 +242,19 @@ mod tests {
         drop(waker);
         assert_eq!(readable([sleeper.as_fd()], LONG), Some(0));
         assert!(!sleeper.sleep().unwrap());
+    }
+
+    #[test]
+    fn a_lap_is_the_time_since_the_last_one_up_to_its_limit() {
+        let start = now();
+        let mut stopwatch = Stopwatch(start);
+        let ms = Duration::from_millis;
+        assert_eq!(stopwatch.lap_at(start + ms(50)), ms(50));
+        assert_eq!(stopwatch.lap_at(start + ms(50)), Duration::ZERO);
+        let late = start + ms(50) + Duration::from_secs(3600);
+        assert_eq!(stopwatch.lap_at(late), MOST_PER_LOOK, "a sleep of an hour");
+        assert_eq!(stopwatch.lap_at(late + MOST_PER_LOOK), MOST_PER_LOOK);
+        assert_eq!(stopwatch.lap_at(late + ms(399)), ms(199));
     }
 
     #[test]

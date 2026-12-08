@@ -53,13 +53,13 @@ fn the_time_of_an_exchange_and_of_a_result() {
             },
         };
         let mut out = vec![[0.0; 2]; block];
-        playback.exchange(&[note], false, &mut out);
+        playback.exchange(&[note], None, false, &mut out);
         let mut exchanges = Vec::with_capacity(BLOCKS);
         let mut results = Vec::with_capacity(BLOCKS);
         for _ in 0..BLOCKS {
             assert!(playback.wait_until_ready(soon()).unwrap());
             let started = now();
-            playback.exchange(&[], false, &mut out);
+            playback.exchange(&[], None, false, &mut out);
             exchanges.push(started.elapsed());
             assert!(playback.wait_until_ready(soon()).unwrap());
             results.push(started.elapsed());

@@ -16,8 +16,10 @@
 #                                        folder, the agent interface, the
 #                                        editor, the measurements, the
 #                                        render, the exchange with the plugin
-#                                        host and the plugins changed since
-#                                        the merge-base with REV (ADR 13)
+#                                        host, the plugins, playback and
+#                                        the rules for live plugins
+#                                        changed since the merge-base with
+#                                        REV (ADR 13)
 #   scripts/verify tla                   TLC on each specification in tla/
 #                                        (ADR 17)
 #   scripts/verify kani [--harness NAME] the Kani harnesses of the core, or
@@ -127,8 +129,9 @@ adr_index() {
 
 # Mutates the lines changed since the merge-base with $base in the core, the
 # devices, the assets, the folder, the agent interface, the editor, the
-# measurements, the render, the exchange with the plugin host and the plugins,
-# as the Mutants workflow does for a pull request.
+# measurements, the render, the exchange with the plugin host, the plugins,
+# playback and the rules for live plugins, as the Mutants workflow does for a
+# pull request.
 mutants() {
   local merge_base name paths package changes status=0 tests
   merge_base=$(git merge-base "$base" HEAD) || return
@@ -159,6 +162,8 @@ measure pathos-measure crates/pathos-measure
 render pathos-render crates/pathos-render
 plugin-ipc pathos-plugin-ipc crates/pathos-plugin-ipc
 plugins pathos-plugins crates/pathos-plugins
+playback pathos-playback crates/pathos-playback
+live pathos-live crates/pathos-live
 LIST
   return "$status"
 }
@@ -210,7 +215,7 @@ check() {
     cargo test --locked -p pathos-core
   step regressions "commit the new seeds in the *.proptest-regressions files the log lists" \
     regressions_committed
-  step loom "the hand-off or a state broke an invariant of tla/SnapshotHandoff.tla, or the ring one of tla/PluginBlocks.tla; fix handoff.rs or state.rs in crates/pathos-playback/src (ADR 18, ADR 39) or crates/pathos-plugin-ipc/src/ring.rs (ADR 41)" \
+  step loom "the hand-off or a state broke an invariant of tla/SnapshotHandoff.tla, the ring one of tla/PluginBlocks.tla, or a queue of the host lost, tore or answered a value too early or gave a loss out of its place; fix handoff.rs or state.rs in crates/pathos-playback/src (ADR 18, ADR 39), or ring.rs, queue.rs, values.rs or output.rs in crates/pathos-plugin-ipc/src (ADR 41)" \
     env RUSTFLAGS="${RUSTFLAGS:-} --cfg loom" \
     cargo test --locked -p pathos-playback -p pathos-plugin-ipc --release --target-dir target/loom
   step adr "fix the ADR adrs doctor names, or regenerate the index with adrs generate toc > docs/adr/README.md" \

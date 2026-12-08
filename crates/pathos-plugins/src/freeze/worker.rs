@@ -113,14 +113,43 @@ pub fn freeze(
 }
 
 /// A plugin in its file, and what it gets before it is activated.
-struct Voice {
-    file: PathBuf,
-    identifier: PluginIdentifier,
-    state: Option<PluginState>,
-    parameters: Vec<(u32, f64)>,
+pub(crate) struct Voice {
+    pub(crate) file: PathBuf,
+    pub(crate) identifier: PluginIdentifier,
+    pub(crate) state: Option<PluginState>,
+    pub(crate) parameters: Vec<(u32, f64)>,
 }
 
 impl Voice {
+    /// Starts a new host, which loads the plugin, then its state and then
+    /// every value, while the plugin is inactive. Each request has `limit`.
+    /// The caller activates it in its own mode. A file that is gone is not
+    /// looked for again, since another copy could sound different.
+    pub(crate) fn prepare(
+        &self,
+        program: &HostProgram,
+        cancel: &Cancel,
+        limit: Duration,
+    ) -> Result<Host, FreezeError> {
+        if !self.file.exists() {
+            return Err(self.failed(Step::Load, PluginFailure::Gone));
+        }
+        let request = || Deadline::after(limit);
+        let mut host = start(program, cancel, request())?;
+        host.load(&self.file, &self.identifier.to_string(), request())
+            .map_err(self.refused(Step::Load))?;
+        if let Some(state) = &self.state {
+            host.load_state(state.bytes().to_vec(), request())
+                .map_err(self.refused(Step::State))?;
+        }
+        // A plugin without parameters refuses even none of them.
+        if !self.parameters.is_empty() {
+            host.set_parameters(&self.parameters, request())
+                .map_err(self.refused(Step::Parameters))?;
+        }
+        Ok(host)
+    }
+
     fn failed(&self, step: Step, failure: PluginFailure) -> FreezeError {
         FreezeError::Plugin {
             identifier: self.identifier.to_string(),
@@ -131,7 +160,7 @@ impl Voice {
     }
 
     /// The error of a request in `step`.
-    fn refused(&self, step: Step) -> impl FnOnce(HostError) -> FreezeError {
+    pub(crate) fn refused(&self, step: Step) -> impl FnOnce(HostError) -> FreezeError {
         move |error| match error {
             HostError::Ended(Status::Cancelled) => FreezeError::Cancelled,
             error => self.failed(step, PluginFailure::Host(error)),
@@ -241,18 +270,7 @@ impl<P: FnMut(FreezeProgress)> Work<'_, P> {
         self.start(FreezeProgress::Loading)?;
         let limits = self.limits;
         let request = || Deadline::after(limits.request);
-        let mut host = start(&self.search.program, self.cancel, request())?;
-        host.load(&voice.file, &voice.identifier.to_string(), request())
-            .map_err(voice.refused(Step::Load))?;
-        if let Some(state) = &voice.state {
-            host.load_state(state.bytes().to_vec(), request())
-                .map_err(voice.refused(Step::State))?;
-        }
-        // A plugin without parameters refuses even none of them.
-        if !voice.parameters.is_empty() {
-            host.set_parameters(&voice.parameters, request())
-                .map_err(voice.refused(Step::Parameters))?;
-        }
+        let mut host = voice.prepare(&self.search.program, self.cancel, limits.request)?;
         let block = u32::try_from(limits.block).unwrap_or(u32::MAX);
         let (mut offline, latency) = host
             .offline(FREEZE_RATE.get(), block, request())
@@ -369,7 +387,7 @@ fn stopped(voice: &Voice, host: &mut Host, frame: u64, error: OfflineError) -> F
 }
 
 /// The values of the parameters, whose bits are those of any float.
-fn parameters(stored: &[Parameter]) -> Result<Vec<(u32, f64)>, FreezeError> {
+pub(crate) fn parameters(stored: &[Parameter]) -> Result<Vec<(u32, f64)>, FreezeError> {
     if stored.len() > MAX_ITEMS {
         return Err(FreezeError::TooManyParameters(stored.len()));
     }

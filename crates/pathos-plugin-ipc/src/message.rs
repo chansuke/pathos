@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 /// The version of the messages and of the shared memory. Change it with
 /// either.
-pub const VERSION: u16 = 4;
+pub const VERSION: u16 = 10;
 /// The largest body of a message. The state of a plugin is the largest one.
 pub const MAX_BODY: usize = 64 << 20;
 pub(crate) const HEADER: usize = 8;
@@ -57,6 +57,8 @@ pub struct Parameter {
     pub max: f64,
     pub default: f64,
     pub value: f64,
+    /// Whether the plugin lets no host set it, as for a meter.
+    pub read_only: bool,
 }
 
 /// What the app asks. The host answers each one with one [`Reply`].
@@ -73,11 +75,19 @@ pub enum Request {
     Activate(Activation),
     SaveState,
     LoadState(Vec<u8>),
-    /// Sets the parameters with these identifiers, before the activation.
+    /// Sets the parameters with these identifiers, all or none: before the
+    /// activation in one flush, and after it at the first frame of the next
+    /// block, or in a flush while no block comes. The answer comes once the
+    /// plugin has them.
     SetParameters(Vec<(u32, f64)>),
     Parameters,
     Latency,
     Shutdown,
+    /// Opens the plugin's own window with this title, or shows it again.
+    /// It is answered once the window is shown, or refused with the reason.
+    OpenWindow(String),
+    /// Closes the plugin's window, if it has one open.
+    CloseWindow,
 }
 
 /// What the host sends: the answer to a request, or news at any time.
@@ -93,12 +103,36 @@ pub enum Reply {
     Latency(u32),
     /// The request failed, but the host goes on.
     Failed(String),
+    /// News: the host restarts the plugin, which it sends before it
+    /// deactivates it. Blocks wait until [`Restarted`](Self::Restarted).
+    Restarting,
     /// News: the plugin was activated again, with this latency in frames.
     Restarted(u32),
-    /// News: the values or the list of the parameters changed.
+    /// News: the names, the texts, the ranges or the list of the parameters
+    /// changed.
     ParametersChanged,
-    /// News: the state changed, so a saved one is out of date.
-    StateChanged,
+    /// News: the plugin changed something by itself.
+    Changed(Change),
+    /// News: the plugin's window was closed, by the user or by the plugin.
+    WindowClosed,
+}
+
+/// What the plugin changed by itself, as the host's main thread found it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Change {
+    /// The start of a gesture on a parameter that the host may set.
+    Begin(u32),
+    /// A value of such a parameter in its range, which may be recorded.
+    Value { id: u32, value: f64 },
+    /// The end of the gesture, with the value that the plugin's main thread
+    /// then gave, which is in the range.
+    End { id: u32, value: f64 },
+    /// Anything else that may change what the plugin plays: a value that may
+    /// not be recorded or is not valid, a parameter that it does not
+    /// describe, a mark of its state, a rescan of its values, or an output
+    /// that was lost. For a plugin without the state extension, every
+    /// change is this, since no value of it may be kept in a project.
+    Other,
 }
 
 /// Why bytes are not a message.
@@ -326,6 +360,11 @@ impl Message for Request {
                 })?;
                 9
             }
+            Self::OpenWindow(title) => {
+                body.text(title.as_bytes())?;
+                10
+            }
+            Self::CloseWindow => 11,
         })
     }
 
@@ -351,6 +390,8 @@ impl Message for Request {
             7 => Self::Latency,
             8 => Self::Shutdown,
             9 => Self::SetParameters(body.items(|body| Ok((body.u32()?, body.f64()?)))?),
+            10 => Self::OpenWindow(body.text()?),
+            11 => Self::CloseWindow,
             _ => return Err(BadMessage::UnknownKind(kind)),
         })
     }
@@ -382,6 +423,7 @@ impl Message for Reply {
                     body.f64(parameter.max);
                     body.f64(parameter.default);
                     body.f64(parameter.value);
+                    body.bool(parameter.read_only);
                     Ok(())
                 })?;
                 105
@@ -399,7 +441,28 @@ impl Message for Reply {
                 108
             }
             Self::ParametersChanged => 109,
-            Self::StateChanged => 110,
+            Self::Changed(change) => {
+                match *change {
+                    Change::Begin(id) => {
+                        body.u32(0);
+                        body.u32(id);
+                    }
+                    Change::Value { id, value } => {
+                        body.u32(1);
+                        body.u32(id);
+                        body.f64(value);
+                    }
+                    Change::End { id, value } => {
+                        body.u32(2);
+                        body.u32(id);
+                        body.f64(value);
+                    }
+                    Change::Other => body.u32(3),
+                }
+                110
+            }
+            Self::Restarting => 111,
+            Self::WindowClosed => 112,
         })
     }
 
@@ -423,13 +486,28 @@ impl Message for Reply {
                     max: body.f64()?,
                     default: body.f64()?,
                     value: body.f64()?,
+                    read_only: body.bool()?,
                 })
             })?),
             106 => Self::Latency(body.u32()?),
             107 => Self::Failed(body.text()?),
             108 => Self::Restarted(body.u32()?),
             109 => Self::ParametersChanged,
-            110 => Self::StateChanged,
+            110 => Self::Changed(match body.u32()? {
+                0 => Change::Begin(body.u32()?),
+                1 => Change::Value {
+                    id: body.u32()?,
+                    value: body.f64()?,
+                },
+                2 => Change::End {
+                    id: body.u32()?,
+                    value: body.f64()?,
+                },
+                3 => Change::Other,
+                _ => return Err(BadMessage::BadBody),
+            }),
+            111 => Self::Restarting,
+            112 => Self::WindowClosed,
             _ => return Err(BadMessage::UnknownKind(kind)),
         })
     }
@@ -488,9 +566,25 @@ mod tests {
             Request::Parameters,
             Request::Latency,
             Request::Shutdown,
+            Request::OpenWindow("Surge XT - Track 2".to_owned()),
+            Request::OpenWindow(String::new()),
+            Request::CloseWindow,
         ] {
             round_trip(&request);
         }
+    }
+
+    #[test]
+    fn a_title_of_a_window_is_text_within_its_limit() {
+        let title = |length| Request::OpenWindow("a".repeat(length)).to_bytes();
+        assert!(title(MAX_TEXT).is_ok());
+        assert_eq!(title(MAX_TEXT + 1), Err(BadMessage::TooLong));
+        for body in [&[1, 0, 0, 0, 0xff][..], &[2, 0, 0, 0, b'a']] {
+            let bytes = bytes(VERSION, 10, body.len() as u32, body);
+            assert_eq!(Request::from_bytes(&bytes), Err(BadMessage::BadBody));
+        }
+        let closed = bytes(VERSION, 112, 1, &[0]);
+        assert_eq!(Reply::from_bytes(&closed), Err(BadMessage::BadBody));
     }
 
     #[test]
@@ -511,18 +605,31 @@ mod tests {
             max: 2.0,
             default: 0.5,
             value: 0.25,
+            read_only: false,
+        };
+        let meter = Parameter {
+            read_only: true,
+            ..parameter.clone()
         };
         for reply in [
             Reply::Ready,
             Reply::Done,
             Reply::Plugins(vec![plugin, effect]),
             Reply::State(Vec::new()),
-            Reply::Parameters(vec![parameter]),
+            Reply::Parameters(vec![parameter, meter]),
             Reply::Latency(64),
             Reply::Failed("no".to_owned()),
+            Reply::Restarting,
             Reply::Restarted(32),
             Reply::ParametersChanged,
-            Reply::StateChanged,
+            Reply::Changed(Change::Begin(u32::MAX)),
+            Reply::Changed(Change::Value { id: 3, value: -0.5 }),
+            Reply::Changed(Change::End {
+                id: 0,
+                value: f64::MAX,
+            }),
+            Reply::Changed(Change::Other),
+            Reply::WindowClosed,
         ] {
             round_trip(&reply);
         }
@@ -541,6 +648,30 @@ mod tests {
         assert_eq!(unknown, BadMessage::UnknownKind(99));
     }
 
+    /// The body of a list of one parameter without a name, whose last byte
+    /// says whether it is read-only.
+    fn read_only(flag: u8) -> Vec<u8> {
+        let mut body = [1, 7, 0].map(u32::to_le_bytes).concat();
+        for value in [0.0, 1.0, 0.5, 0.25] {
+            body.extend(f64::to_le_bytes(value));
+        }
+        body.push(flag);
+        body
+    }
+
+    #[test]
+    fn a_parameter_says_whether_it_is_read_only() {
+        for (flag, read_only) in [(0, false), (1, true)] {
+            let body = self::read_only(flag);
+            let bytes = bytes(VERSION, 105, body.len() as u32, &body);
+            let Ok(Some((Reply::Parameters(parameters), _))) = Reply::from_bytes(&bytes) else {
+                panic!("not a list of parameters");
+            };
+            assert_eq!(parameters[0].read_only, read_only);
+            assert_eq!((parameters[0].id, parameters[0].value), (7, 0.25));
+        }
+    }
+
     #[test]
     fn a_bad_body_is_refused() {
         let too_long = (MAX_TEXT as u32 + 1).to_le_bytes();
@@ -551,9 +682,15 @@ mod tests {
             (103, &too_many),
             (103, &[1, 0, 0, 0]),
             (103, &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]),
+            (105, &read_only(2)[..]),
+            (105, &read_only(0)[..44]),
             (107, &too_long),
             (107, &[2, 0, 0, 0, b'a']),
             (107, &[1, 0, 0, 0, 0xff]),
+            (110, &[4, 0, 0, 0]),
+            (110, &[0, 0, 0, 0]),
+            (110, &[3, 0, 0, 0, 0]),
+            (110, &[2, 0, 0, 0, 1, 0, 0, 0]),
         ] {
             let bytes = bytes(VERSION, kind, body.len() as u32, body);
             assert_eq!(Reply::from_bytes(&bytes), Err(BadMessage::BadBody));
@@ -591,7 +728,7 @@ mod tests {
     proptest! {
         #[test]
         fn any_bytes_are_decoded_without_a_panic(
-            kind in prop_oneof![0..12u16, 100..112u16, any::<u16>()],
+            kind in prop_oneof![0..14u16, 100..114u16, any::<u16>()],
             body in prop::collection::vec(any::<u8>(), 0..200),
             raw in prop::collection::vec(any::<u8>(), 0..200),
         ) {

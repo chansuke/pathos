@@ -6,11 +6,12 @@
 pub type Frame = [f32; 2];
 
 /// The number of 64-bit words that an event takes in the shared memory.
-pub(crate) const EVENT_WORDS: usize = 3;
+pub(crate) const EVENT_WORDS: usize = 4;
 
 const NOTE_ON: u8 = 1;
 const NOTE_OFF: u8 = 2;
 const PARAMETER: u8 = 3;
+const SONG: u8 = 4;
 
 /// The largest key of a note.
 const LAST_KEY: u8 = 127;
@@ -32,6 +33,10 @@ pub enum EventKind {
     NoteOff { note: u32, key: u8 },
     /// Sets the parameter `id` to `value`, in the plugin's own unit.
     Parameter { id: u32, value: f64 },
+    /// The song from this frame on, such as after a change of the tempo or a
+    /// jump of a loop. The host calls the plugin again from this frame, with
+    /// this song at the first frame of the call.
+    Song(Transport),
 }
 
 impl Event {
@@ -46,6 +51,7 @@ impl Event {
                 } => is_note(note, key) && (0.0..=1.0).contains(&velocity),
                 EventKind::NoteOff { note, key } => is_note(note, key),
                 EventKind::Parameter { value, .. } => value.is_finite(),
+                EventKind::Song(song) => song.is_valid(),
             }
     }
 
@@ -57,22 +63,37 @@ impl Event {
                 note,
                 key,
                 velocity,
-            } => [head(NOTE_ON, key), u64::from(note), velocity.to_bits()],
-            EventKind::NoteOff { note, key } => [head(NOTE_OFF, key), u64::from(note), 0],
+            } => [head(NOTE_ON, key), u64::from(note), velocity.to_bits(), 0],
+            EventKind::NoteOff { note, key } => [head(NOTE_OFF, key), u64::from(note), 0, 0],
             EventKind::Parameter { id, value } => {
-                [head(PARAMETER, 0), u64::from(id), value.to_bits()]
+                [head(PARAMETER, 0), u64::from(id), value.to_bits(), 0]
+            }
+            EventKind::Song(song) => {
+                let [beats, seconds, tempo, _] = song.to_words();
+                [head(SONG, u8::from(song.playing)), beats, seconds, tempo]
             }
         }
     }
 
     /// The event that the words hold, or `None` if they hold none. The frame
     /// and the values are not checked; see [`is_valid`](Self::is_valid).
-    pub(crate) fn from_words([head, id, value]: [u64; EVENT_WORDS]) -> Option<Self> {
+    pub(crate) fn from_words([head, first, second, third]: [u64; EVENT_WORDS]) -> Option<Self> {
         let [f0, f1, f2, f3, kind, key, 0, 0] = head.to_le_bytes() else {
             return None;
         };
-        let id = u32::try_from(id).ok()?;
-        let value = f64::from_bits(value);
+        let frame = u32::from_le_bytes([f0, f1, f2, f3]);
+        if kind == SONG {
+            let words = [first, second, third, u64::from(key)];
+            let song = Transport::from_words(words)?;
+            let kind = EventKind::Song(song);
+            return Some(Self { frame, kind });
+        }
+        // Only a song uses the last word.
+        if third != 0 {
+            return None;
+        }
+        let id = u32::try_from(first).ok()?;
+        let value = f64::from_bits(second);
         let kind = match kind {
             NOTE_ON => EventKind::NoteOn {
                 note: id,
@@ -83,22 +104,19 @@ impl Event {
             PARAMETER => EventKind::Parameter { id, value },
             _ => return None,
         };
-        Some(Self {
-            frame: u32::from_le_bytes([f0, f1, f2, f3]),
-            kind,
-        })
+        Some(Self { frame, kind })
     }
 }
 
 /// The number of 64-bit words that a transport takes in the shared memory.
-pub(crate) const TRANSPORT_WORDS: usize = 3;
+pub(crate) const TRANSPORT_WORDS: usize = 4;
 
 /// Every position is less than this, since CLAP holds one as a signed 64-bit
 /// number with 31 bits after the binary point.
 const POSITIONS_END: f64 = (1u64 << 32) as f64;
 
-/// The song at the first frame of a block, in which it plays. Positions are
-/// from 0 and less than 2 to the power of 32.
+/// The song at a frame of a block. Positions are from 0 and less than 2 to
+/// the power of 32.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Transport {
     /// The quarter notes since the start of the song.
@@ -106,8 +124,11 @@ pub struct Transport {
     /// The seconds since the start of the song.
     pub seconds: f64,
     /// The quarter notes per minute, which is finite and more than 0. It
-    /// holds for the whole block.
+    /// holds until the next song in the block.
     pub tempo: f64,
+    /// Whether the song plays. A freeze always plays it. Before the song
+    /// starts, it stands still at its start.
+    pub playing: bool,
 }
 
 impl Transport {
@@ -120,17 +141,28 @@ impl Transport {
     }
 
     pub(crate) fn to_words(self) -> [u64; TRANSPORT_WORDS] {
-        [self.beats, self.seconds, self.tempo].map(f64::to_bits)
+        let [beats, seconds, tempo] = [self.beats, self.seconds, self.tempo].map(f64::to_bits);
+        [beats, seconds, tempo, u64::from(self.playing)]
     }
 
-    /// The values are not checked; see [`is_valid`](Self::is_valid).
-    pub(crate) fn from_words(words: [u64; TRANSPORT_WORDS]) -> Self {
-        let [beats, seconds, tempo] = words.map(f64::from_bits);
-        Self {
+    /// The transport that the words hold, or `None` if the last word is
+    /// neither 0 nor 1. The numbers are not checked; see
+    /// [`is_valid`](Self::is_valid).
+    pub(crate) fn from_words(
+        [beats, seconds, tempo, playing]: [u64; TRANSPORT_WORDS],
+    ) -> Option<Self> {
+        let playing = match playing {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
+        let [beats, seconds, tempo] = [beats, seconds, tempo].map(f64::from_bits);
+        Some(Self {
             beats,
             seconds,
             tempo,
-        }
+            playing,
+        })
     }
 }
 
@@ -139,10 +171,15 @@ fn is_note(note: u32, key: u8) -> bool {
 }
 
 /// Whether every event can be in a block of `frames` frames and the events
-/// are in the order of their frames, as CLAP requires.
+/// are in the order of their frames, as CLAP requires. A song comes first at
+/// its frame, so that the events at the frame go to the call that it starts,
+/// and a frame has at most one.
 pub fn are_valid(events: &[Event], frames: u32) -> bool {
     events.iter().all(|event| event.is_valid(frames))
         && events.is_sorted_by_key(|event| event.frame)
+        && events.windows(2).all(|pair| {
+            !matches!(pair[1].kind, EventKind::Song(_)) || pair[0].frame < pair[1].frame
+        })
 }
 
 #[cfg(all(test, not(loom)))]
@@ -151,10 +188,11 @@ mod tests {
 
     use super::*;
 
-    const SONG: Transport = Transport {
+    const PLAYS: Transport = Transport {
         beats: 1.5,
         seconds: 0.75,
         tempo: 120.0,
+        playing: true,
     };
 
     fn note_on(note: u32, key: u8, velocity: f64) -> EventKind {
@@ -178,6 +216,11 @@ mod tests {
                 id: u32::MAX - 1,
                 value: -2.5,
             },
+            EventKind::Song(PLAYS),
+            EventKind::Song(Transport {
+                playing: false,
+                ..PLAYS
+            }),
         ] {
             let event = at(0x0102_0304, kind);
             assert_eq!(Event::from_words(event.to_words()), Some(event));
@@ -186,12 +229,25 @@ mod tests {
 
     #[test]
     fn words_that_hold_no_event_are_refused() {
-        let [head, id, value] = at(1, note_on(2, 60, 1.0)).to_words();
-        assert_eq!(Event::from_words([0, id, value]), None, "kind 0");
-        assert_eq!(Event::from_words([4 << 32, id, value]), None, "kind 4");
-        assert_eq!(Event::from_words([head | 1 << 48, id, value]), None);
-        assert_eq!(Event::from_words([head | 1 << 56, id, value]), None);
-        assert_eq!(Event::from_words([head, 1 << 32, value]), None, "a long id");
+        let [head, id, value, last] = at(1, note_on(2, 60, 1.0)).to_words();
+        assert_eq!(last, 0);
+        assert_eq!(Event::from_words([0, id, value, 0]), None, "kind 0");
+        assert_eq!(Event::from_words([5 << 32, id, value, 0]), None, "kind 5");
+        assert_eq!(Event::from_words([head | 1 << 48, id, value, 0]), None);
+        assert_eq!(Event::from_words([head | 1 << 56, id, value, 0]), None);
+        assert_eq!(
+            Event::from_words([head, 1 << 32, value, 0]),
+            None,
+            "a long id"
+        );
+        assert_eq!(Event::from_words([head, id, value, 1]), None, "a last word");
+        let [head, beats, seconds, tempo] = at(1, EventKind::Song(PLAYS)).to_words();
+        assert_eq!(head >> 40 & 0xff, 1, "playing");
+        let song = |head| Event::from_words([head, beats, seconds, tempo]);
+        assert!(song(head).is_some());
+        assert!(song(head & !(1 << 40)).is_some(), "stopped");
+        assert_eq!(song(head | 2 << 40), None, "neither playing nor stopped");
+        assert_eq!(song(head | 1 << 48), None);
     }
 
     #[test]
@@ -209,6 +265,13 @@ mod tests {
             let event = at(0, EventKind::Parameter { id: 1, value });
             assert_eq!(event.is_valid(64), valid, "{value}");
         }
+        assert!(at(63, EventKind::Song(PLAYS)).is_valid(64));
+        assert!(!at(64, EventKind::Song(PLAYS)).is_valid(64));
+        let bad = Transport {
+            tempo: 0.0,
+            ..PLAYS
+        };
+        assert!(!at(0, EventKind::Song(bad)).is_valid(64));
     }
 
     #[test]
@@ -225,11 +288,11 @@ mod tests {
         ] {
             let beats = Transport {
                 beats: position,
-                ..SONG
+                ..PLAYS
             };
             let seconds = Transport {
                 seconds: position,
-                ..SONG
+                ..PLAYS
             };
             assert_eq!(beats.is_valid(), valid, "{beats:?}");
             assert_eq!(seconds.is_valid(), valid, "{seconds:?}");
@@ -242,7 +305,7 @@ mod tests {
             (f64::NAN, false),
             (f64::INFINITY, false),
         ] {
-            assert_eq!(Transport { tempo, ..SONG }.is_valid(), valid, "{tempo}");
+            assert_eq!(Transport { tempo, ..PLAYS }.is_valid(), valid, "{tempo}");
         }
     }
 
@@ -253,15 +316,27 @@ mod tests {
 
     proptest! {
         #[test]
-        fn words_hold_every_transport(words: [u64; TRANSPORT_WORDS]) {
-            prop_assert_eq!(Transport::from_words(words).to_words(), words);
+        fn words_hold_every_transport(
+            numbers: [u64; 3],
+            playing in prop_oneof![0..2u64, any::<u64>()],
+        ) {
+            let [beats, seconds, tempo] = numbers;
+            let words = [beats, seconds, tempo, playing];
+            let song = Transport::from_words(words);
+            prop_assert_eq!(song.is_some(), playing < 2);
+            if let Some(song) = song {
+                prop_assert_eq!(song.to_words(), words);
+                prop_assert_eq!(song.playing, playing == 1);
+            }
         }
 
         #[test]
         fn a_valid_transport_has_only_finite_numbers_in_the_range_of_clap(
             [beats, seconds, tempo] in [bits(), bits(), bits()],
+            playing: bool,
         ) {
-            let song = Transport::from_words([beats, seconds, tempo]);
+            let words = [beats, seconds, tempo, u64::from(playing)];
+            let song = Transport::from_words(words).unwrap();
             let fits = |position: f64| {
                 let fixed = (position * (1u64 << 31) as f64).round();
                 position >= 0.0 && fixed < i64::MAX as f64
@@ -280,5 +355,17 @@ mod tests {
         assert!(are_valid(&[first, first, second], 3));
         assert!(!are_valid(&[second, first], 3));
         assert!(!are_valid(&[first, second], 2));
+    }
+
+    #[test]
+    fn a_song_comes_first_at_its_frame_and_alone() {
+        let song = |frame| at(frame, EventKind::Song(PLAYS));
+        let note = |frame| at(frame, note_on(0, 60, 1.0));
+        assert!(are_valid(&[song(0)], 1));
+        assert!(are_valid(&[song(0), note(0), song(1), note(1)], 2));
+        assert!(are_valid(&[note(0), song(1), song(2)], 3));
+        assert!(!are_valid(&[note(1), song(1)], 2), "after a note");
+        assert!(!are_valid(&[song(1), song(1)], 2), "twice");
+        assert!(!are_valid(&[song(2), song(1)], 3), "out of order");
     }
 }

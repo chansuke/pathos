@@ -9,14 +9,31 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-clack-extensions = { version = "0.2.0", features = ["audio-ports", "clack-host", "latency", "note-ports", "params", "render", "state", "thread-check"] }
+clack-extensions = { version = "0.2.0", features = ["audio-ports", "clack-host", "gui", "latency", "note-ports", "params", "posix-fd", "render", "state", "thread-check", "timer"] }
 clack-host = "0.2.0"
+# poll(2) for the files of a plugin, which the host does not own.
+libc = "0.2"
 pathos-plugin-ipc = { path = "../pathos-plugin-ipc", version = "0.1.0" }
+
+# The host's own X11 window, in which a plugin embeds its window (`x11`).
+# Its connection is plain Rust, without libxcb.
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = "0.13.2"
+
+# The main thread waits in the system's run loop on macOS (`main_loop`), and
+# in the application's queue of events once the host's own Cocoa window, in
+# which a plugin embeds its view, has opened (`cocoa`).
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSEvent", "NSGraphics", "NSGraphicsContext", "NSResponder", "NSRunningApplication", "NSView", "NSWindow"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFBase", "CFDate", "CFDictionary", "CFFileDescriptor", "CFRunLoop"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSDate", "NSGeometry", "NSNotification", "NSObjCRuntime", "NSObject", "NSRunLoop", "NSString"] }
 
 [dev-dependencies]
 pathos-assets = { path = "../pathos-assets", version = "0.1.0" }
 pathos-core = { path = "../pathos-core", version = "0.1.0" }
 pathos-folder = { path = "../pathos-folder", version = "0.1.0" }
+pathos-live = { path = "../pathos-live", version = "0.1.0" }
 pathos-plugins = { path = "../pathos-plugins", version = "0.1.0" }
 pathos-render = { path = "../pathos-render", version = "0.1.0" }
 proptest = "1"

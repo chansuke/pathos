@@ -23,10 +23,10 @@ use rustix::event::PollFlags;
 use crate::block::{Event, Frame, Transport};
 use crate::channel::{Channel, ChannelError};
 use crate::memory::SharedRing;
-use crate::message::{Activation, BadMessage, Mode, Parameter, PluginInfo, Reply, Request};
+use crate::message::{Activation, BadMessage, Change, Mode, Parameter, PluginInfo, Reply, Request};
 use crate::process::{Inherited, Process};
-use crate::ring::{Before, Exchanged, MAX_FRAMES, NotSent, Player, Sender, Taken};
-use crate::wait::{Cancel, Deadline, Sleeper, Waker, pipe, wait};
+use crate::ring::{Before, Link, MAX_FRAMES, NotSent, Played, Player, Sender, Taken};
+use crate::wait::{Cancel, Deadline, Sleeper, Stopwatch, Waker, pipe, wait};
 
 /// The name of the host's program.
 pub const PROGRAM: &str = "pathos-plugin-host";
@@ -34,6 +34,14 @@ pub const PROGRAM: &str = "pathos-plugin-host";
 /// How long a block of playback may wait in the ring before the host counts
 /// as hung.
 pub const HANG: Duration = Duration::from_secs(2);
+
+/// How long a restart that the host has announced may take. Blocks wait in
+/// the ring meanwhile, so [`HANG`] does not apply to it.
+pub const RESTART: Duration = Duration::from_secs(120);
+
+/// How often a thread looks at a host while it waits for orders, and how
+/// often a request of playback looks at the blocks while it waits.
+pub const CHECK_EVERY: Duration = Duration::from_millis(100);
 
 /// The most messages that one [`Host::check`] reads.
 const NEWS_AT_ONCE: usize = 64;
@@ -133,12 +141,28 @@ impl fmt::Display for HostError {
 impl std::error::Error for HostError {}
 
 /// What a host reported by itself since the last [`Host::take_news`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct News {
     /// The plugin was activated again, with this latency in frames.
     pub restarted: Option<u32>,
     pub parameters_changed: bool,
-    pub state_changed: bool,
+    /// What the plugin changed by itself, in the order that the host sent
+    /// it. All of it came before the answer that the host sent next.
+    pub changes: Vec<Change>,
+    /// The plugin's window was closed.
+    pub window_closed: bool,
+}
+
+/// What ended a [`Host::wait_and_check`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wake {
+    /// The thread was woken, so it has orders to look for.
+    Order,
+    /// The host sent something or closed its channel, or the wait was
+    /// cancelled.
+    Host,
+    /// The limit passed.
+    Limit,
 }
 
 /// Finds out whether the host has stopped doing blocks.
@@ -146,13 +170,19 @@ pub struct News {
 struct Watch {
     done: u64,
     waited: Duration,
+    /// How long the restart that the host announced has taken.
+    restarting: Option<Duration>,
 }
 
 impl Watch {
     /// Whether the host hangs: for [`HANG`], a block has waited and none was
-    /// done. `sent` and `done` are the last blocks, and `elapsed` is the time
-    /// since the last call.
+    /// done, or a restart has taken [`RESTART`]. `sent` and `done` are the
+    /// last blocks, and `elapsed` is the time since the last call.
     fn hangs(&mut self, sent: u64, done: u64, elapsed: Duration) -> bool {
+        if let Some(restarting) = &mut self.restarting {
+            *restarting = restarting.saturating_add(elapsed);
+            return *restarting >= RESTART;
+        }
         if sent == done || done != self.done {
             self.done = done;
             self.waited = Duration::ZERO;
@@ -160,6 +190,19 @@ impl Watch {
             self.waited = self.waited.saturating_add(elapsed);
         }
         self.waited >= HANG
+    }
+
+    /// Holds the check of blocks for a restart. Returns `false` if one goes
+    /// on already.
+    fn restarting(&mut self) -> bool {
+        self.restarting.replace(Duration::ZERO).is_none()
+    }
+
+    /// Checks blocks again, each with the whole limit. Returns `false` if no
+    /// restart went on.
+    fn restarted(&mut self) -> bool {
+        self.waited = Duration::ZERO;
+        self.restarting.take().is_some()
     }
 }
 
@@ -241,6 +284,8 @@ pub struct Host {
     /// What [`restart`](Self::restart) loads again.
     loaded: Option<(PathBuf, String)>,
     state: Option<Vec<u8>>,
+    /// The time since the host was last looked at.
+    clock: Stopwatch,
 }
 
 impl Host {
@@ -274,6 +319,7 @@ impl Host {
             news: News::default(),
             loaded: None,
             state: None,
+            clock: Stopwatch::start(),
         };
         host.start_run(deadline)?;
         Ok(host)
@@ -316,6 +362,13 @@ impl Host {
         &self.status
     }
 
+    /// Whether the host has said that it restarts the plugin, and not yet
+    /// that it has. The check of blocks waits meanwhile, up to [`RESTART`].
+    pub fn is_restarting(&self) -> bool {
+        let restarting = |run: &Run| run.watch.restarting.is_some();
+        self.run.as_ref().is_some_and(restarting)
+    }
+
     /// The number of the host's process, while it runs.
     pub fn process_id(&self) -> Option<u32> {
         self.run.as_ref().map(|run| run.process.id())
@@ -348,8 +401,15 @@ impl Host {
                 }
             }
         }
+        self.watch(elapsed);
+        &self.status
+    }
+
+    /// Ends the host if its process has exited, or if it has not done a
+    /// block of playback for [`HANG`].
+    fn watch(&mut self, elapsed: Duration) {
         let Some(run) = &mut self.run else {
-            return &self.status;
+            return;
         };
         let (sent, done) = run.ring.progress();
         if run.process.has_exited().unwrap_or(false) {
@@ -357,7 +417,38 @@ impl Host {
         } else if run.mode == Some(Mode::Playback) && run.watch.hangs(sent, done, elapsed) {
             self.end(Status::Hung);
         }
-        &self.status
+    }
+
+    /// Waits until `wake` is woken, the host sends something or closes its
+    /// channel, the wait is cancelled, or `limit` passes. Then it takes the
+    /// wake-ups of `wake` and [`check`](Self::check)s the host with the time
+    /// since it was last looked at, which counts at most
+    /// [`MOST_PER_LOOK`](crate::wait::MOST_PER_LOOK). A host that exits and
+    /// leaves its channel open is found at the limit.
+    pub fn wait_and_check(
+        &mut self,
+        wake: &Sleeper,
+        limit: Duration,
+    ) -> io::Result<(Wake, &Status)> {
+        // A host that has ended has nothing to wait for.
+        let (control, cancel) = match &self.run {
+            Some(run) => {
+                let control = run.control.as_fd();
+                (control, self.cancel.as_ref().map_or(control, AsFd::as_fd))
+            }
+            None => (wake.as_fd(), wake.as_fd()),
+        };
+        let files = [wake.as_fd(), control, cancel].map(|file| (file, PollFlags::IN));
+        let woke = match wait(files, Deadline::after(limit))? {
+            Some(0) => {
+                wake.sleep()?;
+                Wake::Order
+            }
+            Some(_) => Wake::Host,
+            None => Wake::Limit,
+        };
+        let elapsed = self.clock.lap();
+        Ok((woke, self.check(elapsed)))
     }
 
     /// Lists the plugins in one file.
@@ -401,11 +492,13 @@ impl Host {
         }
     }
 
-    /// Sets the parameters with these identifiers all at once. The plugin must
-    /// be loaded and must not have been activated, so that a latency that
-    /// changes with them applies from the first frame. Load a state before.
-    /// If one of them cannot be set, or the plugin cannot save its state, it
-    /// gets none. A restart does not set them again.
+    /// Sets the parameters with these identifiers all at once. Before the
+    /// activation, a latency that changes with them applies from the first
+    /// frame; load a state before. After it, the plugin gets them at the
+    /// first frame of the next block, or in a flush while it has no blocks,
+    /// and this returns once it has them. If one of them cannot be set, or
+    /// the plugin cannot save its state, it gets none. A restart of the host
+    /// does not set them again.
     pub fn set_parameters(
         &mut self,
         parameters: &[(u32, f64)],
@@ -419,6 +512,18 @@ impl Host {
             Reply::Parameters(parameters) => Ok(parameters),
             other => Err(self.unexpected(&other)),
         }
+    }
+
+    /// Opens the plugin's own window with `title`, or shows it again, and
+    /// returns once it is shown. The host says
+    /// [`News::window_closed`] when it closes by itself.
+    pub fn open_window(&mut self, title: &str, deadline: Deadline) -> Result<(), HostError> {
+        self.request_done(&Request::OpenWindow(title.to_owned()), deadline)
+    }
+
+    /// Closes the plugin's window, if one is open.
+    pub fn close_window(&mut self, deadline: Deadline) -> Result<(), HostError> {
+        self.request_done(&Request::CloseWindow, deadline)
     }
 
     /// The latency in frames, of a plugin that is active.
@@ -537,33 +642,63 @@ impl Host {
         }
     }
 
-    /// The next message that is not news.
+    /// The next message that is not news. In playback, it looks at the
+    /// blocks every [`CHECK_EVERY`] while it waits, so that a long request
+    /// cannot hide a hang of the audio.
     fn reply(&mut self, deadline: Deadline) -> Result<Reply, HostError> {
         loop {
             let Some(run) = &mut self.run else {
                 return Err(HostError::Ended(self.status.clone()));
             };
-            match run.control.receive(deadline) {
+            let look = match run.mode {
+                Some(Mode::Playback) => deadline.earlier(Deadline::after(CHECK_EVERY)),
+                _ => deadline,
+            };
+            match run.control.receive(look) {
                 Ok(reply) => match self.keep_news(reply) {
                     Some(Reply::Failed(reason)) => return Err(HostError::Refused(reason)),
                     Some(reply) => return Ok(reply),
                     None if deadline.has_passed() => return Err(self.end(Status::Hung)),
                     None => {}
                 },
+                Err(ChannelError::TimedOut) => {
+                    if deadline.has_passed() {
+                        return Err(self.end(Status::Hung));
+                    }
+                    let elapsed = self.clock.lap();
+                    self.watch(elapsed);
+                }
                 Err(error) => return Err(self.channel_failed(error)),
             }
         }
     }
 
     /// Keeps news, and returns any other message.
+    /// A restart that is announced twice, or that ends without one, is
+    /// returned too, so the host is ended for it.
     fn keep_news(&mut self, reply: Reply) -> Option<Reply> {
-        match reply {
-            Reply::Restarted(latency) => self.news.restarted = Some(latency),
-            Reply::ParametersChanged => self.news.parameters_changed = true,
-            Reply::StateChanged => self.news.state_changed = true,
-            reply => return Some(reply),
-        }
-        None
+        let watch = self.run.as_mut().map(|run| &mut run.watch);
+        let kept = match reply {
+            Reply::Restarting => watch.is_some_and(Watch::restarting),
+            Reply::Restarted(latency) => {
+                self.news.restarted = Some(latency);
+                watch.is_some_and(Watch::restarted)
+            }
+            Reply::ParametersChanged => {
+                self.news.parameters_changed = true;
+                true
+            }
+            Reply::Changed(change) => {
+                self.news.changes.push(change);
+                true
+            }
+            Reply::WindowClosed => {
+                self.news.window_closed = true;
+                true
+            }
+            _ => false,
+        };
+        (!kept).then_some(reply)
     }
 
     fn unexpected(&mut self, reply: &Reply) -> HostError {
@@ -575,7 +710,11 @@ impl Host {
             Reply::Parameters(_) => "parameters",
             Reply::Latency(_) => "a latency",
             Reply::Failed(_) => "a failure",
-            Reply::Restarted(_) | Reply::ParametersChanged | Reply::StateChanged => "news",
+            Reply::Restarting
+            | Reply::Restarted(_)
+            | Reply::ParametersChanged
+            | Reply::Changed(_)
+            | Reply::WindowClosed => "news",
         };
         self.end(Status::Broken(format!("it answered with {kind}")))
     }
@@ -622,15 +761,6 @@ struct Ends {
     max_frames: usize,
 }
 
-/// What the audio thread heard in a call of [`Playback::exchange`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Played {
-    /// The host runs, as far as the audio thread knows.
-    Exchanged(Exchanged),
-    /// The host has ended, so this is silence and no block was sent.
-    Ended,
-}
-
 /// The audio thread's end. Drop it on another thread, since that can unmap
 /// the memory.
 pub struct Playback {
@@ -655,7 +785,13 @@ impl Playback {
     /// Exchanges one block, as [`Player::exchange`] says, and wakes the host
     /// with one system call that does not wait. After the host has ended, it
     /// only fills `out` with silence.
-    pub fn exchange(&mut self, events: &[Event], seek: bool, out: &mut [Frame]) -> Played {
+    pub fn exchange(
+        &mut self,
+        events: &[Event],
+        song: Option<Transport>,
+        seek: bool,
+        out: &mut [Frame],
+    ) -> Played {
         if self.ended.load(Ordering::Acquire) {
             out.fill([0.0; 2]);
             return Played::Ended;
@@ -664,13 +800,27 @@ impl Playback {
         // one that is too long for the ring is.
         let exchanged = self
             .player
-            .exchange_at_most(self.max_frames, events, seek, out);
+            .exchange_at_most(self.max_frames, events, song, seek, out);
         if exchanged.sent.is_ok() {
             self.waker.wake();
         }
         Played::Exchanged(exchanged)
     }
+}
 
+impl Link for Playback {
+    fn exchange(
+        &mut self,
+        events: &[Event],
+        song: Option<Transport>,
+        seek: bool,
+        out: &mut [Frame],
+    ) -> Played {
+        Playback::exchange(self, events, song, seek, out)
+    }
+}
+
+impl Playback {
     /// Waits until the block that was last sent is done, on a thread that may
     /// wait, such as in a test or a measurement. Returns `false` at the
     /// deadline, when the host has ended, and when no block is due.
@@ -847,6 +997,10 @@ impl Offline {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wait::{MOST_PER_LOOK, now};
+
+    /// News that the host may send at any time.
+    const CHANGED: Reply = Reply::Changed(Change::Other);
 
     #[test]
     fn a_host_hangs_once_a_block_has_waited_for_the_limit() {
@@ -947,6 +1101,7 @@ mod tests {
             news: News::default(),
             loaded: None,
             state: None,
+            clock: Stopwatch::start(),
         };
         let raw = theirs.try_clone().unwrap();
         (host, Channel::new(theirs).unwrap(), raw)
@@ -956,6 +1111,7 @@ mod tests {
         beats: 0.0,
         seconds: 0.0,
         tempo: 120.0,
+        playing: true,
     };
 
     fn passed() -> Deadline {
@@ -994,7 +1150,7 @@ mod tests {
             let cancel = Cancel::new().unwrap();
             let (mut host, mut control, _raw) = cancellable_fake(&cancel);
             let ended = host.run.as_ref().map(|run| run.ended.clone()).unwrap();
-            control.send(&Reply::StateChanged, soon()).unwrap();
+            control.send(&CHANGED, soon()).unwrap();
             control.send(&Reply::Latency(5), soon()).unwrap();
             cancel.cancel();
             assert_eq!(ask(&mut host), Some(Status::Cancelled));
@@ -1013,11 +1169,11 @@ mod tests {
         let sends = std::thread::spawn(move || {
             // The socket does not hold this many, so some have been read.
             for _ in 0..100_000 {
-                control.send(&Reply::StateChanged, soon()).unwrap();
+                control.send(&CHANGED, soon()).unwrap();
             }
             cancel.cancel();
             // The host can end before it has taken these.
-            for reply in [Reply::StateChanged, Reply::Latency(5)] {
+            for reply in [CHANGED, Reply::Latency(5)] {
                 let _ = control.send(&reply, soon());
             }
         });
@@ -1030,7 +1186,7 @@ mod tests {
     fn news_is_not_read_on_and_on_after_the_deadline() {
         let (mut host, mut control, _raw) = fake();
         for _ in 0..100 {
-            control.send(&Reply::StateChanged, soon()).unwrap();
+            control.send(&CHANGED, soon()).unwrap();
         }
         control.send(&Reply::Latency(5), soon()).unwrap();
         let error = host.latency(passed());
@@ -1044,14 +1200,14 @@ mod tests {
     fn a_shutdown_does_not_read_on_and_on_after_the_deadline() {
         let (mut host, mut control, _raw) = fake();
         for _ in 0..100 {
-            control.send(&Reply::StateChanged, soon()).unwrap();
+            control.send(&CHANGED, soon()).unwrap();
         }
         let Some(run) = &mut host.run else {
             panic!("it runs");
         };
         assert!(run.ask_to_shut_down(passed()));
         let left = run.control.receive::<Reply>(passed());
-        assert!(matches!(left, Ok(Reply::StateChanged)), "{left:?}");
+        assert!(matches!(left, Ok(CHANGED)), "{left:?}");
     }
 
     #[test]
@@ -1085,7 +1241,7 @@ mod tests {
 
         let (_host, ends, _wakes) = start(Mode::Playback);
         let mut playback = Playback::new(ends);
-        playback.exchange(&[], false, &mut out);
+        playback.exchange(&[], None, false, &mut out);
         assert!(!playback.wait_until_ready(passed()).unwrap());
         assert!(is_left(&playback.done), "playback");
     }
@@ -1181,22 +1337,60 @@ mod tests {
         assert_eq!(*host.check(Duration::ZERO), Status::Running);
     }
 
+    /// News is kept whether or not an answer is due, and the changes keep
+    /// their order.
     #[test]
     fn news_is_kept_whether_or_not_an_answer_is_due() {
         let (mut host, mut control, _raw) = fake();
+        let changes = [
+            Change::Begin(2),
+            Change::Value { id: 2, value: 0.5 },
+            Change::End { id: 2, value: 0.5 },
+            Change::Other,
+        ];
+        control.send(&Reply::Restarting, soon()).unwrap();
         control.send(&Reply::Restarted(7), soon()).unwrap();
+        control.send(&Reply::Changed(changes[0]), soon()).unwrap();
+        control.send(&Reply::WindowClosed, soon()).unwrap();
         control.send(&Reply::ParametersChanged, soon()).unwrap();
+        control.send(&Reply::Changed(changes[1]), soon()).unwrap();
         control.send(&Reply::Latency(5), soon()).unwrap();
         assert_eq!(host.latency(soon()).unwrap(), 5);
-        control.send(&Reply::StateChanged, soon()).unwrap();
+        for change in &changes[2..] {
+            control.send(&Reply::Changed(*change), soon()).unwrap();
+        }
         assert_eq!(*host.check(Duration::ZERO), Status::Running);
         let news = News {
             restarted: Some(7),
             parameters_changed: true,
-            state_changed: true,
+            changes: changes.to_vec(),
+            window_closed: true,
         };
         assert_eq!(host.take_news(), news);
         assert_eq!(host.take_news(), News::default());
+    }
+
+    /// A window is opened and closed by a request each, which the host
+    /// answers when it is done, or refuses with its reason.
+    #[test]
+    fn a_window_is_opened_and_closed_by_requests() {
+        let (mut host, mut control, _raw) = fake();
+        control.send(&Reply::Done, soon()).unwrap();
+        host.open_window("Surge XT - Track 2", soon()).unwrap();
+        let asked: Request = control.receive(soon()).unwrap();
+        assert_eq!(asked, Request::OpenWindow("Surge XT - Track 2".to_owned()));
+        control.send(&Reply::Done, soon()).unwrap();
+        host.close_window(soon()).unwrap();
+        let asked: Request = control.receive(soon()).unwrap();
+        assert_eq!(asked, Request::CloseWindow);
+        let no = Reply::Failed("the plugin has no window".to_owned());
+        control.send(&no, soon()).unwrap();
+        let refused = host.open_window("a", soon());
+        assert!(matches!(refused, Err(HostError::Refused(reason)) if reason.contains("no window")));
+        assert_eq!(*host.check(Duration::ZERO), Status::Running);
+        control.send(&Reply::Latency(3), soon()).unwrap();
+        let wrong = host.close_window(soon());
+        assert!(matches!(wrong, Err(HostError::Ended(Status::Broken(_)))));
     }
 
     #[test]
@@ -1215,6 +1409,179 @@ mod tests {
         }
     }
 
+    /// Long enough for a busy machine, and short enough that a wait that is
+    /// not woken fails the test soon.
+    const WOKEN: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn a_wait_ends_at_an_order_at_news_or_at_its_limit_and_then_checks_the_host() {
+        let (mut host, mut control, _raw) = fake();
+        let (sleeper, waker) = pipe().unwrap();
+        let short = Duration::from_millis(20);
+        let running = &Status::Running;
+        let waited = host.wait_and_check(&sleeper, short).unwrap();
+        assert_eq!(waited, (Wake::Limit, running));
+        waker.wake();
+        waker.wake();
+        let waited = host.wait_and_check(&sleeper, WOKEN).unwrap();
+        assert_eq!(waited, (Wake::Order, running));
+        let waited = host.wait_and_check(&sleeper, short).unwrap();
+        assert_eq!(waited, (Wake::Limit, running), "the wake-ups were taken");
+        // Only a check finds that this is not news.
+        control.send(&Reply::Done, soon()).unwrap();
+        let (woke, status) = host.wait_and_check(&sleeper, WOKEN).unwrap();
+        assert_eq!(woke, Wake::Host);
+        assert!(is_broken(status), "{status}");
+    }
+
+    #[test]
+    fn a_cancel_ends_the_wait_and_the_host() {
+        let cancel = Cancel::new().unwrap();
+        let (mut host, _control, _raw) = cancellable_fake(&cancel);
+        let (sleeper, _waker) = pipe().unwrap();
+        cancel.cancel();
+        let waited = host.wait_and_check(&sleeper, WOKEN).unwrap();
+        assert_eq!(waited, (Wake::Host, &Status::Cancelled));
+        let short = Duration::from_millis(20);
+        let waited = host.wait_and_check(&sleeper, short).unwrap();
+        assert_eq!(
+            waited,
+            (Wake::Limit, &Status::Cancelled),
+            "a host that has ended does not wake it"
+        );
+    }
+
+    /// The thread that looks can be late, or the system can sleep, while a
+    /// block waits.
+    #[test]
+    fn a_late_look_counts_only_its_limit_towards_a_hang() {
+        let (mut host, mut control, _raw) = fake();
+        control.send(&Reply::Latency(0), soon()).unwrap();
+        let ends = host.activate(48_000, 4, Mode::Playback, soon()).unwrap().0;
+        let mut sender = Sender::new(ends.ring.clone());
+        sender.send(4, &[], None, Before::default()).unwrap();
+        let (sleeper, _waker) = pipe().unwrap();
+        let looks = HANG.div_duration_f64(MOST_PER_LOOK) as u32;
+        for look in 1..looks {
+            host.clock = Stopwatch(now().checked_sub(HANG * 5).unwrap());
+            let waited = host.wait_and_check(&sleeper, Duration::ZERO).unwrap();
+            assert_eq!(waited, (Wake::Limit, &Status::Running), "{look}");
+        }
+        host.clock = Stopwatch(now().checked_sub(HANG * 5).unwrap());
+        let waited = host.wait_and_check(&sleeper, Duration::ZERO).unwrap();
+        assert_eq!(waited, (Wake::Limit, &Status::Hung));
+    }
+
+    fn playing_fake() -> (Host, Channel, UnixStream, Ends) {
+        let (mut host, mut control, raw) = fake();
+        control.send(&Reply::Latency(0), soon()).unwrap();
+        let ends = host.activate(48_000, 4, Mode::Playback, soon()).unwrap().0;
+        (host, control, raw, ends)
+    }
+
+    /// A long request, such as a save, must not hide a hang of the audio.
+    #[test]
+    fn a_hang_is_found_while_a_request_of_playback_waits() {
+        let (mut host, _control, _raw, ends) = playing_fake();
+        let mut sender = Sender::new(ends.ring.clone());
+        sender.send(4, &[], None, Before::default()).unwrap();
+        assert_eq!(
+            *host.check(HANG - Duration::from_millis(1)),
+            Status::Running
+        );
+        let deadline = Deadline::after(Duration::from_secs(8));
+        let error = host.save_state(deadline);
+        assert!(
+            matches!(error, Err(HostError::Ended(Status::Hung))),
+            "{error:?}"
+        );
+        assert!(!deadline.has_passed(), "it was found before the deadline");
+    }
+
+    #[test]
+    fn a_request_of_playback_waits_past_its_looks_for_its_answer() {
+        let (mut host, mut control, _raw, _ends) = playing_fake();
+        let answers = std::thread::spawn(move || {
+            let (sleeper, _waker) = pipe().unwrap();
+            let later = Deadline::after(CHECK_EVERY * 3);
+            assert_eq!(
+                wait([(sleeper.as_fd(), PollFlags::IN)], later).unwrap(),
+                None
+            );
+            control.send(&Reply::Latency(5), soon()).unwrap();
+            control
+        });
+        assert_eq!(host.latency(soon()).unwrap(), 5);
+        answers.join().unwrap();
+    }
+
+    /// A slow reactivation keeps blocks waiting in the ring, so only the
+    /// longer limit of a restart applies to it.
+    #[test]
+    fn a_restart_holds_the_check_of_blocks_up_to_its_own_limit() {
+        let (mut host, mut control, _raw, ends) = playing_fake();
+        let mut sender = Sender::new(ends.ring.clone());
+        sender.send(4, &[], None, Before::default()).unwrap();
+        assert!(!host.is_restarting());
+        control.send(&Reply::Restarting, soon()).unwrap();
+        assert_eq!(*host.check(HANG * 2), Status::Running);
+        assert!(host.is_restarting());
+        let left = RESTART - HANG * 2;
+        assert_eq!(*host.check(left - Duration::from_nanos(1)), Status::Running);
+        assert_eq!(*host.check(Duration::from_nanos(1)), Status::Hung);
+        assert!(ends.ended.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn after_a_restart_a_waiting_block_has_the_whole_limit_again() {
+        let (mut host, mut control, _raw, ends) = playing_fake();
+        let mut sender = Sender::new(ends.ring.clone());
+        sender.send(4, &[], None, Before::default()).unwrap();
+        let almost = HANG - Duration::from_millis(1);
+        assert_eq!(*host.check(almost), Status::Running);
+        control.send(&Reply::Restarting, soon()).unwrap();
+        control.send(&Reply::Restarted(3), soon()).unwrap();
+        assert_eq!(*host.check(Duration::ZERO), Status::Running);
+        assert!(!host.is_restarting());
+        assert_eq!(host.take_news().restarted, Some(3));
+        assert_eq!(*host.check(almost), Status::Running);
+        assert_eq!(*host.check(Duration::from_millis(1)), Status::Hung);
+    }
+
+    /// The host may already wait for the answer to another request.
+    #[test]
+    fn a_restart_is_heard_while_a_request_waits() {
+        let (mut host, mut control, _raw, ends) = playing_fake();
+        let mut sender = Sender::new(ends.ring.clone());
+        sender.send(4, &[], None, Before::default()).unwrap();
+        control.send(&Reply::Restarting, soon()).unwrap();
+        control.send(&Reply::Latency(5), soon()).unwrap();
+        assert_eq!(host.latency(soon()).unwrap(), 5);
+        assert!(host.is_restarting());
+        assert_eq!(*host.check(HANG * 2), Status::Running);
+    }
+
+    #[test]
+    fn a_restart_out_of_order_breaks_the_protocol() {
+        let twice = [Reply::Restarting, Reply::Restarting];
+        let not_begun = [Reply::Restarted(0), CHANGED];
+        for (index, replies) in [twice, not_begun].into_iter().enumerate() {
+            let (mut host, mut control, _raw) = fake();
+            for reply in &replies {
+                control.send(reply, soon()).unwrap();
+            }
+            assert!(is_broken(host.check(Duration::ZERO)), "{index}");
+            assert!(!host.is_restarting(), "{index}");
+            let (mut host, mut control, _raw) = fake();
+            for reply in replies.iter().chain([&Reply::Latency(5)]) {
+                control.send(reply, soon()).unwrap();
+            }
+            let error = host.latency(soon());
+            let broken = matches!(&error, Err(HostError::Ended(status)) if is_broken(status));
+            assert!(broken, "{index}: {error:?}");
+        }
+    }
+
     #[test]
     fn a_block_over_the_activated_length_is_not_sent() {
         let (mut host, mut control, _raw) = fake();
@@ -1224,9 +1591,9 @@ mod tests {
             Played::Exchanged(exchanged) => exchanged.sent,
             Played::Ended => Err(NotSent::Broken),
         };
-        let long = playback.exchange(&[], false, &mut [[0.0; 2]; 5]);
+        let long = playback.exchange(&[], None, false, &mut [[0.0; 2]; 5]);
         assert_eq!(sent(long), Err(NotSent::Invalid));
-        let whole = playback.exchange(&[], false, &mut [[0.0; 2]; 4]);
+        let whole = playback.exchange(&[], None, false, &mut [[0.0; 2]; 4]);
         assert_eq!(sent(whole), Ok(()));
         assert!(
             !playback
@@ -1235,7 +1602,7 @@ mod tests {
         );
         host.stop();
         assert_eq!(
-            playback.exchange(&[], false, &mut [[0.0; 2]; 4]),
+            playback.exchange(&[], None, false, &mut [[0.0; 2]; 4]),
             Played::Ended
         );
     }

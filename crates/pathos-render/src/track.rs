@@ -9,12 +9,12 @@ use pathos_dsp::{Device, DeviceEvent, Frame, Triangle, Voices};
 use crate::audio::Audio;
 
 /// A note of a track, which sounds from frame `on` up to `off`.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Note {
-    pub(crate) on: u128,
-    pub(crate) off: u128,
-    pub(crate) pitch: u8,
-    pub(crate) velocity: u8,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Note {
+    pub on: u128,
+    pub off: u128,
+    pub pitch: u8,
+    pub velocity: u8,
 }
 
 /// The audio that a frozen track plays from frame 0 of the song on. A sample
@@ -35,8 +35,9 @@ pub(crate) struct Frozen {
 /// The notes of a track and the device that plays them, or the audio of a
 /// frozen track. Only [`new_state`](Self::new_state) allocates, so the audio
 /// thread can call the other methods. A later score may render its version of
-/// the track with the same state (ADR 39).
-#[derive(Clone, Debug)]
+/// the track with the same state (ADR 39). The default has no notes, and
+/// makes a state for any track of its device.
+#[derive(Clone, Debug, Default)]
 pub struct Track<D = Triangle> {
     pub(crate) instrument: D,
     /// In the order of their note-ons and then their pitches, which is the
@@ -57,6 +58,18 @@ pub struct TrackState<S = Voices> {
     sounding: Vec<Note>,
     /// The frame after the last one rendered.
     next: u128,
+}
+
+impl<S> TrackState<S> {
+    /// The state of the device, such as the events that a list took.
+    pub fn instrument(&self) -> &S {
+        &self.instrument
+    }
+
+    /// The state of the device, such as a list to clear after each block.
+    pub fn instrument_mut(&mut self) -> &mut S {
+        &mut self.instrument
+    }
 }
 
 impl<D: Device> Track<D> {
@@ -172,48 +185,19 @@ impl Note {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::live::EventList;
 
-    /// A device that records each event with its frame, counted from its last
-    /// reset.
-    struct Recorder;
+    // A track lists for a plugin what it sends to an instrument, so these
+    // rules hold for both. The list counts frames from its last reset.
 
-    #[derive(Default)]
-    struct Recorded {
-        frame: usize,
-        events: Vec<(usize, DeviceEvent)>,
-    }
-
-    impl Device for Recorder {
-        type State = Recorded;
-
-        fn new_state(&self) -> Recorded {
-            Recorded::default()
-        }
-
-        fn reset(&self, state: &mut Recorded) {
-            *state = Recorded::default();
-        }
-
-        fn process(
-            &self,
-            state: &mut Recorded,
-            events: impl Iterator<Item = DeviceEvent>,
-            out: &mut [Frame],
-        ) {
-            let frame = state.frame;
-            state.events.extend(events.map(|event| (frame, event)));
-            state.frame += out.len();
-        }
-    }
-
-    fn track() -> Track<Recorder> {
+    fn track() -> Track<EventList> {
         track_of(&[(0, 100, 60), (100, 250, 60), (100, 900, 64), (400, 500, 60)])
     }
 
     /// A track with notes of `on`, `off` and `pitch`.
-    fn track_of(notes: &[(u128, u128, u8)]) -> Track<Recorder> {
+    fn track_of(notes: &[(u128, u128, u8)]) -> Track<EventList> {
         Track {
-            instrument: Recorder,
+            instrument: EventList,
             notes: notes
                 .iter()
                 .map(|&(on, off, pitch)| Note {

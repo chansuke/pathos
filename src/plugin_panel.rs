@@ -1,14 +1,22 @@
 //! The panel for the plugin of a track (ADR 41). Plugin code runs only after
-//! a click on its buttons that search and freeze, never because it opens.
+//! a click on its buttons that search, load and freeze, never because it
+//! opens.
+
+use std::ops::Range;
 
 use gpui::{
-    Context, Div, FontWeight, MouseButton, MouseDownEvent, ScrollWheelEvent, Stateful, div,
-    prelude::*, px, rgb, rgba,
+    Context, Div, FontWeight, MouseButton, MouseDownEvent, ScrollWheelEvent, SharedString,
+    Stateful, div, prelude::*, px, rgb, rgba, uniform_list,
 };
+use pathos_live::session::{Fixed, Status, Unkept};
+use pathos_playback::live::Format;
+use pathos_plugins::live::Parameter;
 
 use crate::Pathos;
 use crate::controller::{Choice, Controller, PluginPanel};
+use crate::editor::{SLIDER_WIDTH, Slide, slider_fraction};
 use crate::layout::Rect;
+use crate::live::Window;
 use crate::theme::{
     ACCENT, BACKGROUND, CONTROL, CONTROL_BORDER, GRID, MONO, MUTED, PANEL, SOFT_TEXT, SUBTLE_TEXT,
     key_cap,
@@ -19,6 +27,7 @@ use crate::theme::{
 pub fn plugin_panel(
     panel: &PluginPanel,
     controller: &Controller,
+    format: &Result<Format, String>,
     rect: Rect,
     cx: &mut Context<Pathos>,
 ) -> Div {
@@ -84,6 +93,14 @@ pub fn plugin_panel(
     } else {
         format!("Filter: {}", panel.filter)
     };
+    // A plugin that the user loaded lists its parameters in place of the
+    // instruments.
+    let loaded = plugin.is_some() && controller.live_status(track).0 != Status::Off;
+    let list = if loaded {
+        parameters(controller, track, !panel.filter.is_empty(), cx).into_any_element()
+    } else {
+        list.into_any_element()
+    };
     div()
         .absolute()
         .left(px(rect.x))
@@ -101,6 +118,7 @@ pub fn plugin_panel(
         .shadow_lg()
         .child(title)
         .child(chosen)
+        .children(plugin.map(|_| live(controller, track, format, cx)))
         .child(actions(controller, track, cx))
         .child(line(filter))
         .child(list)
@@ -114,6 +132,230 @@ pub fn plugin_panel(
             cx.listener(|_, _: &MouseDownEvent, _, cx| cx.stop_propagation()),
         )
         .on_scroll_wheel(cx.listener(|_, _: &ScrollWheelEvent, _, cx| cx.stop_propagation()))
+}
+
+/// Whether the plugin plays live, why it does not, and the buttons that
+/// load and unload it. They stay while a search or a freeze runs.
+fn live(
+    controller: &Controller,
+    track: u64,
+    format: &Result<Format, String>,
+    cx: &mut Context<Pathos>,
+) -> Div {
+    let (status, queued) = controller.live_status(track);
+    let (said, errors) = controller.describe_live(track);
+    let cannot = controller.cannot_load(track, format);
+    let allowed = queued || status != Status::Off;
+    // The other tracks too, which the panel does not show.
+    let all = controller.load_all_count();
+    let load = match status {
+        Status::Off if !queued => Some("Load"),
+        Status::Failed => Some("Load again"),
+        _ => None,
+    };
+    let load = load.filter(|_| cannot.is_none()).map(|label| {
+        button(label, cx, Pathos::load_plugin)
+            .bg(rgba(ACCENT << 8 | 0x29))
+            .border_color(rgba(ACCENT << 8 | 0xb3))
+    });
+    // The plugin's own window, which its host process opens.
+    let window = (status == Status::Live).then(|| controller.plugin_window(track));
+    let window_button = window.as_ref().map(|window| match window {
+        Window::Opening | Window::Open => button("Close window", cx, Pathos::close_plugin_window),
+        Window::Closed | Window::Failed(_) => button("Open window", cx, Pathos::open_plugin_window),
+    });
+    let window_line = window.and_then(|window| match window {
+        Window::Opening => Some("Its window opens.".to_owned()),
+        Window::Failed(reason) => Some(format!(
+            "Its window cannot open: {reason}. Its parameters below still work."
+        )),
+        Window::Closed | Window::Open => None,
+    });
+    let buttons = div()
+        .flex()
+        .flex_none()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .children(load)
+        .children(allowed.then(|| button("Unload", cx, Pathos::unload_plugin)))
+        .children(window_button)
+        .children(
+            matches!(
+                controller.live_unkept(track),
+                Some(Unkept::Waiting | Unkept::Offered(_))
+            )
+            .then(|| button("Keep settings", cx, Pathos::keep_settings)),
+        )
+        .children(
+            controller
+                .can_freeze_without_changes(track)
+                .then(|| button("Use project settings", cx, Pathos::use_project_settings)),
+        )
+        .children(
+            (all > 0 && format.is_ok())
+                .then(|| button(format!("Load all plugins ({all})"), cx, Pathos::load_all)),
+        )
+        .child(line(format!("Live: {said}")));
+    let searched = controller.jobs().catalog().is_some();
+    let notes = [
+        Some("Load runs the code of the installed plugin to play this track live."),
+        (all > 0).then_some("Load all starts the unfrozen CLAP plugins shown now, one by one."),
+        (!searched).then_some("Load searches for plugins first."),
+        Some(
+            "Changes made inside a loaded plugin are kept in the project once it is quiet, \
+             unless that takes away the redo; Keep settings keeps them then.",
+        ),
+    ];
+    div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .gap_1()
+        .child(buttons)
+        .children(window_line.map(line))
+        .children(cannot.filter(|_| !allowed).map(line))
+        .children(
+            errors
+                .into_iter()
+                .map(|error| line(error).text_color(rgb(MUTED))),
+        )
+        .children(notes.into_iter().flatten().map(line))
+}
+
+/// The height of a row of the list of parameters.
+const PARAMETER_ROW: f32 = 22.0;
+
+/// The parameters of the live plugin of `track`, which pass the filter if
+/// it is `filtered`, with a slider for each that the user can drag. Only the
+/// rows that are shown are drawn, since a plugin can have thousands.
+fn parameters(
+    controller: &Controller,
+    track: u64,
+    filtered: bool,
+    cx: &mut Context<Pathos>,
+) -> Div {
+    let column = div().flex_1().min_h(px(0.0)).flex().flex_col().gap_1();
+    let fixed = match controller.editable(track) {
+        Ok(()) => None,
+        Err(Fixed::NotLive) => Some("Its parameters can be changed while it plays.".to_owned()),
+        Err(Fixed::CannotSave(reason)) => Some(format!(
+            "This plugin cannot save its settings ({reason}), so its parameters cannot be \
+             changed here. Changes in the plugin are lost when it is unloaded."
+        )),
+    };
+    let column = column.children(fixed.map(line));
+    let listed = match controller.parameters() {
+        None => return column.child(line("Its parameters are listed once it plays.")),
+        Some(Err(reason)) => {
+            return column.child(line(format!("Its parameters cannot be listed: {reason}")));
+        }
+        Some(Ok(listed)) => listed,
+    };
+    if listed.is_empty() {
+        let empty = if filtered {
+            "No parameter has this text in its name."
+        } else {
+            "This plugin has no parameters."
+        };
+        return column.child(line(empty));
+    }
+    let rows = uniform_list(
+        "parameters",
+        listed.len(),
+        cx.processor(|this: &mut Pathos, range: Range<usize>, _, cx| {
+            let track = this.controller.panel().map_or(0, |panel| panel.track);
+            let editable = this.controller.editable(track).is_ok();
+            let listed = this.controller.parameters().and_then(Result::ok);
+            let shown = listed.unwrap_or_default().into_iter().skip(range.start);
+            let shown = shown.take(range.len());
+            shown
+                .map(|parameter| parameter_row(parameter, editable, cx))
+                .collect::<Vec<_>>()
+        }),
+    )
+    .flex_1()
+    .min_h(px(0.0))
+    .p_1()
+    .rounded(px(4.0))
+    .bg(rgb(BACKGROUND));
+    column
+        .child(line(
+            "Drag a value to hear it; letting go keeps it as one step of undo, and Esc takes \
+             it back.",
+        ))
+        .child(rows)
+}
+
+/// A parameter with its name, its value and a slider, which a drag moves if
+/// the plugin can be `editable` and lets a host set the parameter.
+fn parameter_row(parameter: Parameter, editable: bool, cx: &mut Context<Pathos>) -> Div {
+    let range = (parameter.min, parameter.max);
+    let fraction = slider_fraction(parameter.value, range);
+    let slides = editable
+        && !parameter.read_only
+        && Slide::new(0, parameter.id, 0.0, parameter.value, range).is_some();
+    let fill = if slides { ACCENT } else { MUTED };
+    let mut slider = div()
+        .id(("slider", parameter.id))
+        .flex_none()
+        .w(px(SLIDER_WIDTH))
+        .h(px(10.0))
+        .rounded(px(5.0))
+        .border_1()
+        .border_color(rgb(CONTROL_BORDER))
+        .bg(rgb(CONTROL))
+        .child(
+            div()
+                .h_full()
+                .w(px(SLIDER_WIDTH * fraction))
+                .rounded(px(5.0))
+                .bg(rgb(fill)),
+        );
+    let value = if parameter.read_only {
+        format!("{:.3} (read-only)", parameter.value)
+    } else {
+        format!("{:.3}", parameter.value)
+    };
+    let name = parameter.name.clone();
+    if slides {
+        slider = slider.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                let x = f32::from(event.position.x);
+                if this.controller.begin_slide(&parameter, x) {
+                    cx.notify();
+                }
+            }),
+        );
+    }
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_2()
+        .h(px(PARAMETER_ROW))
+        .px_1()
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .truncate()
+                .text_sm()
+                .child(name),
+        )
+        .child(
+            div()
+                .flex_none()
+                .w(px(96.0))
+                .truncate()
+                .font_family(MONO)
+                .text_size(px(11.0))
+                .text_color(rgb(SUBTLE_TEXT))
+                .child(value),
+        )
+        .child(slider)
 }
 
 /// What can be done now, with the reason if the track cannot be frozen.
@@ -191,12 +433,13 @@ fn line(text: impl Into<gpui::SharedString>) -> Div {
 }
 
 fn button(
-    label: &'static str,
+    label: impl Into<SharedString>,
     cx: &mut Context<Pathos>,
     click: impl Fn(&mut Pathos, &mut Context<Pathos>) + 'static,
 ) -> Stateful<Div> {
+    let label = label.into();
     div()
-        .id(label)
+        .id(label.clone())
         .flex()
         .flex_none()
         .items_center()

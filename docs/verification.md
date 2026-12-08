@@ -9,7 +9,7 @@ lists the items below that the change triggers.
 |---|---|
 | `scripts/verify quick [--staged]` | `cargo fmt`, `cargo clippy`, `cargo deny`, the tests of every crate but the core, and `scripts/check-escape-hatches.sh` on the lines added since `origin/main` (or staged lines with `--staged`); the pre-commit hook runs `scripts/verify quick --staged` |
 | `scripts/verify` | `quick`, then `lake -d spec build`, the audit of `spec/theorems.txt` and `spec/definitions.txt`, `cargo test -p pathos-core` (which defaults to `PROPTEST_CASES=2000` locally; CI's Spec workflow runs with `PROPTEST_CASES=10000`), the check that new proptest seeds are committed, the loom tests and the ADR index |
-| `scripts/verify mutants` | `cargo mutants` on the lines of `crates/pathos-core`, `crates/pathos-dsp`, `crates/pathos-assets`, `crates/pathos-folder`, `crates/pathos-agent`, `src/editor.rs`, `crates/pathos-measure`, `crates/pathos-render`, `crates/pathos-plugin-ipc` and `crates/pathos-plugins` changed since the merge-base with `origin/main`, as CI does for a pull request (weekly CI mutates `pathos-core`, `pathos-agent` and `src/editor.rs` in full; CI splits the mutants into shards with `--shard`; ADR 13) |
+| `scripts/verify mutants` | `cargo mutants` on the lines of `crates/pathos-core`, `crates/pathos-dsp`, `crates/pathos-assets`, `crates/pathos-folder`, `crates/pathos-agent`, `src/editor.rs`, `crates/pathos-measure`, `crates/pathos-render`, `crates/pathos-plugin-ipc`, `crates/pathos-plugins`, `crates/pathos-playback` and `crates/pathos-live` changed since the merge-base with `origin/main`, as CI does for a pull request (weekly CI mutates `pathos-core`, `pathos-agent` and `src/editor.rs` in full; CI splits the mutants into shards with `--shard`; ADR 13) |
 | `scripts/verify tla` | TLC on each specification in `tla/` (ADR 17) |
 | `scripts/verify kani [--harness NAME]` | the Kani harnesses of the core, or one of them, plus the cover-property check (`scripts/check-kani-covers.sh`, ADR 11); run it outside `nix develop` |
 | `scripts/verify reaper` | the comparison with REAPER (ADR 33, ADR 34), on Linux |
@@ -101,6 +101,56 @@ a lint or a CI step now catches the mistake on its own.
   changes `VERSION`. A call into the plugin is on the thread that the CLAP
   headers name.
 - Basis: ADR 17, ADR 41.
+
+### The edits of a live plugin stay within their specification
+
+- Paths: `crates/pathos-live/src/*`, `crates/pathos-plugins/src/live.rs`, `src/live.rs`, `tla/*`
+- Check: A change to how a live plugin's changes, captures or answers become
+  edits keeps `tla/PluginEdits.tla` in step; run `scripts/verify tla`. Each
+  invariant there must still fail in a deliberately wrong copy, as the pull
+  request that added it showed. The window syncs the runs after each edit,
+  so the session's voice is the project's when an answer comes; an edit path
+  that skips the sync breaks that. A value that the user drags is in the
+  plugin and not in the project until the button is let go, so nothing may
+  be captured meanwhile, or a capture would keep a value that `Escape` takes
+  back.
+- Basis: ADR 17, ADR 41.
+
+### The main loop of the plugin host is checked without mutants and on a Mac
+
+- Paths: `crates/pathos-plugin-host/src/main_loop*`, `crates/pathos-plugin-host/src/files.rs`, `crates/pathos-plugin-host/src/timers.rs`, `crates/pathos-test-plugin/src/main_loop.rs`
+- Check: No mutation row covers the host, so break each rule that the change
+  touches in a copy, such as calling a timer that a call removed, telling a
+  number registered again of an old event, or closing a file of the plugin,
+  and see a test in `crates/pathos-plugin-host/tests/main_loop.rs` or a unit
+  test of the host fail. Keep the rules of timers and files out of
+  `main_loop/run_loop.rs` and `cocoa.rs`, which only wait and handle events
+  on macOS. On a real Mac, with a plugin whose window is open, check that
+  timers, files and requests go on while the window is open, moved, closed,
+  and after a menu, a live resize or a modal dialog of the plugin ends.
+- Basis: ADR 41.
+
+### A plugin's window is checked without mutants and on real desktops
+
+- Paths: `crates/pathos-plugin-host/src/plugin/gui.rs`, `crates/pathos-plugin-host/src/window.rs`, `crates/pathos-plugin-host/src/x11.rs`, `crates/pathos-plugin-host/src/cocoa.rs`, `crates/pathos-test-plugin/src/window.rs`
+- Check: No mutation row covers the host, so break each rule that the change
+  touches in a copy, such as trying a floating window before an embedded
+  one, hiding a window that the plugin destroyed, destroying the plugin
+  before its window, or losing a close that the plugin asked for from
+  another thread, and see `crates/pathos-plugin-host/tests/window.rs` or a
+  unit test of the host fail. Keep the rules in `gui.rs` and `window.rs`,
+  and only the system's window in `x11.rs` and `cocoa.rs`. On Linux those
+  tests start a virtual X server of their own and never use the desktop's
+  display; keep it so. On macOS they need the window server of CI's runner;
+  a test that finds none says `skipped` in its output, so read the macOS
+  job's log and check that they ran. The tests cannot show that a real
+  plugin draws, types or scales well, so open a real plugin's window on an
+  X11 desktop, under XWayland, in a Wayland session without XWayland, and
+  on a real Mac with a native plugin, and check focus, typing, menus,
+  scaling on more than one screen, resizing, the close button, Escape, full
+  screen and spaces on macOS, and that a knob turned in it is kept in the
+  project.
+- Basis: ADR 41.
 
 ### A new input of a plugin joins what the track plays
 

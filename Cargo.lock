@@ -4144,7 +4144,9 @@ dependencies = [
  "pathos-assets",
  "pathos-core",
  "pathos-folder",
+ "pathos-live",
  "pathos-playback",
+ "pathos-plugin-ipc",
  "pathos-plugins",
  "pathos-render",
  "proc-macro2",
@@ -4202,6 +4204,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "pathos-live"
+version = "0.1.0"
+dependencies = [
+ "pathos-core",
+ "proptest",
+]
+
+[[package]]
 name = "pathos-measure"
 version = "0.1.0"
 dependencies = [
@@ -4217,6 +4227,7 @@ dependencies = [
  "cpal",
  "loom",
  "pathos-core",
+ "pathos-plugin-ipc",
  "pathos-render",
  "proptest",
 ]
@@ -4227,14 +4238,21 @@ version = "0.1.0"
 dependencies = [
  "clack-extensions",
  "clack-host",
+ "libc",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-core-foundation",
+ "objc2-foundation",
  "pathos-assets",
  "pathos-core",
  "pathos-folder",
+ "pathos-live",
  "pathos-plugin-ipc",
  "pathos-plugins",
  "pathos-render",
  "pathos-test-plugin",
  "proptest",
+ "x11rb",
 ]
 
 [[package]]
@@ -4253,6 +4271,7 @@ dependencies = [
  "pathos-assets",
  "pathos-core",
  "pathos-folder",
+ "pathos-live",
  "pathos-measure",
  "pathos-plugin-ipc",
  "pathos-render",
@@ -4287,6 +4306,12 @@ version = "0.1.0"
 dependencies = [
  "clack-extensions",
  "clack-plugin",
+ "dispatch2",
+ "libc",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
+ "x11rb",
 ]
 
 [[package]]

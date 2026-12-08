@@ -29,6 +29,7 @@ pub use plan::FreezeEnd;
 use plan::PlanError;
 pub use played::Played;
 pub use worker::{FreezeDone, FreezeLimits, FreezeProgress, freeze};
+pub(crate) use worker::{Voice, parameters};
 
 /// The rate at which plugins render. It does not depend on an audio device,
 /// so a project is frozen the same way on every machine.
@@ -66,6 +67,8 @@ impl fmt::Display for Step {
 pub enum PluginFailure {
     Host(HostError),
     Block(OfflineError),
+    /// The file that was chosen for it is gone.
+    Gone,
     /// A larger latency could take all memory or hours.
     Latency {
         seconds: f64,
@@ -78,6 +81,7 @@ impl fmt::Display for PluginFailure {
         match self {
             Self::Host(error) => error.fmt(f),
             Self::Block(error) => error.fmt(f),
+            Self::Gone => write!(f, "its file is gone"),
             Self::Latency { seconds, most } => write!(
                 f,
                 "its latency is {seconds:.3} s, and at most {} s are supported",

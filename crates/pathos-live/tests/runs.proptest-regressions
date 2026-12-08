@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc fc84c602fd416ffd68166ee0d92aaf3bb6067e39efc9c0c3fe8a709085cf6a4f # shrinks to steps = [Load { track: 0, clicked: 0, now: 0, reopened: false }]
+cc dd0abfa018fd305b42d77bd01a4b040666bb704dc504def6df2d18dc17faf851 # shrinks to steps = [Load { track: 0, clicked: 0, now: 0, reopened: false }, Hear { track: 0, older_run: false, older_document: false, what: Ready }, Hear { track: 0, older_run: false, older_document: false, what: Ended("crashed") }, Sync([Some(1), None, None]), Wait(1)]
+cc f5ade34af01cb9ef8ee189519284fc3195fb4957c3722acc461aa30a04e8330c # shrinks to steps = [Load { track: 1, clicked: 0, now: 0, reopened: false }, Hear { track: 1, older_run: false, older_document: false, what: Ready }, Hear { track: 1, older_run: false, older_document: false, what: Ended("crashed") }, Sync([None, Some(1), None]), Wait(1)]

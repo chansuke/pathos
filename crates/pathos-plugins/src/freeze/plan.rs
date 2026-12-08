@@ -2,13 +2,12 @@
 
 use std::ops::Range;
 
-use pathos_core::{Command, EditError, MAX_PITCH, MAX_VELOCITY, PPQ, Project};
+use pathos_core::{EditError, MAX_VELOCITY, Project};
 use pathos_plugin_ipc::block::{Event, EventKind, Frame, Transport};
 use pathos_plugin_ipc::ring::MAX_EVENTS;
+use pathos_render::{Song, SongClock, plugin_notes};
 
 use super::FREEZE_RATE;
-
-const RATE: u64 = FREEZE_RATE.get() as u64;
 
 /// A sample is quiet up to this level, which is about -120 dBFS.
 const QUIET_LEVEL: f32 = 1.0 / (1 << 20) as f32;
@@ -23,23 +22,12 @@ pub enum PlanError {
     Edit(EditError),
 }
 
-/// A tempo from a frame of the song on.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Tempo {
-    /// The frame nearest to the change, as the schedule rounds it.
-    frame: u64,
-    tick: u64,
-    us_per_quarter: u64,
-    /// [`PPQ`] times the microseconds from the start to the exact change.
-    start: u128,
-}
-
 /// What a plugin gets to play a track, at [`FREEZE_RATE`].
 #[derive(Debug, PartialEq)]
 pub struct Plan {
     /// The note events with their frames, in the order of the schedule.
     events: Vec<(u64, EventKind)>,
-    tempo: Vec<Tempo>,
+    clock: SongClock,
     last_off: u64,
 }
 
@@ -53,59 +41,43 @@ pub struct Block {
 
 impl Plan {
     /// The plan of `track`, unless its last note ends after `longest` frames.
-    /// The frames are those of the schedule of the model. The mixer does not
-    /// matter: the schedule is that of the track alone and unmuted.
+    /// The notes are those that a live plugin of the track plays: the mixer
+    /// does not matter.
     pub fn new(project: &Project, track: u64, longest: u64) -> Result<Self, PlanError> {
-        let alone = |project: &Project, command| {
-            let applied = project.apply(0, command).map_err(PlanError::Edit)?;
-            Ok::<_, PlanError>(applied.0)
+        let notes = plugin_notes(project, track, FREEZE_RATE).map_err(PlanError::Edit)?;
+        let frame = |sample: u128| {
+            let frame = u64::try_from(sample).ok().filter(|frame| *frame <= longest);
+            frame.ok_or(PlanError::TooLong)
         };
-        let muted = false;
-        let heard = alone(project, Command::SetTrackMute { track, muted })?;
-        let heard = alone(&heard, Command::SetTrackSolo { track, solo: true })?;
-        let mut events = Vec::new();
-        let mut last_off = 0;
-        // The identifier of the note that sounds on each key.
-        let mut sounding = [0; MAX_PITCH as usize + 1];
-        let mut notes = 0;
-        for event in heard.schedule(RATE) {
-            let frame = |sample: u128| {
-                let frame = u64::try_from(sample).ok().filter(|frame| *frame <= longest);
-                frame.ok_or(PlanError::TooLong)
-            };
-            match event {
-                pathos_core::Event::On {
-                    sample,
-                    track: on,
-                    pitch: key,
-                    velocity,
-                } if on == track => {
-                    let note = note_identifier(notes).ok_or(PlanError::TooManyNotes)?;
-                    notes += 1;
-                    sounding[usize::from(key)] = note;
-                    let velocity = f64::from(velocity) / f64::from(MAX_VELOCITY);
-                    let kind = EventKind::NoteOn {
-                        note,
-                        key,
-                        velocity,
-                    };
-                    events.push((frame(sample)?, kind));
-                }
-                pathos_core::Event::Off {
-                    sample,
-                    track: off,
-                    pitch: key,
-                } if off == track => {
-                    last_off = frame(sample)?;
-                    let note = sounding[usize::from(key)];
-                    events.push((last_off, EventKind::NoteOff { note, key }));
-                }
-                _ => {}
-            }
+        let mut events = Vec::with_capacity(2 * notes.len());
+        // The notes are in the order of their note-ons, so the identifiers
+        // are too.
+        for (count, note) in notes.iter().enumerate() {
+            let id = note_identifier(count).ok_or(PlanError::TooManyNotes)?;
+            events.push((frame(note.on)?, true, note.pitch, id, note.velocity));
+            events.push((frame(note.off)?, false, note.pitch, id, note.velocity));
         }
+        // The order of the schedule: by frame, then the note-offs, so that a
+        // key may start where it stops, then by key.
+        events.sort_unstable_by_key(|&(frame, on, key, ..)| (frame, on, key));
+        // A note-off is the last event, since it comes after its note-on.
+        let last_off = events.last().map_or(0, |&(frame, ..)| frame);
+        let events = events.into_iter().map(|(frame, on, key, note, velocity)| {
+            let kind = if on {
+                let velocity = f64::from(velocity) / f64::from(MAX_VELOCITY);
+                EventKind::NoteOn {
+                    note,
+                    key,
+                    velocity,
+                }
+            } else {
+                EventKind::NoteOff { note, key }
+            };
+            (frame, kind)
+        });
         Ok(Self {
-            events,
-            tempo: tempo(project),
+            events: events.collect(),
+            clock: SongClock::new(project, FREEZE_RATE),
             last_off,
         })
     }
@@ -120,9 +92,8 @@ impl Plan {
     /// has at least one frame if `most` is not 0 and `start` is before `end`.
     pub fn block(&self, start: u64, end: u64, most: usize) -> Block {
         let mut end = end.min(start.saturating_add(most as u64));
-        let later = self.tempo.partition_point(|tempo| tempo.frame <= start);
-        if let Some(next) = self.tempo.get(later) {
-            end = end.min(next.frame);
+        if let Some(next) = self.clock.next_change(start) {
+            end = end.min(next);
         }
         let first = self.events.partition_point(|(frame, _)| *frame < start);
         // At one frame there are at most as many offs and ons as keys, so this
@@ -141,7 +112,7 @@ impl Plan {
         Block {
             frames: start..end,
             events: events.collect(),
-            transport: transport(&self.tempo[..later], start),
+            transport: transport(self.clock.song_at(start)),
         }
     }
 }
@@ -151,42 +122,13 @@ fn note_identifier(count: usize) -> Option<u32> {
     i32::try_from(count).ok().map(i32::unsigned_abs)
 }
 
-/// The tempo changes with their frames. More than one can be at a frame.
-fn tempo(project: &Project) -> Vec<Tempo> {
-    let map = project.tempo_map();
-    let mut changes: Vec<Tempo> = Vec::with_capacity(project.tempo().len());
-    for change in project.tempo() {
-        let start = changes.last().map_or(0, |before| {
-            let ticks = u128::from(change.tick - before.tick);
-            before.start + ticks * u128::from(before.us_per_quarter)
-        });
-        changes.push(Tempo {
-            // No freeze is so long that it reaches such a frame.
-            frame: u64::try_from(map.sample_of(RATE, change.tick)).unwrap_or(u64::MAX),
-            tick: change.tick,
-            us_per_quarter: change.us_per_quarter,
-            start,
-        });
-    }
-    changes
-}
-
-/// The song at `frame`, whose tempo is the last of `tempo`. The numbers are
-/// whole up to the last division, so nothing adds up over a long song.
-fn transport(tempo: &[Tempo], frame: u64) -> Transport {
-    let tempo = tempo.last().expect("every project has a tempo at tick 0");
-    let ppq = u128::from(PPQ);
-    let rate = u128::from(RATE);
-    // Both are in microseconds times `PPQ` times the rate. The exact change
-    // can be up to half a frame after `frame`. The song is at the change
-    // then, so that its position never goes back.
-    let since = (u128::from(frame) * 1_000_000 * ppq).saturating_sub(tempo.start * rate);
-    let quarter = u128::from(tempo.us_per_quarter) * ppq * rate;
-    let beats = u128::from(tempo.tick) * quarter + since * ppq;
+/// The song that a freeze sends, which always plays.
+fn transport(song: Song) -> Transport {
     Transport {
-        beats: beats as f64 / (quarter * ppq) as f64,
-        seconds: frame as f64 / RATE as f64,
-        tempo: 60_000_000.0 / tempo.us_per_quarter as f64,
+        beats: song.beats,
+        seconds: song.seconds,
+        tempo: song.tempo,
+        playing: true,
     }
 }
 

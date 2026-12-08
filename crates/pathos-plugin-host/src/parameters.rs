@@ -1,10 +1,13 @@
-//! Which values the app may set before the plugin is activated.
+//! Which values the app may set, before the plugin is activated or while it
+//! is active, and which that the plugin reports the app may keep.
 
 use std::collections::HashMap;
 
 use clack_extensions::params::{ParamInfoBuffer, ParamInfoFlags, PluginParams};
 use clack_host::events::event_types::ParamValueEvent;
 use clack_host::prelude::*;
+use pathos_plugin_ipc::message::Change;
+use pathos_plugin_ipc::output::Output;
 
 use crate::plugin::Failure;
 
@@ -14,7 +17,7 @@ const MAX_PARAMETERS: u32 = 1_000_000;
 
 /// What the plugin says about a parameter.
 #[derive(Clone, Copy, Debug)]
-struct Limits {
+pub struct Limits {
     min: f64,
     max: f64,
     is_read_only: bool,
@@ -44,7 +47,7 @@ impl Limits {
 }
 
 /// The limits of every parameter that the plugin describes.
-fn read(
+pub fn read(
     params: &PluginParams,
     plugin: &PluginMainThreadHandle,
 ) -> Result<HashMap<ClapId, Limits>, Failure> {
@@ -69,22 +72,67 @@ fn read(
     Ok(limits)
 }
 
-/// The events that set `values` in this order, if all of them can be set.
-pub fn events(
+/// `values` in this order, if all of them can be set.
+pub fn checked(
     params: &PluginParams,
     plugin: &PluginMainThreadHandle,
     values: &[(u32, f64)],
-) -> Result<EventBuffer, Failure> {
+) -> Result<Vec<(ClapId, f64)>, Failure> {
     let limits = read(params, plugin)?;
-    let mut events = EventBuffer::new();
+    let mut checked = Vec::with_capacity(values.len());
     for &(id, value) in values {
         let (known, limits) = ClapId::from_raw(id)
             .and_then(|known| Some((known, limits.get(&known)?)))
             .ok_or_else(|| format!("the plugin has no parameter {id}"))?;
         limits.check(id, value)?;
-        events.push(&ParamValueEvent::new(0, known, Pckn::match_all(), value));
+        checked.push((known, value));
     }
-    Ok(events)
+    Ok(checked)
+}
+
+/// What the app is told of an output of the plugin about a parameter whose
+/// limits are `limits`, if the plugin describes it. `read` gives the value
+/// that the plugin's main thread has. Nothing is told of a parameter that the
+/// host cannot set, since it can be a meter. A value that may not be
+/// recorded or is not in the range, and a parameter that the plugin does not
+/// describe, are another change: it may still change what the plugin plays.
+pub fn change(
+    output: Output,
+    limits: Option<Limits>,
+    read: impl FnOnce(u32) -> Option<f64>,
+) -> Option<Change> {
+    let Some(limits) = limits else {
+        return Some(Change::Other);
+    };
+    if limits.is_read_only {
+        return None;
+    }
+    let valid = |id, value| limits.check(id, value).is_ok().then_some(value);
+    let change = match output {
+        Output::Begin(id) => Some(Change::Begin(id)),
+        Output::Value {
+            id,
+            value,
+            record: true,
+        } => valid(id, value).map(|value| Change::Value { id, value }),
+        Output::Value { record: false, .. } => None,
+        Output::End(id) => read(id)
+            .and_then(|value| valid(id, value))
+            .map(|value| Change::End { id, value }),
+    };
+    Some(change.unwrap_or(Change::Other))
+}
+
+/// The identifier of the parameter of an output.
+pub fn id(output: Output) -> u32 {
+    match output {
+        Output::Begin(id) | Output::End(id) | Output::Value { id, .. } => id,
+    }
+}
+
+/// The event that sets a parameter at the first frame.
+pub fn event((id, value): (ClapId, f64)) -> ParamValueEvent {
+    ParamValueEvent::new(0, id, Pckn::match_all(), value)
 }
 
 #[cfg(test)]
