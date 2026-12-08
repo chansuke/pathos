@@ -7,7 +7,9 @@ use std::path::PathBuf;
 
 use pathos_agent::{Proposals, Request, Response};
 use pathos_core::{Document, Tick};
-use pathos_render::Score;
+use pathos_playback::engine::Snapshot;
+use pathos_playback::state::States;
+use pathos_render::{Score, TrackState};
 
 use crate::editor::{self, Editor, Input, Key};
 use crate::file::{self, Saved};
@@ -98,6 +100,9 @@ pub struct Controller {
     pub metronome: bool,
     /// What agents proposed through the socket (ADR 35).
     pub proposals: Proposals,
+    /// The states in which playback keeps the sound of the open document's
+    /// tracks (ADR 39).
+    states: States<TrackState>,
 }
 
 impl Controller {
@@ -107,11 +112,15 @@ impl Controller {
         route_key(key, secondary, shift, has_proposal)
     }
 
-    /// Handles an editor gesture and returns whether the published score
-    /// should be updated.
+    /// Handles an editor gesture and returns whether a new snapshot should be
+    /// published.
     pub fn handle(&mut self, input: Input) -> bool {
         let heard = self.editor.pending();
         if self.editor.handle(input) {
+            // Only undo removes tracks, and every undo comes here. Another
+            // track may take the place before the next snapshot is made.
+            let tracks = self.editor.history().present().track_count();
+            self.states.keep(tracks as usize);
             self.notice = None;
             true
         } else {
@@ -121,10 +130,13 @@ impl Controller {
     }
 
     /// Starts editing `document`, stored in `path`, from the beginning:
-    /// clears loop range and notice, and invalidates pending agent proposals.
+    /// clears loop range and notice, invalidates pending agent proposals, and
+    /// gives its tracks new states, so that nothing of the tracks of the old
+    /// document is heard.
     pub fn replace(&mut self, document: Document, path: PathBuf) {
         self.saved = Saved::new(Some(path), &document);
         self.editor = Editor::new(document);
+        self.states = States::default();
         self.looping = None;
         self.notice = None;
         self.proposals.invalidate();
@@ -217,9 +229,14 @@ impl Controller {
         self.metronome = !self.metronome;
     }
 
-    /// Builds the audio score for the current project, loop and metronome
-    /// settings.
-    pub fn score(&self, sample_rate: NonZeroU32) -> Score {
+    /// Builds what playback plays for the current project, loop and metronome
+    /// settings, at the one sample rate of playback. It goes on with the
+    /// sound of the tracks that stay.
+    pub fn snapshot(&mut self, sample_rate: NonZeroU32) -> Snapshot {
+        Snapshot::new(self.score(sample_rate), &mut self.states)
+    }
+
+    fn score(&self, sample_rate: NonZeroU32) -> Score {
         let heard = self.editor.heard();
         let mut score = Score::new(&heard, sample_rate);
         if let Some(ticks) = &self.looping {
@@ -265,11 +282,81 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::sync::Arc;
 
     use pathos_agent::Status;
     use pathos_core::{Command, Edit, PPQ};
+    use pathos_playback::engine::{Engine, Transport};
+    use pathos_playback::handoff::{Publisher, handoff};
 
     use super::*;
+
+    const RATE: NonZeroU32 = NonZeroU32::new(48_000).unwrap();
+
+    /// Playback without an audio device.
+    struct Playback {
+        publisher: Publisher<Snapshot>,
+        engine: Engine,
+    }
+
+    impl Playback {
+        fn new() -> Self {
+            let (publisher, player) = handoff();
+            let transport = Arc::new(Transport::default());
+            transport.play();
+            let engine = Engine::new(player, transport);
+            Self { publisher, engine }
+        }
+
+        /// Publishes what `controller` plays, and returns whether the next
+        /// block sounds.
+        fn sounds(&mut self, controller: &mut Controller) -> bool {
+            self.publisher.publish(controller.snapshot(RATE));
+            self.publisher.collect();
+            let mut out = [0.0; 256];
+            self.engine.fill(&mut out, 2);
+            out.iter().any(|&sample| sample != 0.0)
+        }
+    }
+
+    /// A track whose note sounds for four beats.
+    const NOTE: [&str; 3] = ["add-track", "add-clip 0 0 3840", "add-note 0 0 3840 60 100"];
+
+    /// The states belong to a document: another one, even with the same
+    /// tracks and notes, does not go on with what sounds.
+    #[test]
+    fn another_document_does_not_inherit_the_sound_of_the_one_before() {
+        let mut controller = Controller::default();
+        let mut playback = Playback::new();
+        controller.replace(document(&NOTE), PathBuf::from("a.pathos"));
+        assert!(playback.sounds(&mut controller));
+        assert!(playback.sounds(&mut controller));
+        controller.replace(document(&NOTE), PathBuf::from("b.pathos"));
+        assert!(!playback.sounds(&mut controller));
+    }
+
+    /// Undo removes the track that sounds, and then another track takes its
+    /// place. Without a snapshot in between, it still gets its own state, so
+    /// not even the end of the old note is heard on it.
+    #[test]
+    fn a_new_track_does_not_inherit_the_sound_of_one_at_its_place() {
+        let mut controller = Controller::default();
+        let mut playback = Playback::new();
+        controller.replace(document(&NOTE), PathBuf::from("a.pathos"));
+        assert!(playback.sounds(&mut controller));
+        for _ in NOTE {
+            assert!(controller.handle(Input::Key(Key::Undo)));
+        }
+        assert!(controller.handle(Input::Key(Key::AddTrack)));
+        assert!(!playback.sounds(&mut controller));
+
+        // An edit that leaves the track leaves its sound.
+        controller.replace(document(&NOTE), PathBuf::from("a.pathos"));
+        playback = Playback::new();
+        assert!(playback.sounds(&mut controller));
+        assert!(controller.handle(Input::Key(Key::AddTrack)));
+        assert!(playback.sounds(&mut controller));
+    }
 
     struct Scratch(PathBuf);
 
@@ -535,8 +622,7 @@ mod tests {
         controller.toggle_metronome();
         assert!(controller.metronome);
 
-        let rate = NonZeroU32::new(48_000).unwrap();
-        let score = controller.score(rate);
+        let score = controller.score(RATE);
         let mut block = [[0.0_f32; 2]; 64];
         // Metronome is on, so the start of bar 1 produces a non-silent click.
         score.render(&mut score.new_state(), 0, &mut block);

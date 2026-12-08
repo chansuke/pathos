@@ -85,9 +85,9 @@ a lint or a CI step now catches the mistake on its own.
 
 - Paths: `crates/pathos-playback/src/*`, `crates/pathos-dsp/src/*`, `crates/pathos-render/src/*`, `tla/*`
 - Check: The engine, with the devices it runs, does not allocate or free
-  while it fills a block (`tests/no_allocation.rs`). A change to `handoff.rs` keeps
-  `tla/SnapshotHandoff.tla` in step; run `scripts/verify tla`.
-- Basis: ADR 17, ADR 18, ADR 25, ADR 38.
+  while it fills a block (`tests/no_allocation.rs`). A change to `handoff.rs` or
+  `state.rs` keeps `tla/SnapshotHandoff.tla` in step; run `scripts/verify tla`.
+- Basis: ADR 17, ADR 18, ADR 25, ADR 38, ADR 39.
 
 ### The exchange with the plugin host stays within its specification
 
