@@ -13,7 +13,7 @@ mod protocol;
 mod socket;
 
 pub use difference::difference;
-pub use proposal::{MAX_COMMANDS, Proposal, ProposalError, Proposals};
+pub use proposal::{ApplyError, Folder, MAX_COMMANDS, Proposal, ProposalError, Proposals};
 pub use protocol::{
     Anchor, ClipState, NoteState, ProjectState, Request, Response, Status, TempoState, TrackState,
 };

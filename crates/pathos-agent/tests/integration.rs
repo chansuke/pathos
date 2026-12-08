@@ -13,9 +13,11 @@ use std::thread;
 
 use pathos_agent::mcp;
 use pathos_agent::{
-    BindError, Listener, MAX_REQUEST, Proposals, Request, Response, Status, request,
+    BindError, Folder, Listener, MAX_REQUEST, Proposals, Request, Response, Status, request,
 };
-use pathos_core::{Document, Edit};
+use pathos_assets::{Asset, AssetFolder, Channels, PluginState};
+use pathos_core::{Document, Edit, Reference};
+use pathos_folder::{check, freeze, load_assets, set_state};
 use serde_json::{Value, json};
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
@@ -55,15 +57,39 @@ fn document(lines: &[&str]) -> Document {
     doc
 }
 
+/// The project of a window, at the path that it was saved to, if it was.
+#[derive(Clone, Default)]
+struct Open(Option<PathBuf>);
+
+impl Folder for Open {
+    fn project(&self) -> Option<PathBuf> {
+        self.0.clone()
+    }
+
+    fn check(&self, references: &[Reference]) -> Result<(), String> {
+        let folder = self.0.as_deref().and_then(AssetFolder::beside);
+        check(folder.as_ref(), references).map_err(|error| error.to_string())
+    }
+}
+
+/// Runs [`spawn_window_at`] with a project that was never saved.
+fn spawn_window(listener: Listener, document: Document) -> thread::JoinHandle<()> {
+    spawn_window_at(listener, document, Open::default())
+}
+
 /// Runs a window-like server loop answering `Request`s through `Proposals`
 /// until the sentinel `Request::Proposal { id: u64::MAX }` arrives.
-fn spawn_window(mut listener: Listener, document: Document) -> thread::JoinHandle<()> {
+fn spawn_window_at(
+    mut listener: Listener,
+    document: Document,
+    open: Open,
+) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let mut proposals = Proposals::default();
         futures::executor::block_on(async {
             while let Some(call) = listener.next().await {
                 let stop = call.request == Request::Proposal { id: u64::MAX };
-                let response = proposals.handle(&document, call.request.clone());
+                let response = proposals.handle(&document, &open, call.request.clone());
                 call.reply(response);
                 if stop {
                     break;
@@ -76,13 +102,35 @@ fn spawn_window(mut listener: Listener, document: Document) -> thread::JoinHandl
 fn run_mcp(socket: &std::path::Path, messages: &[Value]) -> Vec<Value> {
     let input: String = messages.iter().map(|m| format!("{m}\n")).collect();
     let mut output = Vec::new();
-    mcp::serve(input.as_bytes(), &mut output, |req| request(socket, req))
-        .expect("mcp::serve succeeds");
+    mcp::serve(
+        input.as_bytes(),
+        &mut output,
+        |req| request(socket, req),
+        |path, project| load_assets(path, project).map_err(|error| error.to_string()),
+    )
+    .expect("mcp::serve succeeds");
     String::from_utf8(output)
         .expect("mcp output is UTF-8")
         .lines()
         .map(|line| serde_json::from_str(line).expect("mcp output line is JSON"))
         .collect()
+}
+
+/// The reply of the `pathos-mcp` program to one message.
+fn run_pathos_mcp(socket: &std::path::Path, message: &Value) -> Value {
+    let mut program = Command::new(env!("CARGO_BIN_EXE_pathos-mcp"))
+        .env("PATHOS_SOCKET", socket)
+        .current_dir("/")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("pathos-mcp starts");
+    let mut input = program.stdin.take().expect("its input is a pipe");
+    writeln!(input, "{message}").expect("it reads the message");
+    drop(input);
+    let output = program.wait_with_output().expect("pathos-mcp ends");
+    assert!(output.status.success());
+    serde_json::from_slice(&output.stdout).expect("it replies with JSON")
 }
 
 #[test]
@@ -190,6 +238,7 @@ fn mcp_measurements_over_socket_reports_too_long_and_invalid_file() {
             if let Some(call) = bad_listener.next().await {
                 call.reply(Response::File {
                     text: "not-a-valid-command\n".into(),
+                    path: None,
                 });
             }
         });
@@ -202,6 +251,99 @@ fn mcp_measurements_over_socket_reports_too_long_and_invalid_file() {
         "the project file does not load: line 1: not an edit"
     );
     server.join().unwrap();
+}
+
+/// An agent can propose only what is in the folder of the project, with the
+/// right numbers, and gets the problem otherwise. Its measurements use the
+/// audio in the folder.
+#[test]
+fn proposals_and_measurements_use_the_folder_of_the_project() {
+    let temp = TempDir::new("mcp-folder");
+    let project = temp.0.join("song.pathos");
+    let folder = AssetFolder::beside(&project).unwrap();
+    let rate = std::num::NonZeroU32::new(24_000).unwrap();
+    let asset = |sample| Asset::new(rate, Channels::Mono, vec![sample; 2400]).unwrap();
+    let state = |byte| PluginState::new(vec![byte]).unwrap();
+    let (stored, missing) = (asset(0.5), asset(0.25));
+    folder.store(&stored).unwrap();
+    folder.store_state(&state(1)).unwrap();
+    let mut doc = document(&["add-track", "set-plugin 0 clap a"]);
+    doc.edit(Edit::Apply(freeze(0, &stored))).unwrap();
+
+    let text = |edit| Edit::Apply(edit).to_string();
+    let right = text(freeze(0, &stored));
+    let missing_asset = text(freeze(0, &missing));
+    let wrong = right.replace(" 2400 ", " 2401 ");
+    let right_state = text(set_state(0, &state(1)));
+    let missing_state = text(set_state(0, &state(2)));
+    let cases = [
+        (&right, None),
+        (&right_state, None),
+        (
+            &missing_asset,
+            Some(format!("asset {}: its file is missing", missing.id())),
+        ),
+        (
+            &wrong,
+            Some(format!(
+                "asset {}: it has 2400 frames and not 2401",
+                stored.id()
+            )),
+        ),
+        (
+            &missing_state,
+            Some(format!(
+                "plugin state {}: its file is missing",
+                state(2).id()
+            )),
+        ),
+    ];
+    for saved in [false, true] {
+        let path = TempDir::new("mcp-folder-socket");
+        let socket = path.socket();
+        let listener = Listener::bind(&socket).unwrap();
+        let open = Open(saved.then(|| project.clone()));
+        let window = spawn_window_at(listener, doc.clone(), open);
+        for (command, problem) in &cases {
+            let propose = json!({"summary": "", "commands": ["mute-track 0", command]});
+            let mut finding = propose.clone();
+            finding["start"] = json!(0);
+            finding["end"] = json!(960);
+            for (tool, arguments) in [("propose_commands", propose), ("report_finding", finding)] {
+                let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                  "params": {"name": tool, "arguments": arguments}});
+                let replies = run_mcp(&socket, &[call]);
+                let result = &replies[0]["result"];
+                let text = result["content"][0]["text"].as_str().unwrap();
+                let problem = if saved {
+                    problem.clone()
+                } else {
+                    let first = "save the project first: its assets and plugin states are kept \
+                                 beside its file";
+                    Some(first.to_string())
+                };
+                assert_eq!(result["isError"], problem.is_some(), "{text}");
+                if let Some(problem) = problem {
+                    assert_eq!(text, problem);
+                }
+            }
+        }
+        let measure = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                             "params": {"name": "get_measurements"}});
+        let replies = run_mcp(&socket, std::slice::from_ref(&measure));
+        let result = &replies[0]["result"];
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert_eq!(result["isError"], !saved, "{text}");
+        let measured = run_pathos_mcp(&socket, &measure);
+        assert_eq!(measured["result"], *result);
+        if saved {
+            let report: pathos_measure::Report = serde_json::from_str(text).unwrap();
+            assert_eq!(report.seconds, 0.1);
+            assert!(report.master.true_peak.is_some());
+        }
+        request(&socket, &Request::Proposal { id: u64::MAX }).unwrap();
+        window.join().unwrap();
+    }
 }
 
 #[test]
@@ -348,6 +490,7 @@ fn client_disconnect_and_closed_listener_channel_are_handled_cleanly() {
             let call = closed_listener.next().await.unwrap();
             call.reply(Response::File {
                 text: String::new(),
+                path: None,
             });
             drop(closed_listener);
         });
@@ -365,7 +508,8 @@ fn client_disconnect_and_closed_listener_channel_are_handled_cleanly() {
     assert_eq!(
         serde_json::from_str::<Response>(&first).unwrap(),
         Response::File {
-            text: String::new()
+            text: String::new(),
+            path: None,
         }
     );
     let mut second = String::new();

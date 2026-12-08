@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
-use pathos_agent::Proposals;
+use pathos_agent::{ApplyError, Folder, Proposals};
 use pathos_core::{
     CENTER_PAN, Command, Document, Edit, EditError, History, MAX_PAN, MAX_VOLUME, PPQ, Project,
     Tick, UNITY_VOLUME,
@@ -264,11 +264,21 @@ impl Editor {
     }
 
     /// Applies the proposal of an agent that the window shows (ADR 35), and
-    /// returns whether the project changed.
-    pub fn apply_proposal(&mut self, proposals: &mut Proposals) -> bool {
+    /// returns whether the project changed. When `folder` no longer has what
+    /// the proposal refers to, it returns the problem.
+    pub fn apply_proposal(
+        &mut self,
+        proposals: &mut Proposals,
+        folder: &impl Folder,
+    ) -> Result<bool, String> {
         let edits = self.document.edits().len();
-        self.rejected = proposals.apply(&mut self.document).err();
-        self.document.edits().len() != edits
+        self.rejected = None;
+        match proposals.apply(&mut self.document, folder) {
+            Ok(()) => {}
+            Err(ApplyError::Rejected(error)) => self.rejected = Some(error),
+            Err(ApplyError::Reference(problem)) => return Err(problem),
+        }
+        Ok(self.document.edits().len() != edits)
     }
 
     /// Handles `input` and returns whether the project changed.
@@ -502,6 +512,7 @@ fn round_nearest(tick: Tick, step: u64) -> Tick {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::file::Saved;
     use crate::layout::{
         HEADER_WIDTH, LANE_HEIGHT, ROLL_BEAT_WIDTH, ROW_HEIGHT, Rect, TIMELINE_TOP, lane_top,
         lanes_rect, master_rect, max_scroll, mute_rect, pan_rect, row_top, solo_rect, volume_rect,
@@ -535,21 +546,55 @@ mod tests {
     fn a_proposal_is_applied_only_while_the_project_is_as_it_was() {
         let mut editor = Editor::default();
         let mut proposals = Proposals::default();
+        let folder = Saved::default();
         let lines = ["add-track".to_string(), "add-clip 0 0 3840".to_string()];
         proposals
-            .propose(editor.document(), String::new(), &lines)
+            .propose(editor.document(), &folder, String::new(), &lines)
             .unwrap();
-        assert!(editor.apply_proposal(&mut proposals));
+        assert_eq!(editor.apply_proposal(&mut proposals, &folder), Ok(true));
         assert_eq!(editor.document().save(), "add-track\nadd-clip 0 0 3840\n");
         assert_eq!(editor.rejected(), None);
 
         proposals
-            .propose(editor.document(), String::new(), &lines[..1])
+            .propose(editor.document(), &folder, String::new(), &lines[..1])
             .unwrap();
         editor.handle(Input::Key(Key::AddTrack));
         // The new track made the proposal stale.
-        assert!(!editor.apply_proposal(&mut proposals));
+        assert_eq!(editor.apply_proposal(&mut proposals, &folder), Ok(false));
         assert_eq!(editor.history().present().track_count(), 2);
+    }
+
+    /// The project was never saved, so it may not refer to a state. The
+    /// problem is returned, and an earlier rejected edit is not shown with it.
+    #[test]
+    fn a_proposal_whose_references_are_wrong_is_not_applied() {
+        struct Right;
+        impl Folder for Right {
+            fn project(&self) -> Option<std::path::PathBuf> {
+                None
+            }
+
+            fn check(&self, _: &[pathos_core::Reference]) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let mut editor = Editor::default();
+        let mut proposals = Proposals::default();
+        let state = format!("set-plugin-state 0 {}", "a".repeat(64));
+        let lines = ["add-track", "set-plugin 0 clap synth", &state].map(String::from);
+        proposals
+            .propose(editor.document(), &Right, String::new(), &lines)
+            .unwrap();
+        editor.handle(Input::Key(Key::Redo));
+        assert_eq!(editor.rejected(), Some(EditError::NothingToRedo));
+        let problem = editor
+            .apply_proposal(&mut proposals, &Saved::default())
+            .unwrap_err();
+        assert!(problem.starts_with("save the project first"), "{problem}");
+        assert_eq!(editor.document(), &Document::default());
+        assert_eq!(editor.rejected(), None);
+        assert_eq!(editor.apply_proposal(&mut proposals, &Right), Ok(true));
+        assert_eq!(editor.document().edits().len(), 3);
     }
 
     fn drag(editor: &mut Editor, (x, y): (f32, f32), (to_x, to_y): (f32, f32)) {
@@ -1051,9 +1096,17 @@ mod tests {
         let mut proposals = Proposals::default();
         let lines = ["add-clip 0 7680 3840".to_string()];
         proposals
-            .propose(editor.document(), "second clip".into(), &lines)
+            .propose(
+                editor.document(),
+                &Saved::default(),
+                "second clip".into(),
+                &lines,
+            )
             .unwrap();
-        assert!(editor.apply_proposal(&mut proposals));
+        assert_eq!(
+            editor.apply_proposal(&mut proposals, &Saved::default()),
+            Ok(true)
+        );
         assert_eq!(editor.history().present().clips().len(), 2);
         assert_eq!(editor.selected(), None);
     }

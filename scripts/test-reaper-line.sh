@@ -10,10 +10,10 @@ cd "$repo"
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 commit() { git -c user.name=t -c user.email=t@example.com commit -q "$@"; }
 git init -q -b main
-mkdir -p scripts .githooks crates/pathos-core crates/pathos-render crates/pathos-reaper src
+mkdir -p scripts .githooks crates/pathos-core crates/pathos-dsp crates/pathos-assets crates/pathos-render crates/pathos-folder crates/pathos-reaper src
 cp "$source_root/scripts/reaper-key" "$source_root/scripts/check-reaper-line.sh" scripts/
 cp "$source_root/.githooks/pre-push" .githooks/
-for path in crates/pathos-core crates/pathos-render crates/pathos-reaper src; do
+for path in crates/pathos-core crates/pathos-dsp crates/pathos-assets crates/pathos-render crates/pathos-folder crates/pathos-reaper src; do
   echo one >"$path/file"
 done
 git add -A
@@ -42,6 +42,19 @@ app=$(git rev-parse HEAD)
   fail "a change outside the compared paths changes the key"
 expect pass "a change outside the compared paths needs no line" "$app" ""
 
+# Each crate whose code is compared changes the key and needs a line.
+for crate in core dsp assets folder reaper; do
+  git checkout -q --detach "$app"
+  echo two >"crates/pathos-$crate/file"
+  git add -A
+  commit -m "$crate"
+  changed=$(git rev-parse HEAD)
+  [ "$(scripts/reaper-key "$changed")" != "$(scripts/reaper-key "$app")" ] ||
+    fail "a change to pathos-$crate keeps the key"
+  expect fail "a change to pathos-$crate without a line" "$changed" ""
+done
+git checkout -q main
+
 echo two >crates/pathos-render/file
 git add -A
 commit -m render
@@ -66,7 +79,7 @@ fi
 # The hook prints the line for code that passed before without running
 # REAPER again.
 git update-ref refs/remotes/origin/main "$base"
-trees=$(for path in crates/pathos-core crates/pathos-render crates/pathos-reaper; do
+trees=$(for path in crates/pathos-core crates/pathos-dsp crates/pathos-assets crates/pathos-render crates/pathos-folder crates/pathos-reaper; do
   git rev-parse "$render:$path"
 done | tr '\n' ' ')
 echo "$trees" >"$(git rev-parse --git-path pathos-reaper-passed)"

@@ -1,5 +1,5 @@
 desc:pathos built-in instrument (ADR 33)
-// A copy of the instrument of pathos-render: a triangle wave that fades in
+// A copy of the instrument of pathos-dsp: a triangle wave that fades in
 // and out over max(rate / 200, 1) frames. It reports the fade as its latency
 // and outputs each frame that long after it, when it knows whether the note
 // stops within the fade. With impulses set, it outputs 1 on the left channel

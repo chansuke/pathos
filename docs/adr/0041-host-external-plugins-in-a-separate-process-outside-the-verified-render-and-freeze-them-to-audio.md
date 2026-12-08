@@ -1,0 +1,306 @@
+---
+number: 41
+title: Host external plugins in a separate process, outside the verified render, and freeze them to audio
+status: proposed
+date: 2026-11-30
+---
+
+# Host external plugins in a separate process, outside the verified render, and freeze them to audio
+
+## Context and Problem Statement
+
+The built-in devices (ADR 38) will cover a sampler, a few synthesizers and the
+common effects. They will not cover what the instruments and effects on the
+market offer, and producers already own those. ADR 15 left plugin hosting to a
+later decision. A plugin is native code from a third party: it can crash,
+block, call the platform's math library, and give different samples on
+different runs. pathos is developed and used on Linux and on macOS, and both
+count the same. How does pathos host plugins without giving up the render
+that the tests and the review rely on?
+
+## Decision Drivers
+
+* A crash or a hang in a plugin must not take the project or the playback of
+  the other tracks with it.
+* The reference render (ADR 38) stays the same bit for bit on every run and
+  platform.
+* The project changes only by commands (ADR 2), so that undo, saving (ADR 19)
+  and agents (ADR 35) work for plugins as for everything else.
+* Unsafe code and foreign functions stay out of the app's process as far as
+  possible.
+* Linux and macOS are supported equally, with as little code as possible that
+  only one of them runs.
+* The license of a plugin format must allow an open-source host.
+
+## Considered Options
+
+* A separate host process, outside the reference render, frozen to audio;
+  CLAP first, then VST3, then Audio Units
+* Plugins loaded into the app's process
+* No external plugins: built-in devices only
+
+## Decision Outcome
+
+Chosen option: "A separate host process, outside the reference render, frozen
+to audio; CLAP first, then VST3, then Audio Units", because it gives users
+their plugins while the part of pathos that is verified stays verifiable.
+
+A new binary, `pathos-plugin-host`, loads plugins. The app starts it and
+exchanges audio and events with it through shared memory, block by block. The
+audio thread never waits for the host: a block that the host has not
+delivered in time plays as silence on that track, and the window shows it. If
+the host dies, the app keeps playing the other tracks and can start the host
+again. A plugin's own window is opened by the host process as a window of its
+own, not inside the window that gpui draws.
+
+Each plugin has a host process of its own, so a crash costs one track. The app
+talks to it over a socket that the host inherits, since plugins print to the
+standard output. The messages have a version and a largest length, and neither
+process trusts what the other sends. The app ends a host that breaks the
+protocol, does not answer in time, or leaves a block of playback waiting for
+two seconds. The app can also cancel every wait for a host's messages, also
+while the host starts or its plugin hangs, and between messages that keep
+arriving. This kills the host with its process group, as a timeout does, but
+it is reported as a cancel. A host ends at once when the app does, even while
+its plugin hangs. The app finds the host's program in the folder of its own.
+The app can list the plugins of a file. Each says whether it has CLAP's
+`instrument` feature, and one without a list of features does not. Whether a
+plugin can be loaded does not depend on its features.
+
+The shared memory has no name that another process could open, its size cannot
+change, and each host gets new memory, so an old host cannot reach that of a
+new one. It holds a ring of four slots, all of it atomics, and each slot has
+two sequence numbers: the app sets one when the block is ready for the host,
+and the host sets the other when the result is ready. A result is used only if
+the second number is exactly that of the block, so it is never played as
+another block. `tla/PluginBlocks.tla` specifies the ring. After each block that
+it sends, the app wakes the host with one write to a pipe that does not wait.
+The write is lost only when the pipe is full of bytes that the host has not
+read, and the host looks for blocks after it has read, so it still sees the
+block.
+
+Every block carries its notes and parameter changes at exact frames:
+
+* In playback, each call of the audio thread sends one block and plays the
+  result of the block that the call before it sent, so the delay is one block.
+  All blocks have the same length. A result that is not ready is silence and
+  is never played later.
+* A block is not sent when the ring is full or the block is not valid. Its
+  notes and parameter changes are then lost, the app is told, and it sends the
+  parameters again. The next block that is sent first tells the host to stop
+  every key that had a note-on since the notes were last stopped, so no note
+  hangs. Notes that should have gone on are cut short.
+* A seek drops the result that is due and resets the plugin before the next
+  block that is sent.
+* A block that the plugin fails to process, or that holds a sample that is not
+  finite, is silence and is reported.
+
+Freezing prepares a host of its own in this order. The host loads the plugin
+and then its state, if there is one. It sets the parameters that changed after
+the state. If the plugin has CLAP's render extension, the host tells it that
+it renders offline. Then it activates the plugin and reads its latency. The
+plugin is reset before frame 0. A plugin that works only in real time, or that
+refuses to render offline, is not frozen, since it could leave out sound that
+it does not have in time.
+
+The parameters are set in one flush on the main thread, since CLAP allows this
+only while the plugin is inactive. In the first block they would be too late:
+a change of latency takes effect only at an activation. Before the flush, the
+host reads the range and the flags of every parameter. It sends the plugin
+nothing if one value is not finite or outside its range, the range is not
+valid, or the plugin does not have the parameter or says that it is read-only,
+which CLAP does not let a host change. A request has at most 16384 values, and
+a plugin with more than a million parameters is refused. The host does not
+compare the values afterwards, since a plugin can round them.
+
+Freezing sends one block at a time and waits for each, up to a deadline and
+unless it is cancelled. It gives every frame or an error, and after an error
+it gives nothing more. Each block has the song at its first frame: the
+position in beats and in seconds, and the tempo, which holds for the whole
+block. A beat is a quarter note. The plugin hears that the song plays, and it
+gets the start and the number of the bar, in 4/4 until a project has another
+meter. CLAP holds a position as a signed 64-bit number with 31 bits after the
+binary point, so a position is at least 0 and less than 2^32. The tempo is
+finite and more than 0. Both sides check these values. Playback does not send
+the song yet. This adds only data to the request and no step, so
+`tla/PluginBlocks.tla` needs no change. The app drops as many frames from the
+start as the latency that the plugin reports. A restart that the plugin asks for during
+playback is done between blocks, and the app is told the new latency; during
+a freeze it is put off.
+
+At first, the host takes only instruments: a main output that is stereo or
+mono, and notes in CLAP's form or as MIDI. The main output is the one with
+CLAP's flag for it, or else the first. A mono output plays on both sides. The
+plugin gets a buffer for every port that it describes: its audio inputs are
+silent, and its other outputs are not played. A plugin can have at most 256
+inputs, 256 outputs, 64 channels in a port, and 64 MiB of samples in all
+ports at the largest block. Other plugins are refused with the reason.
+
+The host reads the ports before each activation, while the plugin is
+inactive. CLAP lets a plugin change them only then. If it says that they
+changed while it was being activated, the host activates it again, and
+refuses it after four times. If it says so while it is active, its blocks
+fail until the host has restarted it in playback, and a freeze fails. The
+host ends if it cannot use the ports after a restart.
+
+The formats come in this order:
+
+1. CLAP, because it is a C interface under the MIT license, the same on Linux
+   and macOS, and has a host library in Rust.
+2. VST3, which is under the MIT license since version 3.8 and is the format
+   most commercial plugins ship in on both platforms.
+3. Audio Units, on macOS only, for the plugins that ship in no other format.
+
+A plugin is a kind of device on a track. In the project it is a format, the
+plugin's identifier and its state. The state is a blob that only the plugin
+understands; it is stored beside the project under its hash, as an asset is
+(ADR 40), and a command names the hash. A parameter is set by a command that
+carries the parameter's identifier and its value. A gesture in the plugin's
+own window becomes one command when it ends, so that it is one step of undo.
+The model treats the identifier, the hash and the values as tokens: it
+specifies that they are kept, undone and saved, not what they sound like.
+
+A state has at most 64 MiB, the largest body of a message of the plugin host,
+and can be empty. Its hash is the SHA-256 of these bytes: `pathos-state-v1` in
+ASCII and a zero byte, the number of bytes of the state as a little-endian
+64-bit number, and the bytes of the state. The file holds the bytes as they
+are and is named by the hash, with the extension `state`, in the folder of
+the assets. States are written, checked and copied as ADR 40 says for assets.
+
+An identifier is one word of 1 to 128 printable ASCII characters, a hash is 64
+lowercase hex digits, and a value is the bits of a 64-bit float as a decimal
+number. A line with another word in their place does not parse. A parameter
+identifier of 2^32 or more, or an asset whose frames or rate are not from 1 to
+2^32 - 1 or that does not have one or two channels, is rejected. Setting a
+plugin starts it with no state, no parameters and no freeze, even when it is
+the plugin the track has. A state holds a value of every parameter, so setting
+it empties the parameters, and those set later apply on top of it.
+
+A track with a plugin is outside the reference render. Freezing the track
+plays it through the host from frame 0 and stores the result as an asset; a
+command records the asset on the track. The reference render, the
+measurements (ADR 36) and the stored hashes use the frozen audio. A track
+whose plugin is not frozen is silent in the reference render, and the render
+reports which tracks those are, so that a review does not take the silence
+for the song. An edit that changes what a frozen track would play, such as a
+note or a parameter of the plugin, removes the freeze; the model states which
+edits do. It compares the tempo changes, the notes of the track in ticks of
+the song, and the plugin with its state and parameters before and after each
+command, and removes the freeze of each track for which they differ. A volume,
+a pan, a mute, a solo or an empty clip therefore keeps it. Undo and redo
+restore a freeze with the rest of the project. Playback uses the frozen audio where a track is frozen and the
+plugin otherwise.
+
+In the render, in playback and in the comparison with REAPER (ADR 33), a
+frozen track plays its audio from the start of the song: after the conversion
+to the rate of the render, frame n of the audio is frame n of the song, and
+after its end the track is silent. Mono plays on both channels. The volume,
+the pan, the master volume, the mute and the solo apply as to other tracks,
+also while it plays, and the track keeps its place in the sum. A sample
+follows from its position alone, so a seek, a loop and an edit play the right
+frames at once, without a state. Nothing fades frozen audio: it can click when
+playback starts in its middle, at the ends of a loop, and when an edit, a mute
+or a solo starts or stops it.
+
+A track with a plugin plays no notes on the built-in instrument, frozen or
+not. A note that sounds when its track gets a plugin is one that the new plan
+lacks (ADR 39): it is released and fades out over 5 ms, with the frozen audio
+added to it if the track is frozen at once. When the plugin is removed, the
+frozen audio stops at once, and a note that started before is heard from its
+next start. A freeze, or a change that removes one, starts or stops the frozen
+audio at once and does not change the notes, since a track with a plugin has
+none that sound. An undo and a redo do the same. Other tracks do not change by
+a bit.
+
+The render and the plan report the tracks that are silent because their
+plugin is not frozen. A track that is muted, or not soloed while another is,
+is silent anyway and is not reported. A track without notes is reported, since
+a plugin can sound without them and pathos cannot know whether it does. The
+measurements (ADR 36) have the same list for the master. As each track is
+measured alone and unmuted, they also say for every track whether its plugin
+is not frozen. A song lasts at least as long as its frozen audio, so that they
+include what rings on after the last clip. A track header in the window shows
+`NOT FROZEN` on a reported track.
+
+### Consequences
+
+* Good, because a plugin that crashes costs the sound of its track, not the
+  session.
+* Good, because the unsafe code that calls plugins lives in one binary, apart
+  from the app and from the crates that the model specifies.
+* Good, because the reference render needs no plugin installed: a project
+  with frozen tracks renders the same on a machine without them.
+* Good, because CLAP and VST3 are each written once for both platforms.
+* Bad, because passing audio between processes costs time in every block and
+  may add a block of latency.
+* Bad, because an agent can measure a plugin track only after it is frozen,
+  and freezing a long track takes as long as rendering it.
+* Bad, because frozen audio that is cut can click.
+* Bad, because three formats are three hosts to write and keep working.
+* Bad, because a project with a plugin that is not frozen sounds different,
+  or not at all, on a machine without that plugin.
+* Neutral, because a format of sandboxed devices that keeps the render
+  deterministic, for example in WebAssembly, is left to a later decision.
+
+### Confirmation
+
+* A test kills the host process during playback and expects the other tracks
+  to play on, with silence on the plugin's track.
+* A test renders a project with a frozen plugin track without the plugin and
+  expects the stored hash.
+* A property test compares frozen tracks, next to others and cut into blocks
+  of any size, with a formula, bit for bit. The property test of ADR 39 plays
+  edits that set, freeze and remove plugins.
+* Tests expect the list of silent tracks for each combination of a plugin, a
+  freeze, a mute, a solo and notes.
+* A test compares the hashes of known states with stored ones.
+* REAPER renders scenarios with frozen tracks in mono and stereo, at the rate
+  of their audio, within the limits of ADR 33.
+* `tests/no_allocation.rs` covers edits that add, change and remove frozen
+  tracks during playback.
+* `tests/architecture.rs` and `deny.toml` allow the crates that bind plugin
+  formats only as dependencies of `pathos-plugin-host` and of the plugin that
+  its tests load, which is never shipped.
+* CI checks `tla/PluginBlocks.tla` with TLC: the app never takes a result that
+  is being written, plays a block out of place, waits for the host or loses a
+  note-off for good, and a host that has not stopped does every block. The
+  loom tests of `pathos-plugin-ipc` check the ring on weak memory, also that
+  a block gets its own song position or none.
+* With the real host process, tests cancel a host that hangs at its start and
+  one whose plugin hangs as it is loaded, and expect that no process is left.
+  They check that a refused parameter leaves the plugin unchanged, that a
+  latency that is set applies from the first frame, and every field of the
+  song that the plugin gets.
+* `crates/pathos-plugin-host/tests/no_allocation.rs` covers the audio thread
+  while it exchanges blocks with the host.
+* Locally, as for ADR 34, REAPER loads the same plugin with the same state
+  from a converted project, and the two renders are compared by measurements,
+  to check the host's timing of events and its compensation of delay.
+
+## Pros and Cons of the Options
+
+### A separate host process, outside the reference render, frozen to audio; CLAP first, then VST3, then Audio Units
+
+* Good, because the determinism of the render does not depend on any plugin.
+* Bad, because the exchange between processes is a protocol of its own, which
+  needs a specification as the hand-off did (ADR 17).
+
+### Plugins loaded into the app's process
+
+* Good, because it is the least code and has no cost per block.
+* Bad, because one bad plugin ends the session, and its code runs on the
+  audio thread without any guarantee.
+* Bad, because the calls into plugins put unsafe code in the app.
+
+### No external plugins: built-in devices only
+
+* Good, because every sound stays inside the reference render.
+* Bad, because the sounds of a current pop production cannot all be rebuilt,
+  and users cannot bring the instruments they own.
+
+## More Information
+
+* The VST3 license: <https://steinbergmedia.github.io/vst3_dev_portal/pages/VST+3+Licensing/VST3+License>
+* The CLAP host library in Rust: <https://github.com/prokopyl/clack>
+* Not yet checked: that REAPER loads CLAP plugins from a converted project on
+  Linux, and that plugin windows open as separate windows under Wayland.

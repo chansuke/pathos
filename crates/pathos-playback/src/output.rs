@@ -10,9 +10,8 @@ use loom::sync::Arc;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample, StreamConfig};
-use pathos_render::Score;
 
-use crate::engine::{Engine, Transport};
+use crate::engine::{Engine, Snapshot, Transport};
 use crate::handoff::{Publisher, handoff};
 
 /// The samples converted at once from the engine's `f32` to the device's
@@ -38,7 +37,7 @@ fn error(context: &str) -> impl FnOnce(cpal::Error) -> OutputError {
 pub struct Output {
     // Dropped first, so that the audio thread is gone before the publisher.
     _stream: cpal::Stream,
-    publisher: Publisher<Score>,
+    publisher: Publisher<Snapshot>,
     transport: Arc<Transport>,
     sample_rate: NonZeroU32,
 }
@@ -74,7 +73,8 @@ impl Output {
         })
     }
 
-    /// The device's rate, at which every published score must be built.
+    /// The device's rate, at which the score of every published snapshot must
+    /// be built.
     pub fn sample_rate(&self) -> NonZeroU32 {
         self.sample_rate
     }
@@ -83,14 +83,15 @@ impl Output {
         &self.transport
     }
 
-    /// Plays `score` from the next block on.
-    pub fn publish(&self, score: Score) {
-        self.publisher.publish(score);
+    /// Plays `snapshot` from the next block on. A note that sounds goes on if
+    /// the snapshot has it, and fades out otherwise (ADR 39).
+    pub fn publish(&self, snapshot: Snapshot) {
+        self.publisher.publish(snapshot);
         self.collect();
     }
 
-    /// Frees the score the audio thread is done with. Call it now and then,
-    /// such as once a frame, so that a newer score is not held back.
+    /// Frees the snapshot the audio thread is done with. Call it now and then,
+    /// such as once a frame, so that a newer one is not held back.
     pub fn collect(&self) {
         self.publisher.collect();
     }
@@ -286,6 +287,63 @@ mod tests {
                     -0.5f32
                 })
             );
+        }
+    }
+
+    /// A stream without an audio device. The test runs the engine instead.
+    #[cfg(not(loom))]
+    struct NoDevice;
+
+    #[cfg(not(loom))]
+    impl StreamTrait for NoDevice {
+        fn play(&self) -> Result<(), cpal::Error> {
+            Ok(())
+        }
+
+        fn pause(&self) -> Result<(), cpal::Error> {
+            Ok(())
+        }
+
+        fn buffer_size(&self) -> Result<cpal::FrameCount, cpal::Error> {
+            Ok(0)
+        }
+
+        fn now(&self) -> cpal::StreamInstant {
+            cpal::StreamInstant::ZERO
+        }
+    }
+
+    /// Each published snapshot is played from the next block on. Publishing
+    /// one also frees the one before, so that the third is not held back.
+    #[cfg(not(loom))]
+    #[test]
+    fn publish_hands_each_snapshot_to_the_engine() {
+        let (publisher, player) = handoff();
+        let transport = Arc::new(Transport::default());
+        let mut engine = Engine::new(player, transport.clone());
+        let sample_rate = NonZeroU32::new(8000).unwrap();
+        let output = Output {
+            _stream: cpal::platform::CustomStream::from_stream(NoDevice).into(),
+            publisher,
+            transport,
+            sample_rate,
+        };
+        output.transport().play();
+        let mut states = crate::state::States::default();
+        // The metronome clicks on frame 0, so a snapshot with it sounds there.
+        for metronome in [true, false, true] {
+            let project = pathos_core::Project::default();
+            let assets = pathos_render::Assets::new();
+            let mut score =
+                pathos_render::Score::new(&project, output.sample_rate(), &assets).unwrap();
+            if metronome {
+                score = score.with_metronome();
+            }
+            output.publish(Snapshot::new(score, &mut states));
+            output.transport().seek(0);
+            let mut out = [0.0; 64];
+            engine.fill(&mut out, 2);
+            assert_eq!(out.iter().any(|&sample| sample != 0.0), metronome);
         }
     }
 }

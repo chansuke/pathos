@@ -1,11 +1,11 @@
 //! The comparison of pathos with REAPER (ADR 7, ADR 33): a project converted
 //! into a REAPER project, whose tracks play a JSFX copy of the built-in
-//! instrument (ADR 15).
+//! instrument (ADR 15) or the audio that they are frozen to (ADR 41).
 
 use std::fmt;
 use std::num::NonZeroU32;
 
-use pathos_core::{CENTER_PAN, Clip, PPQ, Project, Tick, UNITY_VOLUME};
+use pathos_core::{AssetRef, CENTER_PAN, Clip, PPQ, Project, Tick, UNITY_VOLUME};
 use pathos_render::FREQUENCIES;
 
 /// The file name of the instrument that sounds like pathos's.
@@ -26,7 +26,8 @@ pub enum Layer {
     /// The sound of the project, as pathos renders it.
     Mix,
     /// An impulse of 1 on the left channel at each note-on and on the right at
-    /// each note-off, with every gain at unity.
+    /// each note-off, with every gain at unity. A track with a plugin has no
+    /// instrument that plays its notes, so it has none of them.
     Position,
 }
 
@@ -74,8 +75,18 @@ fn bpm(us_per_quarter: u64) -> f64 {
 
 /// A REAPER project of `project` that renders its first `frames` frames at
 /// `rate` into [`RENDER_DIRECTORY`]/[`RENDER_NAME`]`.wav`, next to the project
-/// file, as 32-bit floats.
-pub fn convert(project: &Project, rate: NonZeroU32, frames: u64, layer: Layer) -> String {
+/// file, as 32-bit floats. `file` gives the path of the WAV file of an asset,
+/// relative to the project file or absolute.
+///
+/// REAPER converts an asset at another rate than `rate` with its own
+/// resampler, which gives other samples than pathos (ADR 33).
+pub fn convert(
+    project: &Project,
+    rate: NonZeroU32,
+    frames: u64,
+    layer: Layer,
+    file: impl Fn(&AssetRef) -> String,
+) -> String {
     let rate = rate.get();
     let length = frames as f64 / f64::from(rate);
     let mut out = String::new();
@@ -144,13 +155,20 @@ pub fn convert(project: &Project, rate: NonZeroU32, frames: u64, layer: Layer) -
                 u8::from(track.solo)
             ),
         );
+        // REAPER plays a muted track that is soloed, which pathos does not
+        // (ADR 21), so such a track keeps its solo but loses what it plays.
+        let silent = track.muted && track.solo;
+        if let Some(plugin) = project.plugin(index) {
+            if let (Some(asset), Layer::Mix, false) = (&plugin.freeze, layer, silent) {
+                audio_item(&mut out, asset, &file(asset));
+            }
+            push_line(&mut out, format_args!("  >"));
+            continue;
+        }
         push_line(
             &mut out,
             format_args!("    <FXCHAIN\n      <JS {instrument} \"\"\n      >\n    >"),
         );
-        // REAPER plays a muted track that is soloed, which pathos does not
-        // (ADR 21), so such a track keeps its solo but loses its notes.
-        let silent = track.muted && track.solo;
         let clips: Vec<_> = project
             .clips()
             .iter()
@@ -201,6 +219,27 @@ fn item(out: &mut String, project: &Project, clips: &[&Clip], end: Tick) {
     // All notes off at the end of the item, as REAPER ends a MIDI item.
     push_line(out, format_args!("        E {} b0 7b 00", end - at));
     push_line(out, format_args!("      >\n    >"));
+}
+
+/// One item that plays all of `file`, the audio of `asset`, from the start of
+/// the project, once and as it is: at its own gain and speed, without fades.
+fn audio_item(out: &mut String, asset: &AssetRef, file: &str) {
+    let length = f64::from(asset.frames) / f64::from(asset.rate);
+    push_line(out, format_args!("    <ITEM"));
+    push_line(out, format_args!("      POSITION 0"));
+    push_line(out, format_args!("      LENGTH {length}"));
+    push_line(out, format_args!("      LOOP 0"));
+    push_line(out, format_args!("      FADEIN 1 0 0 1 0 0 0"));
+    push_line(out, format_args!("      FADEOUT 1 0 0 1 0 0 0"));
+    push_line(out, format_args!("      VOLPAN 1 0 1 -1"));
+    push_line(out, format_args!("      SOFFS 0"));
+    push_line(out, format_args!("      PLAYRATE 1 1 0 -1 0 0.0025"));
+    push_line(out, format_args!("      CHANMODE 0"));
+    push_line(
+        out,
+        format_args!("      <SOURCE WAVE\n        FILE \"{file}\"\n      >"),
+    );
+    push_line(out, format_args!("    >"));
 }
 
 /// Appends `text` and a newline to `out`. Formatting into a `String` cannot

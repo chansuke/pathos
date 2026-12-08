@@ -1,0 +1,15 @@
+[package]
+name = "pathos-dsp"
+description = "The devices that make and process the sound of pathos (ADR 38)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dev-dependencies]
+proptest = "1"
+
+[lints]
+workspace = true

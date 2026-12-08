@@ -5,6 +5,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use crate::history::{Edit, History};
+use crate::plugin::{AssetRef, ContentHash, PluginFormat, PluginIdentifier, Reference};
 use crate::project::{Command, EditError};
 
 impl fmt::Display for Edit {
@@ -54,6 +55,25 @@ impl fmt::Display for Edit {
                 }
                 Command::SetTrackPan { track, pan } => write!(f, "set-track-pan {track} {pan}"),
                 Command::SetMasterVolume { volume } => write!(f, "set-master-volume {volume}"),
+                Command::SetPlugin {
+                    track,
+                    format,
+                    identifier,
+                } => write!(f, "set-plugin {track} {format} {identifier}"),
+                Command::RemovePlugin { track } => write!(f, "remove-plugin {track}"),
+                Command::SetPluginState { track, state } => {
+                    write!(f, "set-plugin-state {track} {state}")
+                }
+                Command::SetPluginParameter { track, id, value } => {
+                    write!(f, "set-plugin-parameter {track} {id} {value}")
+                }
+                Command::FreezeTrack {
+                    track,
+                    hash,
+                    frames,
+                    rate,
+                    channels,
+                } => write!(f, "freeze-track {track} {hash} {frames} {rate} {channels}"),
             },
         }
     }
@@ -71,24 +91,62 @@ impl fmt::Display for UnrecognizedEdit {
 
 impl std::error::Error for UnrecognizedEdit {}
 
+/// A number as the model reads one: decimal digits only, and below 2^64.
+fn number(word: &str) -> Option<u64> {
+    let digits = word.bytes().all(|byte| byte.is_ascii_digit());
+    digits.then(|| word.parse().ok()).flatten()
+}
+
+/// The command on plugins that `words` name. A word that is not a token is
+/// not recognized; a number out of the range of its rule is, and
+/// `Project::apply` rejects the command.
+fn plugin_command(words: &[&str]) -> Option<Command> {
+    Some(match *words {
+        ["set-plugin", track, format, identifier] => Command::SetPlugin {
+            track: number(track)?,
+            format: PluginFormat::new(format)?,
+            identifier: PluginIdentifier::new(identifier)?,
+        },
+        ["remove-plugin", track] => Command::RemovePlugin {
+            track: number(track)?,
+        },
+        ["set-plugin-state", track, state] => Command::SetPluginState {
+            track: number(track)?,
+            state: ContentHash::new(state)?,
+        },
+        ["set-plugin-parameter", track, id, value] => Command::SetPluginParameter {
+            track: number(track)?,
+            id: number(id)?,
+            value: number(value)?,
+        },
+        ["freeze-track", track, hash, frames, rate, channels] => Command::FreezeTrack {
+            track: number(track)?,
+            hash: ContentHash::new(hash)?,
+            frames: number(frames)?,
+            rate: number(rate)?,
+            channels: number(channels)?,
+        },
+        _ => return None,
+    })
+}
+
 impl FromStr for Edit {
     type Err = UnrecognizedEdit;
 
     /// Parses an edit as the model does: words separated by spaces, numbers
     /// in decimal digits only.
     fn from_str(line: &str) -> Result<Self, Self::Err> {
-        let mut words = line.split(' ').filter(|word| !word.is_empty());
-        let name = words.next().ok_or(UnrecognizedEdit)?;
-        let numbers = words
-            .map(|word| {
-                if word.bytes().all(|byte| byte.is_ascii_digit()) {
-                    word.parse::<u64>().map_err(|_| UnrecognizedEdit)
-                } else {
-                    Err(UnrecognizedEdit)
-                }
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let command = match (name, numbers.as_slice()) {
+        let words: Vec<&str> = line.split(' ').filter(|word| !word.is_empty()).collect();
+        if let Some(command) = plugin_command(&words) {
+            return Ok(Edit::Apply(command));
+        }
+        let (name, arguments) = words.split_first().ok_or(UnrecognizedEdit)?;
+        let numbers: Vec<u64> = arguments
+            .iter()
+            .map(|word| number(word))
+            .collect::<Option<_>>()
+            .ok_or(UnrecognizedEdit)?;
+        let command = match (*name, numbers.as_slice()) {
             ("undo", []) => return Ok(Edit::Undo),
             ("redo", []) => return Ok(Edit::Redo),
             ("add-track", []) => Command::AddTrack,
@@ -126,6 +184,25 @@ impl FromStr for Edit {
             _ => return Err(UnrecognizedEdit),
         };
         Ok(Edit::Apply(command))
+    }
+}
+
+impl Edit {
+    /// What the edit refers to beside the project file, if anything. A freeze
+    /// with a number out of range refers to nothing, since it is never
+    /// accepted.
+    pub fn reference(&self) -> Option<Reference> {
+        match *self {
+            Edit::Apply(Command::FreezeTrack {
+                hash,
+                frames,
+                rate,
+                channels,
+                ..
+            }) => AssetRef::new(hash, frames, rate, channels).map(Reference::Asset),
+            Edit::Apply(Command::SetPluginState { state, .. }) => Some(Reference::State(state)),
+            Edit::Apply(_) | Edit::Undo | Edit::Redo => None,
+        }
     }
 }
 
@@ -181,17 +258,52 @@ impl Document {
     }
 
     /// Replays a project file on an empty history. Fails on the first line
-    /// that is not an accepted edit.
+    /// that is not an accepted edit. It does not check what the file refers
+    /// to; [`ProjectFile`] does it in two steps, with the check in between.
     pub fn load(file: &str) -> Result<Self, LoadError> {
-        let mut document = Document::default();
+        ProjectFile::parse(file)?.replay()
+    }
+}
+
+/// The edits of a project file, each of which parsed, before any is applied.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectFile {
+    edits: Vec<Edit>,
+}
+
+impl ProjectFile {
+    /// Parses every line. When one is not an edit, the error is that of the
+    /// first line that is not an accepted edit, which can be an earlier one.
+    /// A line is trimmed as the model trims it, which leaves a form feed,
+    /// unlike `trim_ascii`.
+    pub fn parse(file: &str) -> Result<Self, LoadError> {
+        let mut edits = Vec::new();
         for (index, line) in file.lines().enumerate() {
-            let line_number = index + 1;
-            let edit: Edit = line
-                .trim_ascii()
-                .parse()
-                .map_err(|_| LoadError::Unrecognized { line: line_number })?;
+            match line.trim_matches([' ', '\t', '\r', '\n']).parse() {
+                Ok(edit) => edits.push(edit),
+                Err(UnrecognizedEdit) => {
+                    ProjectFile { edits }.replay()?;
+                    return Err(LoadError::Unrecognized { line: index + 1 });
+                }
+            }
+        }
+        Ok(ProjectFile { edits })
+    }
+
+    /// The edits in order. Each counts for what the file
+    /// [refers to](Edit::reference), also one that was undone, since a redo
+    /// or a later undo can bring it back.
+    pub fn edits(&self) -> &[Edit] {
+        &self.edits
+    }
+
+    /// Applies the edits to an empty history. Fails on the first that is
+    /// rejected.
+    pub fn replay(self) -> Result<Document, LoadError> {
+        let mut document = Document::default();
+        for (index, edit) in self.edits.into_iter().enumerate() {
             document.edit(edit).map_err(|error| LoadError::Rejected {
-                line: line_number,
+                line: index + 1,
                 error,
             })?;
         }
@@ -232,6 +344,39 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_document_keeps_plugins_and_their_freeze() {
+        let hash = format!("{}e", "0".repeat(63));
+        let file = format!(
+            "add-track\n\
+             set-plugin 0 vst3 org.example:synth/2\n\
+             set-plugin-state 0 {hash}\n\
+             set-plugin-parameter 0 4294967295 18446744073709551615\n\
+             set-plugin-parameter 0 7 0\n\
+             freeze-track 0 {hash} 4294967295 48000 2\n\
+             remove-plugin 0\n\
+             undo\n"
+        );
+        let document = Document::load(&file).unwrap();
+        assert_eq!(document.save(), file);
+        let project = document.history().present();
+        let plugin = project.plugin(0).unwrap();
+        assert_eq!(plugin.identifier.to_string(), "org.example:synth/2");
+        assert_eq!(plugin.format, PluginFormat::Vst3);
+        assert_eq!(plugin.state, ContentHash::new(&hash));
+        let asset = plugin.freeze.unwrap();
+        assert_eq!(asset.hash.to_string(), hash);
+        assert_eq!(
+            (asset.frames, asset.rate, asset.channels),
+            (u32::MAX, 48_000, 2)
+        );
+        let parameters: Vec<(u32, u64)> = project
+            .parameters(0)
+            .map(|parameter| (parameter.id, parameter.value))
+            .collect();
+        assert_eq!(parameters, [(7, 0), (u32::MAX, u64::MAX)]);
+    }
+
+    #[test]
     fn a_rejected_edit_is_not_recorded() {
         let mut document = Document::default();
         assert_eq!(document.edit(Edit::Undo), Err(EditError::NothingToUndo));
@@ -257,6 +402,61 @@ mod tests {
                 line: 2,
                 error: EditError::UnknownClip
             })
+        );
+    }
+
+    /// The first bad line is reported, whichever way it is bad, though every
+    /// line is parsed before one is applied.
+    #[test]
+    fn parsing_reports_a_rejected_line_before_one_that_is_not_an_edit() {
+        let rejected = LoadError::Rejected {
+            line: 2,
+            error: EditError::UnknownClip,
+        };
+        let both = "add-track\ndelete-clip 0\nplay\n";
+        assert_eq!(ProjectFile::parse(both), Err(rejected));
+        assert_eq!(Document::load(both), Err(rejected));
+        assert_eq!(
+            ProjectFile::parse("add-track\nplay\ndelete-clip 0\n"),
+            Err(LoadError::Unrecognized { line: 2 })
+        );
+        // Without a line that is not an edit, only replaying rejects one.
+        let file = ProjectFile::parse("add-track\ndelete-clip 0\n").unwrap();
+        assert_eq!(file.edits().len(), 2);
+        assert_eq!(file.replay(), Err(rejected));
+    }
+
+    #[test]
+    fn every_edit_counts_for_what_a_file_refers_to() {
+        let hash = |digit: &str| ContentHash::new(&digit.repeat(64)).unwrap();
+        let (a, b, c) = (hash("a"), hash("b"), hash("c"));
+        let file = ProjectFile::parse(&format!(
+            "add-track\n\
+             set-plugin 0 clap synth\n\
+             set-plugin-state 0 {a}\n\
+             freeze-track 0 {b} 10 48000 2\n\
+             undo\n\
+             freeze-track 0 {b} 11 44100 1\n\
+             freeze-track 0 {c} 0 48000 2\n\
+             freeze-track 0 {c} 10 48000 3\n"
+        ))
+        .unwrap();
+        let references: Vec<Reference> = file.edits().iter().filter_map(Edit::reference).collect();
+        let asset = |frames, rate, channels| {
+            Reference::Asset(AssetRef {
+                hash: b,
+                frames,
+                rate,
+                channels,
+            })
+        };
+        assert_eq!(
+            references,
+            [
+                Reference::State(a),
+                asset(10, 48_000, 2),
+                asset(11, 44_100, 1)
+            ]
         );
     }
 

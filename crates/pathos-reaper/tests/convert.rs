@@ -2,7 +2,7 @@
 
 use std::num::NonZeroU32;
 
-use pathos_core::{Command, History, Project};
+use pathos_core::{AssetRef, Command, Edit, History, Project};
 use pathos_reaper::{IMPULSES, INSTRUMENT, Layer, convert, instrument};
 
 fn project(commands: &[Command]) -> History {
@@ -13,6 +13,11 @@ fn project(commands: &[Command]) -> History {
             .expect("the command is accepted");
     }
     history
+}
+
+/// The path of an asset, for a project that has none.
+fn no_assets(_: &AssetRef) -> String {
+    panic!("the project has no assets")
 }
 
 const RATE: NonZeroU32 = NonZeroU32::new(48_000).unwrap();
@@ -63,7 +68,7 @@ fn mixed() -> History {
 
 #[test]
 fn the_mix_takes_the_volumes_pans_mutes_and_tempo() {
-    let rpp = convert(mixed().present(), RATE, 96_000, Layer::Mix);
+    let rpp = convert(mixed().present(), RATE, 96_000, Layer::Mix, no_assets);
     let lines = lines(&rpp);
     for expected in [
         "SAMPLERATE 48000 1 0",
@@ -90,7 +95,7 @@ fn the_mix_takes_the_volumes_pans_mutes_and_tempo() {
 /// notes off at the end of the last clip.
 #[test]
 fn notes_become_events_in_order() {
-    let rpp = convert(mixed().present(), RATE, 96_000, Layer::Mix);
+    let rpp = convert(mixed().present(), RATE, 96_000, Layer::Mix, no_assets);
     let events: Vec<&str> = lines(&rpp)
         .into_iter()
         .filter(|line| line.starts_with("E "))
@@ -111,7 +116,7 @@ fn notes_become_events_in_order() {
 /// puts every gain at unity and plays impulses.
 #[test]
 fn the_position_layer_plays_impulses_at_unity() {
-    let rpp = convert(mixed().present(), RATE, 96_000, Layer::Position);
+    let rpp = convert(mixed().present(), RATE, 96_000, Layer::Position, no_assets);
     let lines = lines(&rpp);
     for expected in [
         "MASTER_VOLUME 1 0 -1 -1 1",
@@ -140,7 +145,7 @@ fn each_track_gets_one_item_of_its_clips() {
             length: 960,
         },
     ]);
-    let rpp = convert(history.present(), RATE, 48_000, Layer::Mix);
+    let rpp = convert(history.present(), RATE, 48_000, Layer::Mix, no_assets);
     let tracks: Vec<&str> = rpp.split("<TRACK").skip(1).collect();
     assert_eq!(tracks.len(), 2);
     assert_eq!(tracks[0].matches("<ITEM").count(), 0);
@@ -175,7 +180,7 @@ fn a_muted_solo_has_no_notes() {
             muted: true,
         },
     ]);
-    let rpp = convert(history.present(), RATE, 48_000, Layer::Mix);
+    let rpp = convert(history.present(), RATE, 48_000, Layer::Mix, no_assets);
     assert!(lines(&rpp).contains(&"MUTESOLO 1 1 0"), "{rpp}");
     assert!(!rpp.contains("<ITEM"), "{rpp}");
 }
@@ -226,7 +231,7 @@ fn every_scenario_loads() {
 fn an_empty_project_converts_without_tracks() {
     let empty = Project::default();
     for layer in [Layer::Mix, Layer::Position] {
-        let rpp = convert(&empty, RATE, 48_000, layer);
+        let rpp = convert(&empty, RATE, 48_000, layer, no_assets);
         let lines = lines(&rpp);
         for expected in [
             "<REAPER_PROJECT 0.1 \"7.86\" 0",
@@ -247,9 +252,93 @@ fn an_empty_project_converts_without_tracks() {
         assert_eq!(lines.last().copied(), Some(">"));
     }
 
-    let zero_length = convert(&empty, RATE, 0, Layer::Mix);
+    let zero_length = convert(&empty, RATE, 0, Layer::Mix, no_assets);
     assert!(
         lines(&zero_length).contains(&"RENDER_RANGE 0 0 0 0 0"),
         "{zero_length}"
     );
+}
+
+/// A frozen track with a clip of one note, a track like it that is muted and
+/// soloed, and one whose plugin is not frozen.
+fn frozen() -> History {
+    let hash = "a".repeat(64);
+    let mut lines = Vec::new();
+    for track in 0..3 {
+        lines.extend([
+            "add-track".to_string(),
+            format!("set-plugin {track} clap synth"),
+            format!("add-clip {track} 0 960"),
+            format!("add-note {track} 0 960 60 100"),
+        ]);
+    }
+    lines.extend([
+        format!("freeze-track 0 {hash} 66150 44100 2"),
+        format!("freeze-track 1 {hash} 66150 44100 2"),
+        "set-track-volume 0 500".into(),
+        "set-track-pan 0 150".into(),
+        "mute-track 1".into(),
+        "solo-track 1".into(),
+    ]);
+    let mut history = History::default();
+    for line in lines {
+        let edit: Edit = line.parse().expect("an edit");
+        history.edit(edit).expect("the edit is accepted");
+    }
+    history
+}
+
+/// A frozen track plays its file from the start and nothing else, with the
+/// gains of its track. The other two tracks have no item. None of them has an
+/// instrument or notes.
+#[test]
+fn a_frozen_track_plays_its_file_and_an_unfrozen_one_nothing() {
+    let name = |asset: &AssetRef| format!("song.assets/{}.wav", asset.hash);
+    let rpp = convert(frozen().present(), RATE, 96_000, Layer::Mix, name);
+    let lines = lines(&rpp);
+    let start = lines
+        .iter()
+        .position(|line| *line == "<TRACK")
+        .expect("a track");
+    let file = format!("FILE \"song.assets/{}.wav\"", "a".repeat(64));
+    assert_eq!(
+        lines[start..],
+        [
+            "<TRACK",
+            "VOLPAN 0.5 0.5 -1 -1 1",
+            "MUTESOLO 0 0 0",
+            "<ITEM",
+            "POSITION 0",
+            "LENGTH 1.5",
+            "LOOP 0",
+            "FADEIN 1 0 0 1 0 0 0",
+            "FADEOUT 1 0 0 1 0 0 0",
+            "VOLPAN 1 0 1 -1",
+            "SOFFS 0",
+            "PLAYRATE 1 1 0 -1 0 0.0025",
+            "CHANMODE 0",
+            "<SOURCE WAVE",
+            &file,
+            ">",
+            ">",
+            ">",
+            "<TRACK",
+            "VOLPAN 1 0 -1 -1 1",
+            "MUTESOLO 1 1 0",
+            ">",
+            "<TRACK",
+            "VOLPAN 1 0 -1 -1 1",
+            "MUTESOLO 0 0 0",
+            ">",
+            ">",
+        ]
+    );
+}
+
+/// The position layer has only impulses, and these tracks have none.
+#[test]
+fn the_position_layer_has_nothing_for_a_track_with_a_plugin() {
+    let rpp = convert(frozen().present(), RATE, 96_000, Layer::Position, no_assets);
+    assert!(!rpp.contains("<ITEM"), "{rpp}");
+    assert!(!rpp.contains("<JS"), "{rpp}");
 }

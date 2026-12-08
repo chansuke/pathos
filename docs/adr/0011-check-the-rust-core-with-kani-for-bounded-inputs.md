@@ -37,7 +37,7 @@ itself for every value of its inputs?
 
 Chosen option: "Kani, with harnesses on projects of fixed size", because it
 checks the existing code for every value of its inputs with no change to the
-code beyond the harnesses.
+code beyond the harnesses, except the size of a plugin's identifier below.
 
 Harnesses live in `crates/pathos-core/src/project/verification.rs`, compiled
 only under `cfg(kani)`. Each one builds a well-formed project with a fixed
@@ -57,16 +57,44 @@ The harnesses assume that the track count and the next clip id are below
 `u64::MAX`, since each increment takes one accepted edit. What happens when
 they are reached is not specified by the model yet.
 
+Under `cfg(kani)` a plugin's identifier (ADR 41) has one byte, which can be any
+byte, instead of 128. Kani copies it with each command and plugin, so its size
+adds to the cost of harnesses that do not use it. Kani therefore does not cover
+longer identifiers, the copies of 128 bytes, or the sizes that a command and a
+plugin have in a normal build. What a harness shows still holds for them,
+because `Project::apply` only moves the identifier from the command into the
+plugin: it never reads, compares or indexes its bytes, so no check or
+arithmetic depends on them. That `apply` does not is checked by reading, and a
+change to it needs the full size again. Parsing and showing an identifier have
+no harness; unit tests and the differential tests, which use identifiers of 1
+and 128 characters, check them in the normal build.
+
 Kani runs in its own CI workflow, outside the Nix dev shell: it is not in
 nixpkgs, and `cargo kani setup` installs the nightly it needs with rustup. The
 workflow pins the Kani version; Dependabot does not update it. It checks the
 harnesses one at a time, stops any harness after ten minutes with the unstable
 `--harness-timeout`, and reports the peak memory in use.
 
-The harnesses use MiniSat, chosen by measurement. On `split_clip_of_1` in CI,
+Most harnesses use MiniSat, chosen by measurement. On `split_clip_of_1` in CI,
 CaDiCaL, Kani's default, took 877 s and 16 GB, all the memory of the runner,
 and was killed in an earlier run; Kissat took 194 s and 2.9 GB; MiniSat took
 26 s and 2.3 GB. Z3 failed to run the harness.
+
+The harnesses that add or remove a note use CaDiCaL, as `delete_clip_with_1_note`
+does. Once commands could set plugins, `add_note_to_1_note` ran past its ten
+minutes in CI with MiniSat. Measured locally, two runs each, one at a time:
+
+| Harness | MiniSat | CaDiCaL | Peak memory with CaDiCaL |
+|---|---|---|---|
+| `add_note_to_0_notes` | 288 s, 283 s | 125 s, 121 s | 6.4 GB |
+| `add_note_to_1_note` | 306 s, 323 s | 229 s, 221 s | 9.8 GB |
+| `add_note_to_2_notes` | 348 s, 341 s | 214 s, 217 s | 9.8 GB |
+| `remove_note_of_1` | 250 s, 240 s | 120 s, 120 s | 8.4 GB |
+| `remove_note_of_2` | 314 s, 311 s | 110 s, 105 s | 5.7 GB |
+
+Other work on the machine changed the times between runs, so the table shows
+no exact gain. The peak of 9.8 GB leaves little of the 16 GB of a CI runner,
+so the CI report of peak memory must be read when these harnesses change.
 
 ### Consequences
 
@@ -97,7 +125,8 @@ or does not satisfy all of its cover properties.
 
 ### Kani, with harnesses on projects of fixed size
 
-* Good, because it works on unmodified Rust and checks overflow by default.
+* Good, because it works on unmodified Rust, apart from the size of an
+  identifier, and checks overflow by default.
 * Bad, because it is bounded, and its cost depends heavily on the shape of the
   harness.
 

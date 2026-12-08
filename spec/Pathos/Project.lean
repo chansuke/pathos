@@ -38,6 +38,75 @@ def maxPan : Nat := 200
 /-- The pan of a new track. -/
 def centerPan : Nat := 100
 
+/-- The highest id of a plugin's parameter. -/
+def maxParameterId : Nat := 2 ^ 32 - 1
+
+/-- The most frames an asset may have. -/
+def maxFrames : Nat := 2 ^ 32 - 1
+
+/-- The highest sample rate an asset may have. -/
+def maxAssetRate : Nat := 2 ^ 32 - 1
+
+/-! ## Tokens
+
+The model keeps the tokens of a plugin and compares them, and gives them no
+other meaning (ADR 41). -/
+
+/-- Whether `text` is 64 lowercase hex digits. -/
+def isHash (text : String) : Bool :=
+  text.length == 64 && text.toList.all fun c => ('0' ≤ c && c ≤ '9') || ('a' ≤ c && c ≤ 'f')
+
+/-- The hash of an asset (ADR 40) or of a plugin's state (ADR 41). -/
+structure ContentHash where
+  text : String
+  valid : isHash text = true
+  deriving Repr, DecidableEq
+
+/-- Whether `text` is one word of 1 to 128 printable ASCII characters. -/
+def isIdentifier (text : String) : Bool :=
+  text.length > 0 && text.length ≤ 128 && text.toList.all fun c => '!' ≤ c && c ≤ '~'
+
+/-- What a plugin is called in its format. -/
+structure PluginIdentifier where
+  text : String
+  valid : isIdentifier text = true
+  deriving Repr, DecidableEq
+
+inductive PluginFormat where
+  | clap
+  | vst3
+  | au
+  deriving Repr, DecidableEq
+
+/-! ## Project -/
+
+/-- A value that a command gave to a parameter of a plugin. -/
+structure Parameter where
+  id : Nat
+  /-- The bits of the value as a 64-bit float. -/
+  value : UInt64
+  deriving Repr, DecidableEq
+
+/-- A plugin on a track (ADR 41). -/
+structure Plugin where
+  format : PluginFormat
+  identifier : PluginIdentifier
+  /-- The hash of the state, which holds a value of every parameter. -/
+  state : Option ContentHash := none
+  /-- The values set since the state, which apply on top of it. Ordered by
+  id, with one value for each. -/
+  parameters : List Parameter := []
+  deriving Repr, DecidableEq
+
+/-- A reference to an asset, a piece of audio (ADR 40). -/
+structure AssetRef where
+  hash : ContentHash
+  frames : Nat
+  /-- In samples per second. -/
+  rate : Nat
+  channels : Nat
+  deriving Repr, DecidableEq
+
 /-- A track's volume is its gain in thousandths (ADR 20). A muted track is not
 heard, and when any track is soloed, only soloed tracks are (ADR 21). -/
 structure Track where
@@ -45,6 +114,9 @@ structure Track where
   muted : Bool := false
   solo : Bool := false
   pan : Nat := centerPan
+  plugin : Option Plugin := none
+  /-- What the plugin played when the track was frozen (ADR 41). -/
+  freeze : Option AssetRef := none
   deriving Repr, DecidableEq
 
 /-- From `tick` onwards a quarter note lasts `usPerQuarter` microseconds. -/
@@ -126,6 +198,14 @@ inductive Command where
   | setTrackSolo (track : Nat) (solo : Bool)
   | setTrackPan (track : Nat) (pan : Nat)
   | setMasterVolume (volume : Nat)
+  /-- Give a track a plugin, in place of the one it has. -/
+  | setPlugin (track : Nat) (format : PluginFormat) (identifier : PluginIdentifier)
+  | removePlugin (track : Nat)
+  /-- Set the state of a track's plugin, which replaces every parameter. -/
+  | setPluginState (track : Nat) (state : ContentHash)
+  | setPluginParameter (track : Nat) (id : Nat) (value : UInt64)
+  /-- Record the audio that a track's plugin plays. -/
+  | freezeTrack (track : Nat) (asset : AssetRef)
   deriving Repr, DecidableEq
 
 inductive Error where
@@ -145,6 +225,9 @@ inductive Error where
   | unknownNote
   | invalidVolume
   | invalidPan
+  | noPlugin
+  | invalidParameter
+  | invalidAsset
   | nothingToUndo
   | nothingToRedo
   deriving Repr, DecidableEq
@@ -174,11 +257,50 @@ def insertNote (note : Note) : List Note → List Note
     if note.before head then note :: head :: rest
     else head :: insertNote note rest
 
-/-- Apply a command to `p`, where `nextClipId` is the id the next created clip
-receives. Returns the project and the id after the command. A rejected command
-leaves no trace: the caller keeps the project and the id it had. Checks run in
-the order written, which fixes the error reported when several apply. -/
-def step (p : Project) (nextClipId : Nat) : Command → Except Error (Project × Nat)
+/-- Insert a parameter, keeping the list ordered and one value per id. -/
+def insertParameter (parameter : Parameter) : List Parameter → List Parameter
+  | [] => [parameter]
+  | head :: rest =>
+    if parameter.id < head.id then parameter :: head :: rest
+    else if parameter.id == head.id then parameter :: rest
+    else head :: insertParameter parameter rest
+
+/-- Whether the numbers of an asset are in range. -/
+def AssetRef.wellFormed (a : AssetRef) : Bool :=
+  a.frames > 0 && a.frames ≤ maxFrames && a.rate > 0 && a.rate ≤ maxAssetRate
+    && (a.channels == 1 || a.channels == 2)
+
+/-- The notes of a track, each starting at a tick of the song, ordered by
+start, then pitch. No two notes of a track share both, so the order does not
+depend on the clips that hold them. -/
+def Project.songNotes (p : Project) (track : Nat) : List Note :=
+  let notes := p.clips.filter (·.track == track) |>.flatMap fun clip =>
+    clip.notes.map fun note => { note with start := clip.start + note.start }
+  notes.mergeSort fun a b => !b.before a
+
+/-- Everything that decides what a frozen track would play (ADR 41). -/
+structure Played where
+  tempo : List TempoChange
+  notes : List Note
+  plugin : Option Plugin
+  deriving Repr, DecidableEq
+
+/-- What `track` would play if it were frozen. -/
+def Project.played (p : Project) (track : Nat) : Played :=
+  { tempo := p.tempo
+    notes := p.songNotes track
+    plugin := p.tracks[track]?.bind (·.plugin) }
+
+/-- `after` without the freeze of each track that would play something else
+than in `before`. -/
+def Project.thaw (before after : Project) : Project :=
+  { after with tracks := after.tracks.mapIdx fun track t =>
+      if before.played track = after.played track then t else { t with freeze := none } }
+
+/-- What a command does before `step` removes the freezes that it makes stale.
+Checks run in the order written, which fixes the error reported when several
+apply. -/
+def perform (p : Project) (nextClipId : Nat) : Command → Except Error (Project × Nat)
   | .addTrack => pure ({ p with tracks := p.tracks ++ [{}] }, nextClipId)
   | .addClip track start length => do
     if length == 0 then throw .emptyClip
@@ -252,6 +374,44 @@ def step (p : Project) (nextClipId : Nat) : Command → Except Error (Project ×
   | .setMasterVolume volume => do
     if volume > maxVolume then throw .invalidVolume
     pure ({ p with masterVolume := volume }, nextClipId)
+  | .setPlugin track format identifier => do
+    let some t := p.tracks[track]? | throw .unknownTrack
+    let plugin : Plugin := { format, identifier }
+    -- The freeze goes even when the plugin is the one the track has.
+    let t := { t with plugin := some plugin, freeze := none }
+    pure ({ p with tracks := p.tracks.set track t }, nextClipId)
+  | .removePlugin track => do
+    let some t := p.tracks[track]? | throw .unknownTrack
+    let some _ := t.plugin | throw .noPlugin
+    let t := { t with plugin := none, freeze := none }
+    pure ({ p with tracks := p.tracks.set track t }, nextClipId)
+  | .setPluginState track state => do
+    let some t := p.tracks[track]? | throw .unknownTrack
+    let some plugin := t.plugin | throw .noPlugin
+    let plugin := { plugin with state := some state, parameters := [] }
+    pure ({ p with tracks := p.tracks.set track { t with plugin := some plugin } }, nextClipId)
+  | .setPluginParameter track id value => do
+    let some t := p.tracks[track]? | throw .unknownTrack
+    let some plugin := t.plugin | throw .noPlugin
+    if id > maxParameterId then throw .invalidParameter
+    let plugin := { plugin with parameters := insertParameter ⟨id, value⟩ plugin.parameters }
+    pure ({ p with tracks := p.tracks.set track { t with plugin := some plugin } }, nextClipId)
+  | .freezeTrack track asset => do
+    let some t := p.tracks[track]? | throw .unknownTrack
+    let some _ := t.plugin | throw .noPlugin
+    if !asset.wellFormed then throw .invalidAsset
+    pure ({ p with tracks := p.tracks.set track { t with freeze := some asset } }, nextClipId)
+
+/-- Apply a command to `p`, where `nextClipId` is the id the next created clip
+receives. Returns the project and the id after the command. A rejected command
+leaves no trace: the caller keeps the project and the id it had. An accepted
+one removes the freeze of each track that would now play something else
+(ADR 41). `freezeTrack` changes nothing that a track plays, so it removes no
+freeze. -/
+def step (p : Project) (nextClipId : Nat) (command : Command) :
+    Except Error (Project × Nat) := do
+  let (after, nextClipId) ← perform p nextClipId command
+  pure (p.thaw after, nextClipId)
 
 /-- `ppq` times the microseconds from the first tempo change to `tick`. -/
 def microsTimesPpq : List TempoChange → Tick → Nat
@@ -316,18 +476,49 @@ def tracksWellFormed (p : Project) : Bool :=
   p.tracks.all (fun t => t.volume ≤ maxVolume && t.pan ≤ maxPan)
     && p.masterVolume ≤ maxVolume
 
+/-- The ids of the parameters are in range and strictly ordered. -/
+def Plugin.wellFormed (plugin : Plugin) : Bool :=
+  plugin.parameters.all (·.id ≤ maxParameterId) && ordered plugin.parameters
+where
+  ordered : List Parameter → Bool
+    | [] => true
+    | [_] => true
+    | current :: next :: rest => current.id < next.id && ordered (next :: rest)
+
+/-- Every plugin is well-formed, and every freeze is of a track with a plugin
+and has an asset in range. -/
+def pluginsWellFormed (p : Project) : Bool :=
+  p.tracks.all fun t =>
+    t.plugin.all (·.wellFormed) && t.freeze.all fun asset => t.plugin.isSome && asset.wellFormed
+
 /-- `p` is well-formed when the next created clip receives `nextClipId`. -/
 def Project.wellFormed (p : Project) (nextClipId : Nat) : Bool :=
-  tracksWellFormed p && tempoWellFormed p.tempo && clipsWellFormed p nextClipId
+  pluginsWellFormed p && tracksWellFormed p && tempoWellFormed p.tempo
+    && clipsWellFormed p nextClipId
 
 /-! ## Properties -/
 
 theorem initial_wellFormed : Project.initial.wellFormed 0 = true := by decide
 
+/-- An accepted command is what `perform` accepts, without stale freezes. -/
+theorem step_perform {p q : Project} {n n' : Nat} {c : Command}
+    (ok : step p n c = .ok (q, n')) :
+    ∃ after, perform p n c = .ok (after, n') ∧ q = p.thaw after := by
+  unfold step at ok
+  cases performed : perform p n c with
+  | error e => simp [performed, bind, Except.bind] at ok
+  | ok result =>
+    simp only [performed, bind, Except.bind, pure, Except.pure, Except.ok.injEq,
+      Prod.mk.injEq] at ok
+    obtain ⟨rfl, rfl⟩ := ok
+    exact ⟨result.1, rfl, rfl⟩
+
 /-- A command never lowers the id the next created clip receives. -/
 theorem step_nextClipId_le (p q : Project) (n n' : Nat) (c : Command)
     (ok : step p n c = .ok (q, n')) : n ≤ n' := by
-  cases c <;> simp only [step] at ok <;>
+  replace ok := step_perform ok
+  obtain ⟨after, ok, rfl⟩ := ok
+  cases c <;> simp only [perform] at ok <;>
     repeat' (first
       | split at ok
       | simp_all [bind, Except.bind, pure, Except.pure, throw, throwThe, MonadExceptOf.throw])
@@ -351,12 +542,15 @@ one, so no id issued before the command. -/
 theorem step_new_clip_ids (p q : Project) (n n' : Nat) (c : Command)
     (ok : step p n c = .ok (q, n')) :
     ∀ clip ∈ q.clips, clip.id ∉ p.clips.map (·.id) → n ≤ clip.id ∧ clip.id < n' := by
+  replace ok := step_perform ok
+  obtain ⟨after, ok, rfl⟩ := ok
   intro clip mem fresh
+  replace mem : clip ∈ after.clips := mem
   -- A clip the command kept or replaced has an id the project had.
   have kept : clip ∉ p.clips := fun mem => fresh (List.mem_map_of_mem mem)
   have replaced : ∀ c, clip ∉ p.replaceClip c :=
     fun c mem => fresh (replaceClip_ids p c clip mem)
-  cases c <;> simp only [step] at ok <;>
+  cases c <;> simp only [perform] at ok <;>
     repeat' (first
       | split at ok
       | simp_all [bind, Except.bind, pure, Except.pure, throw, throwThe, MonadExceptOf.throw])
@@ -371,10 +565,13 @@ theorem splitClip_keeps_onsets (p q : Project) (n n' id tick : Nat) (clip : Clip
     ∃ c ∈ q.clips, ∃ m ∈ c.notes,
       c.start + m.start = clip.start + note.start ∧ m.pitch = note.pitch
         ∧ m.velocity = note.velocity := by
+  replace ok := step_perform ok
+  obtain ⟨after, ok, rfl⟩ := ok
+  show ∃ c ∈ after.clips, _
   have inClips : clip ∈ p.clips := List.mem_of_find?_eq_some found
   have sameId : clip.id = id := by
     simpa using List.find?_some found
-  simp only [step, found] at ok
+  simp only [perform, found] at ok
   split at ok
   · simp_all [throw, throwThe, MonadExceptOf.throw, bind, Except.bind]
   · simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at ok

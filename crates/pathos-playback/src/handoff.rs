@@ -95,8 +95,9 @@ impl<T> Publisher<T> {
 
 impl<T> Player<T> {
     /// The snapshot to play this block: the newest published one if the
-    /// retired place is free, otherwise the one played before.
-    pub fn current(&mut self) -> Option<&T> {
+    /// retired place is free, otherwise the one played before. Only the audio
+    /// thread can reach the snapshot it plays, so it may change it.
+    pub fn current(&mut self) -> Option<&mut T> {
         if self.shared.retired.load(Ordering::Acquire).is_null() {
             let new = self.shared.slot.swap(ptr::null_mut(), Ordering::AcqRel);
             if !new.is_null() {
@@ -116,6 +117,6 @@ impl<T> Player<T> {
                 }
             }
         }
-        self.playing.as_deref()
+        self.playing.as_deref_mut()
     }
 }

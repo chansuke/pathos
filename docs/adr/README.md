@@ -35,3 +35,7 @@
 * [35. Connect agents to the running app through a local socket and an MCP server, as proposals the user accepts](0035-connect-agents-to-the-running-app-through-a-local-socket-and-an-mcp-server-as-proposals-the-user-accepts.md)
 * [36. Review through the connected agent with measurements of the render and anchored findings](0036-review-through-the-connected-agent-with-measurements-of-the-render-and-anchored-findings.md)
 * [37. Keep the window at least as large as the top bar and one lane above the piano roll](0037-keep-the-window-at-least-as-large-as-the-top-bar-and-one-lane-above-the-piano-roll.md)
+* [38. Process sound through devices that keep state, with the render from the start as the reference](0038-process-sound-through-devices-that-keep-state-with-the-render-from-the-start-as-the-reference.md)
+* [39. Hand the audio thread a plan and keep the state of each device on it](0039-hand-the-audio-thread-a-plan-and-keep-the-state-of-each-device-on-it.md)
+* [40. Refer to audio by the hash of its samples, in files beside the project](0040-refer-to-audio-by-the-hash-of-its-samples-in-files-beside-the-project.md)
+* [41. Host external plugins in a separate process, outside the verified render, and freeze them to audio](0041-host-external-plugins-in-a-separate-process-outside-the-verified-render-and-freeze-them-to-audio.md)

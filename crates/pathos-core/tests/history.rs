@@ -1062,3 +1062,114 @@ fn commands_check_errors_in_specified_order() {
         Err(EditError::UnknownTrack)
     );
 }
+
+/// Two tracks with a plugin each, a clip with a note from 240 to 480 on the
+/// first, an empty clip on the second, and both tracks frozen.
+fn frozen_history() -> History {
+    let mut history = History::default();
+    let freeze = format!("{} 1 48000 2", "a".repeat(64));
+    for line in [
+        "add-track",
+        "add-track",
+        "set-plugin 0 clap a",
+        "set-plugin 1 au b",
+        "set-plugin-parameter 0 1 5",
+        "add-clip 0 0 960",
+        "add-clip 1 0 960",
+        "add-note 0 240 240 60 100",
+        &format!("freeze-track 0 {freeze}"),
+        &format!("freeze-track 1 {freeze}"),
+    ] {
+        history.edit(line.parse().unwrap()).unwrap();
+    }
+    history
+}
+
+/// Which of the two tracks are frozen.
+fn frozen(history: &History) -> [bool; 2] {
+    [0, 1].map(|track| {
+        let plugin = history.present().plugin(track);
+        plugin.is_some_and(|plugin| plugin.freeze.is_some())
+    })
+}
+
+/// An edit removes the freeze of exactly the tracks whose notes, tempo or
+/// plugin it changes, and undo restores it (ADR 41).
+#[test]
+fn an_edit_removes_the_freeze_of_the_tracks_it_changes() {
+    let state = format!("set-plugin-state 0 {}", "b".repeat(64));
+    let refreeze = format!("freeze-track 0 {} 2 44100 1", "b".repeat(64));
+    for (line, expected) in [
+        ("set-track-volume 0 0", [true, true]),
+        ("set-track-pan 0 0", [true, true]),
+        ("mute-track 0", [true, true]),
+        ("solo-track 0", [true, true]),
+        ("set-master-volume 0", [true, true]),
+        ("add-track", [true, true]),
+        ("add-clip 0 960 960", [true, true]),
+        ("move-clip 1 0 960", [true, true]),
+        ("delete-clip 1", [true, true]),
+        ("split-clip 1 480", [true, true]),
+        ("split-clip 0 240", [true, true]),
+        ("split-clip 0 480", [true, true]),
+        ("move-clip 0 0 0", [true, true]),
+        ("set-tempo 0 500000", [true, true]),
+        ("set-plugin-parameter 0 1 5", [true, true]),
+        (refreeze.as_str(), [true, true]),
+        ("split-clip 0 241", [false, true]),
+        ("split-clip 0 479", [false, true]),
+        ("move-clip 0 0 1", [false, true]),
+        ("move-clip 0 1 960", [false, false]),
+        ("delete-clip 0", [false, true]),
+        ("add-note 1 0 1 60 1", [true, false]),
+        ("remove-note 0 240 60", [false, true]),
+        ("set-tempo 0 400000", [false, false]),
+        ("set-tempo 960 500000", [false, false]),
+        ("set-plugin-parameter 0 1 6", [false, true]),
+        ("set-plugin-parameter 0 0 5", [false, true]),
+        (state.as_str(), [false, true]),
+        ("set-plugin 0 clap a", [false, true]),
+        ("remove-plugin 1", [true, false]),
+    ] {
+        let mut history = frozen_history();
+        history.edit(line.parse().unwrap()).unwrap();
+        assert_eq!(frozen(&history), expected, "{line}");
+        history.edit(Edit::Undo).unwrap();
+        assert_eq!(history.present(), frozen_history().present(), "{line}");
+        assert_eq!(frozen(&history), [true, true], "{line}");
+        history.edit(Edit::Redo).unwrap();
+        assert_eq!(frozen(&history), expected, "{line}");
+    }
+}
+
+/// A state holds a value of every parameter, so it empties those set before
+/// it. Setting the same state again changes nothing unless it empties one, and
+/// a new plugin has neither (ADR 41).
+#[test]
+fn a_state_empties_the_parameters_and_a_new_plugin_starts_without_either() {
+    let mut history = frozen_history();
+    let mut edit = |line: &str| {
+        history.edit(line.parse().unwrap()).unwrap();
+        let project = history.present();
+        let values: Vec<(u32, u64)> = project
+            .parameters(0)
+            .map(|parameter| (parameter.id, parameter.value))
+            .collect();
+        let has_state = project.plugin(0).is_some_and(|p| p.state.is_some());
+        (values, has_state, frozen(&history)[0])
+    };
+    let state = format!("set-plugin-state 0 {}", "b".repeat(64));
+    let freeze = format!("freeze-track 0 {} 1 48000 2", "a".repeat(64));
+    assert_eq!(edit(&state), (vec![], true, false));
+    assert_eq!(edit(&freeze), (vec![], true, true));
+    assert_eq!(edit(&state), (vec![], true, true));
+    assert_eq!(edit("set-plugin-parameter 0 2 9").0, [(2, 9)]);
+    assert_eq!(edit("set-plugin-parameter 0 1 8").0, [(1, 8), (2, 9)]);
+    assert_eq!(edit("set-plugin-parameter 0 2 7").0, [(1, 8), (2, 7)]);
+    assert_eq!(edit(&freeze), (vec![(1, 8), (2, 7)], true, true));
+    assert_eq!(edit(&state), (vec![], true, false));
+    edit("set-plugin-parameter 0 1 8");
+    assert_eq!(edit("set-plugin 0 clap a"), (vec![], false, false));
+    edit("set-plugin-parameter 0 1 8");
+    assert_eq!(edit("remove-plugin 0"), (vec![], false, false));
+}

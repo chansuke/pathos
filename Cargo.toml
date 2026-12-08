@@ -11,13 +11,16 @@ publish = false
 [dependencies]
 gpui = "0.2.2"
 pathos-agent = { path = "crates/pathos-agent", version = "0.1.0" }
+pathos-assets = { path = "crates/pathos-assets", version = "0.1.0" }
 pathos-core = { path = "crates/pathos-core", version = "0.1.0" }
+pathos-folder = { path = "crates/pathos-folder", version = "0.1.0" }
 pathos-playback = { path = "crates/pathos-playback", version = "0.1.0" }
 pathos-render = { path = "crates/pathos-render", version = "0.1.0" }
 
 [dev-dependencies]
 # tests/architecture.rs reads the modules of the app and the crate graph.
 proc-macro2 = { version = "1", features = ["span-locations"] }
+proptest = "1"
 serde_json = "1"
 syn = { version = "2", features = ["full", "visit"] }
 
@@ -27,11 +30,17 @@ workspace = true
 [workspace]
 members = [
     "crates/pathos-agent",
+    "crates/pathos-assets",
     "crates/pathos-core",
+    "crates/pathos-dsp",
+    "crates/pathos-folder",
     "crates/pathos-measure",
     "crates/pathos-playback",
+    "crates/pathos-plugin-host",
+    "crates/pathos-plugin-ipc",
     "crates/pathos-reaper",
     "crates/pathos-render",
+    "crates/pathos-test-plugin",
 ]
 
 [workspace.package]
@@ -40,6 +49,17 @@ edition = "2024"
 rust-version = "1.99"
 license = "MIT"
 repository = "https://github.com/chansuke/pathos"
+
+# The resampler computes its weights when it starts, which takes most of the
+# time of its tests without optimization.
+[profile.dev.package.pathos-dsp]
+opt-level = 2
+
+# On a broken FLAC file, the decoder can overflow in several places. A release
+# build wraps there, and with this a debug build wraps too. The import relies
+# on the MD5 hash in the file to refuse a wrong result (ADR 40).
+[profile.dev.package.symphonia-bundle-flac]
+overflow-checks = false
 
 # Each crate takes these with `[lints] workspace = true`. clippy.toml lists the
 # methods that are banned and what to call instead.

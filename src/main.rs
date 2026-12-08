@@ -70,7 +70,7 @@ impl Pathos {
     }
 
     /// Stops playback, rewinds to the start and publishes the open project.
-    fn reset_transport_and_publish(&self) {
+    fn reset_transport_and_publish(&mut self) {
         if let Ok(output) = &self.output {
             output.transport().stop();
             output.transport().seek(0);
@@ -214,10 +214,14 @@ impl Pathos {
         .detach();
     }
 
-    /// Hands the project as it should sound now to the audio thread (ADR 18).
-    fn publish(&self) {
+    /// Hands the project as it should sound now to the audio thread (ADR 18),
+    /// or stops playback when it cannot be played.
+    fn publish(&mut self) {
         if let Ok(output) = &self.output {
-            output.publish(self.controller.score(output.sample_rate()));
+            match self.controller.snapshot(output.sample_rate()) {
+                Some(snapshot) => output.publish(snapshot),
+                None => output.transport().stop(),
+            }
         }
     }
 
@@ -236,6 +240,14 @@ impl Pathos {
     }
 
     fn play_or_stop(&mut self, cx: &mut Context<Self>) {
+        // What the snapshot lacked may be there by now.
+        if !self.controller.playable() {
+            self.publish();
+        }
+        if !self.controller.playable() {
+            cx.notify();
+            return;
+        }
         if let Ok(output) = &self.output {
             let transport = output.transport();
             if transport.is_playing() {
@@ -872,8 +884,11 @@ fn track_color(track: u64, alpha: u8) -> Rgba {
 }
 
 /// The track headers, the lanes and a line on every beat, stronger on a bar.
+/// A track that would be heard but is silent, since its plugin is not frozen,
+/// says so beside its name (ADR 41).
 fn lanes(editor: &Editor, width: f32) -> Vec<Div> {
     let project = editor.history().present();
+    let unfrozen = pathos_render::unfrozen_tracks(project);
     let mut elements = Vec::new();
     for track in 0..project.track_count() {
         let top = layout::lane_top(track);
@@ -902,8 +917,16 @@ fn lanes(editor: &Editor, width: f32) -> Vec<Div> {
             at(layout::name_rect(track))
                 .flex()
                 .items_center()
+                .justify_between()
                 .text_sm()
-                .child(format!("Track {}", track + 1)),
+                .child(format!("Track {}", track + 1))
+                .children(unfrozen.contains(&track).then(|| {
+                    div()
+                        .flex_none()
+                        .text_size(px(10.0))
+                        .text_color(rgb(MUTED))
+                        .child("NOT FROZEN")
+                })),
         );
         let button = |rect, label: &'static str, on: bool, color: u32| {
             let button = at(rect)

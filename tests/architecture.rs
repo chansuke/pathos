@@ -10,22 +10,54 @@ use syn::visit::Visit;
 
 /// The workspace crates each crate may depend on, outside its
 /// dev-dependencies. pathos-core comes first and depends on nothing, so the
-/// Lean model is its whole specification (ADR 3).
+/// Lean model is its whole specification (ADR 3). pathos-dsp knows nothing of
+/// the project (ADR 38), and neither does pathos-assets (ADR 40).
+/// pathos-folder is where the hashes of the project and the files of
+/// pathos-assets meet, so the core and the render read no files.
 const CRATES: &[(&str, &[&str])] = &[
     ("pathos-core", &[]),
-    ("pathos-render", &["pathos-core"]),
+    ("pathos-dsp", &[]),
+    ("pathos-assets", &[]),
+    ("pathos-render", &["pathos-core", "pathos-dsp"]),
+    (
+        "pathos-folder",
+        &["pathos-assets", "pathos-core", "pathos-render"],
+    ),
     ("pathos-measure", &["pathos-core", "pathos-render"]),
     ("pathos-playback", &["pathos-core", "pathos-render"]),
+    ("pathos-plugin-ipc", &[]),
+    ("pathos-plugin-host", &["pathos-plugin-ipc"]),
+    // Only the tests of pathos-plugin-host use it, so it is never shipped.
+    ("pathos-test-plugin", &[]),
     ("pathos-reaper", &["pathos-core", "pathos-render"]),
-    ("pathos-agent", &["pathos-core", "pathos-measure"]),
+    // Only `pathos-mcp` uses the folder, and passes what it reads in. The
+    // window passes its check in.
+    (
+        "pathos-agent",
+        &["pathos-core", "pathos-folder", "pathos-measure"],
+    ),
     (
         "pathos",
         &[
             "pathos-agent",
+            "pathos-assets",
             "pathos-core",
+            "pathos-folder",
             "pathos-playback",
             "pathos-render",
         ],
+    ),
+];
+
+/// The crates that may depend on each crate that binds a plugin format, also
+/// in their tests. Only pathos-plugin-host loads plugins, in a process of its
+/// own (ADR 41), and only the test plugin is one.
+const PLUGIN_FORMATS: &[(&str, &[&str])] = &[
+    ("clack-host", &["pathos-plugin-host"]),
+    ("clack-plugin", &["pathos-test-plugin"]),
+    (
+        "clack-extensions",
+        &["pathos-plugin-host", "pathos-test-plugin"],
     ),
 ];
 
@@ -79,10 +111,17 @@ fn crates_depend_only_on_the_crates_below_them() {
             continue;
         };
         for dependency in package["dependencies"].as_array().into_iter().flatten() {
+            let to = dependency["name"].as_str().unwrap_or_default();
+            let users = PLUGIN_FORMATS.iter().find(|(format, _)| *format == to);
+            if users.is_some_and(|(_, users)| !users.contains(&name)) {
+                problems.push(format!(
+                    "{name} depends on {to}, which binds a plugin format. Only pathos-plugin-host loads plugins (ADR 41): \
+                     put the code there, and reach it through pathos-plugin-ipc"
+                ));
+            }
             if dependency["kind"].as_str() == Some("dev") {
                 continue;
             }
-            let to = dependency["name"].as_str().unwrap_or_default();
             if name == "pathos-core" {
                 problems.push(format!(
                     "pathos-core depends on {to}. pathos-core stays dependency-free so that the Lean model is its whole \

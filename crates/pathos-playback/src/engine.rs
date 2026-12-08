@@ -1,5 +1,6 @@
 //! What the audio thread does each block, apart from the device: take the
-//! newest score, follow the transport and render the frames (ADR 18).
+//! newest snapshot, follow the transport and render the frames (ADR 18,
+//! ADR 39).
 
 #[cfg(loom)]
 use loom::sync::{
@@ -12,9 +13,10 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 
-use pathos_render::{Frame, Score};
+use pathos_render::{Frame, Score, Track, TrackState};
 
 use crate::handoff::Player;
+use crate::state::{StateCell, States};
 
 /// The most frames rendered at once. A longer block is rendered in parts, so
 /// the buffer is allocated once, before playback starts.
@@ -116,16 +118,81 @@ impl Transport {
     }
 }
 
+/// What the UI thread hands to the audio thread: a score, and for each of its
+/// tracks a state that it shares with the other snapshots that contain the
+/// track (ADR 39).
+///
+/// The scores share the audio of frozen tracks too (ADR 41). The audio thread
+/// only reads it through the snapshot it plays, and never clones or drops a
+/// reference to it. The UI thread frees every snapshot (ADR 18), and with the
+/// last one that refers to some audio, the audio.
+pub struct Snapshot {
+    score: Score,
+    tracks: Vec<SharedState>,
+}
+
+struct SharedState {
+    // Not a loom `Arc`, as in `States`: the audio thread only reads through it.
+    state: std::sync::Arc<StateCell<TrackState>>,
+    /// Whether the notes that sounded when the snapshot was first played were
+    /// checked against its score.
+    checked: bool,
+}
+
+impl Snapshot {
+    /// A snapshot that plays `score` on with the states of the last snapshots
+    /// made with the same `states`. These must all be of one sample rate, and
+    /// be published to one [`Engine`] in the order in which they are made.
+    pub fn new(score: Score, states: &mut States<TrackState>) -> Self {
+        let tracks = states
+            .of(score.tracks(), Track::new_state)
+            .into_iter()
+            .map(|state| SharedState {
+                state,
+                checked: false,
+            })
+            .collect();
+        Self { score, tracks }
+    }
+
+    /// Resets the state of every track.
+    fn reset(&self) {
+        for (track, shared) in self.score.tracks().iter().zip(&self.tracks) {
+            if let Some(mut state) = shared.state.take() {
+                track.reset(&mut state);
+            }
+        }
+    }
+
+    /// Writes the frames of the song from `start` on to `out`, as
+    /// [`Score::render`] does. A track whose state is taken is silent. Before
+    /// this snapshot first plays a track, it releases the notes that sound
+    /// and that its score does not have. Those that its score added before
+    /// `start` do not sound, as after a seek.
+    fn render_song(&mut self, start: u64, out: &mut [Frame]) {
+        out.fill([0.0; 2]);
+        for (track, shared) in self.score.tracks().iter().zip(&mut self.tracks) {
+            if let Some(mut state) = shared.state.take() {
+                if !shared.checked {
+                    track.release_missing(&mut state);
+                    shared.checked = true;
+                }
+                track.add(&mut state, start, out);
+            }
+        }
+    }
+}
+
 /// The audio thread's state.
 pub struct Engine {
-    player: Player<Score>,
+    player: Player<Snapshot>,
     transport: Arc<Transport>,
     position: u64,
     frames: Box<[Frame]>,
 }
 
 impl Engine {
-    pub fn new(player: Player<Score>, transport: Arc<Transport>) -> Self {
+    pub fn new(player: Player<Snapshot>, transport: Arc<Transport>) -> Self {
         Self {
             player,
             transport,
@@ -135,21 +202,28 @@ impl Engine {
     }
 
     /// Fills `out`, whose frames each have `channels` samples, with the next
-    /// frames of the newest score: the left and the right channel in the
+    /// frames of the newest snapshot: the left and the right channel in the
     /// first two, silence in any further one, and the mean of both on a
-    /// device with one channel (ADR 21). When the playhead reaches the end of
-    /// the score's loop, it continues from the loop's start within the same
-    /// block (ADR 22). It fills `out` with silence without advancing the
-    /// playhead while stopped, before a score is published, or when `channels`
-    /// is zero. It does not wait, allocate or free.
+    /// device with one channel (ADR 21). A note that sounds goes on with a new
+    /// snapshot that has it on the same frames, and is released with any
+    /// other (ADR 39). A seek resets every device. When the playhead reaches
+    /// the end of the score's loop, it continues from the loop's start within
+    /// the same block: the notes that sound are released, and their tails ring
+    /// on (ADR 22, ADR 38). It fills `out` with silence without advancing the
+    /// playhead while stopped, before a snapshot is published, or when
+    /// `channels` is zero. It does not wait, allocate or free.
     pub fn fill(&mut self, out: &mut [f32], channels: usize) {
         let (playing, seek) = self.transport.begin_block();
+        let snapshot = self.player.current();
         if let Some(frame) = seek {
             self.position = frame;
+            if let Some(snapshot) = &snapshot {
+                snapshot.reset();
+            }
         }
-        match self.player.current() {
-            Some(score) if playing && channels > 0 => {
-                let looped = score.looped_frames();
+        match snapshot {
+            Some(snapshot) if playing && channels > 0 => {
+                let looped = snapshot.score.looped_frames();
                 let mut out = out;
                 while out.len() >= channels {
                     let mut count = (out.len() / channels).min(CHUNK);
@@ -163,9 +237,9 @@ impl Engine {
                     out = rest;
                     let frames = &mut self.frames[..count];
                     // The meter shows the song, not the metronome (ADR 25).
-                    score.render_song(self.position, frames);
+                    snapshot.render_song(self.position, frames);
                     self.transport.meter(frames);
-                    score.add_clicks(self.position, frames);
+                    snapshot.score.add_clicks(self.position, frames);
                     for (out, &[left, right]) in block.chunks_mut(channels).zip(frames.iter()) {
                         match out {
                             [mono] => *mono = (left + right) * 0.5,
