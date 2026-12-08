@@ -142,6 +142,15 @@ impl Jobs {
         }
     }
 
+    /// Jobs as [`new`](Self::new) gives them, whose session has found
+    /// `catalog` already.
+    pub fn with_catalog(search: Result<PluginSearch, String>, catalog: Catalog) -> Self {
+        Self {
+            catalog: Some(Arc::new(catalog)),
+            ..Self::new(search)
+        }
+    }
+
     /// What the last scan of this session has found.
     pub fn catalog(&self) -> Option<&Catalog> {
         self.catalog.as_deref()
