@@ -248,8 +248,14 @@ fn only_the_faulty_run_ends(name: &str, fault: f64, reason: &str) {
 }
 
 /// Waits until the thread of a run has ended.
+/// The run's thread has ended: it says nothing more and drops its end of
+/// the news. A run that only stays quiet has not ended.
 fn ended(news: &Receiver<LiveNews>) {
-    assert!(news.recv_timeout(LIMIT).is_err(), "the run says more");
+    match news.recv_timeout(LIMIT) {
+        Err(mpsc::RecvTimeoutError::Disconnected) => {}
+        Err(mpsc::RecvTimeoutError::Timeout) => panic!("the run did not end"),
+        Ok(more) => panic!("the run says more: {}", describe(&more.said)),
+    }
 }
 
 fn note_on() -> Event {
