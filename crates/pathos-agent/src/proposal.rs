@@ -311,6 +311,40 @@ mod tests {
     }
 
     #[test]
+    fn a_proposal_may_set_and_freeze_a_plugin() {
+        let mut document = document(&["add-track"]);
+        let mut proposals = Proposals::default();
+        let freeze = format!("freeze-track 0 {} 1 48000 2", "a".repeat(64));
+        let commands = ["set-plugin 0 clap synth", freeze.as_str()];
+        let refused = proposals
+            .propose(&document, String::new(), &lines(&[&freeze]))
+            .unwrap_err();
+        assert!(matches!(
+            refused,
+            ProposalError::Rejected {
+                index: 1,
+                error: EditError::NoPlugin,
+                ..
+            }
+        ));
+        proposals
+            .propose(&document, "a synth".into(), &lines(&commands))
+            .unwrap();
+        assert_eq!(
+            proposals.shown(&document).unwrap().changes,
+            [
+                "add plugin clap synth to Track 1",
+                "freeze Track 1 to aaaaaaaa, 1 frames at 48000 Hz, stereo",
+            ]
+        );
+        proposals.apply(&mut document).unwrap();
+        assert_eq!(
+            document.save(),
+            format!("add-track\n{}\n{freeze}\n", commands[0])
+        );
+    }
+
+    #[test]
     fn a_proposal_is_refused_at_its_first_rejected_command() {
         let document = document(&["add-track"]);
         let mut proposals = Proposals::default();

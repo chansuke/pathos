@@ -60,11 +60,11 @@ MiniSat, with three or four harnesses running side by side:
   moves the notes after it anyway, and with a binary search
   `remove_note_of_1` took 451 s locally and ran past ten minutes in CI; with a
   linear search it took 149 s.
-* The Kani workflow runs each note and split harness in its own job, listed by
-  `cargo kani list`, so that the note harnesses, which take minutes each,
-  run side by side and each has a runner's memory to itself. The other
-  harnesses run one at a time in four batch jobs. A job named `verify`
-  passes when every harness has passed.
+* The Kani workflow lists the harnesses with `cargo kani list` and splits them
+  by name. Each harness whose name has `note`, `split_clip`, `plugin` or
+  `freeze` runs in its own job, so that these run side by side and each has a
+  runner's memory to itself. The others run one at a time in four batch jobs.
+  A job named `verify` passes when every harness has passed.
 
 This amends ADR 11: Kani checks a split only on clips without notes.
 
@@ -72,8 +72,8 @@ This amends ADR 11: Kani checks a split only on clips without notes.
 
 * Good, because the harnesses that do not touch notes take as long as before,
   from 4 s to 52 s.
-* Good, because a new harness gets its own job without a change to the
-  workflow.
+* Good, because a new harness runs without a change to the workflow: in its
+  own job if its name has one of those words, and otherwise with the others.
 * Bad, because overflow and panics in the note handling of a split are not
   checked for every input, only on generated and hand-written ones.
 * Bad, because the Rust core and the model store notes differently, so the
