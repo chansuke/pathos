@@ -333,7 +333,9 @@ mod tests {
         // The metronome clicks on frame 0, so a snapshot with it sounds there.
         for metronome in [true, false, true] {
             let project = pathos_core::Project::default();
-            let mut score = pathos_render::Score::new(&project, output.sample_rate());
+            let assets = pathos_render::Assets::new();
+            let mut score =
+                pathos_render::Score::new(&project, output.sample_rate(), &assets).unwrap();
             if metronome {
                 score = score.with_metronome();
             }

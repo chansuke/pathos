@@ -37,6 +37,19 @@ impl AssetId {
         encode(rate, channels, samples, |bytes| hash.update(bytes));
         Self(hash.finalize().into())
     }
+
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    pub fn to_bytes(self) -> [u8; 32] {
+        self.0
+    }
+}
+
+/// Writes `bytes` as lowercase hexadecimal digits, two for each byte.
+pub(crate) fn write_hex(bytes: &[u8], f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    bytes.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
 }
 
 /// Passes the encoding of the audio to `out`, piece by piece.
@@ -63,7 +76,7 @@ pub(crate) fn sample_bytes(samples: &[f32]) -> impl Iterator<Item = Vec<u8>> {
 
 impl fmt::Display for AssetId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+        write_hex(&self.0, f)
     }
 }
 

@@ -160,6 +160,13 @@ own window becomes one command when it ends, so that it is one step of undo.
 The model treats the identifier, the hash and the values as tokens: it
 specifies that they are kept, undone and saved, not what they sound like.
 
+A state has at most 64 MiB, the largest body of a message of the plugin host,
+and can be empty. Its hash is the SHA-256 of these bytes: `pathos-state-v1` in
+ASCII and a zero byte, the number of bytes of the state as a little-endian
+64-bit number, and the bytes of the state. The file holds the bytes as they
+are and is named by the hash, with the extension `state`, in the folder of
+the assets. States are written, checked and copied as ADR 40 says for assets.
+
 An identifier is one word of 1 to 128 printable ASCII characters, a hash is 64
 lowercase hex digits, and a value is the bits of a 64-bit float as a decimal
 number. A line with another word in their place does not parse. A parameter
@@ -184,6 +191,37 @@ a pan, a mute, a solo or an empty clip therefore keeps it. Undo and redo
 restore a freeze with the rest of the project. Playback uses the frozen audio where a track is frozen and the
 plugin otherwise.
 
+In the render, in playback and in the comparison with REAPER (ADR 33), a
+frozen track plays its audio from the start of the song: after the conversion
+to the rate of the render, frame n of the audio is frame n of the song, and
+after its end the track is silent. Mono plays on both channels. The volume,
+the pan, the master volume, the mute and the solo apply as to other tracks,
+also while it plays, and the track keeps its place in the sum. A sample
+follows from its position alone, so a seek, a loop and an edit play the right
+frames at once, without a state. Nothing fades frozen audio: it can click when
+playback starts in its middle, at the ends of a loop, and when an edit, a mute
+or a solo starts or stops it.
+
+A track with a plugin plays no notes on the built-in instrument, frozen or
+not. A note that sounds when its track gets a plugin is one that the new plan
+lacks (ADR 39): it is released and fades out over 5 ms, with the frozen audio
+added to it if the track is frozen at once. When the plugin is removed, the
+frozen audio stops at once, and a note that started before is heard from its
+next start. A freeze, or a change that removes one, starts or stops the frozen
+audio at once and does not change the notes, since a track with a plugin has
+none that sound. An undo and a redo do the same. Other tracks do not change by
+a bit.
+
+The render and the plan report the tracks that are silent because their
+plugin is not frozen. A track that is muted, or not soloed while another is,
+is silent anyway and is not reported. A track without notes is reported, since
+a plugin can sound without them and pathos cannot know whether it does. The
+measurements (ADR 36) have the same list for the master. As each track is
+measured alone and unmuted, they also say for every track whether its plugin
+is not frozen. A song lasts at least as long as its frozen audio, so that they
+include what rings on after the last clip. A track header in the window shows
+`NOT FROZEN` on a reported track.
+
 ### Consequences
 
 * Good, because a plugin that crashes costs the sound of its track, not the
@@ -197,6 +235,7 @@ plugin otherwise.
   may add a block of latency.
 * Bad, because an agent can measure a plugin track only after it is frozen,
   and freezing a long track takes as long as rendering it.
+* Bad, because frozen audio that is cut can click.
 * Bad, because three formats are three hosts to write and keep working.
 * Bad, because a project with a plugin that is not frozen sounds different,
   or not at all, on a machine without that plugin.
@@ -209,6 +248,16 @@ plugin otherwise.
   to play on, with silence on the plugin's track.
 * A test renders a project with a frozen plugin track without the plugin and
   expects the stored hash.
+* A property test compares frozen tracks, next to others and cut into blocks
+  of any size, with a formula, bit for bit. The property test of ADR 39 plays
+  edits that set, freeze and remove plugins.
+* Tests expect the list of silent tracks for each combination of a plugin, a
+  freeze, a mute, a solo and notes.
+* A test compares the hashes of known states with stored ones.
+* REAPER renders scenarios with frozen tracks in mono and stereo, at the rate
+  of their audio, within the limits of ADR 33.
+* `tests/no_allocation.rs` covers edits that add, change and remove frozen
+  tracks during playback.
 * `tests/architecture.rs` and `deny.toml` allow the crates that bind plugin
   formats only as dependencies of `pathos-plugin-host` and of the plugin that
   its tests load, which is never shipped.

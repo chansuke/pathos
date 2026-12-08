@@ -15,9 +15,11 @@ mod plugin;
 mod project;
 mod schedule;
 
-pub use file::{Document, LoadError, UnrecognizedEdit};
+pub use file::{Document, LoadError, ProjectFile, UnrecognizedEdit};
 pub use history::{Edit, History};
-pub use plugin::{AssetRef, ContentHash, Parameter, Plugin, PluginFormat, PluginIdentifier};
+pub use plugin::{
+    AssetRef, ContentHash, Parameter, Plugin, PluginFormat, PluginIdentifier, Reference,
+};
 pub use project::{
     CENTER_PAN, Clip, Command, EditError, MAX_PAN, MAX_PITCH, MAX_TICK, MAX_US_PER_QUARTER,
     MAX_VELOCITY, MAX_VOLUME, Note, PPQ, Project, TempoChange, Tick, Track, UNITY_VOLUME,

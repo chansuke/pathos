@@ -1,7 +1,8 @@
 //! The properties ADR 15 asks of the render: silence where no note sounds, an
 //! onset at the scheduled sample, and the same output on every run and
 //! platform; the track volume and mute of ADR 20; the stereo pan of ADR 21;
-//! and the reference render, the seek and the loop of ADR 38.
+//! the reference render, the seek and the loop of ADR 38; and the frozen
+//! tracks of ADR 41.
 
 #![expect(
     clippy::unwrap_used,
@@ -9,9 +10,16 @@
 )]
 
 use std::num::NonZeroU32;
+use std::sync::Arc;
 
-use pathos_core::{Command, Edit, Event, History, MAX_TICK, PPQ, Project};
-use pathos_render::{FREQUENCIES, Frame, Score, State, render};
+use pathos_core::{
+    AssetRef, Command, ContentHash, Edit, Event, History, MAX_TICK, PPQ, PluginFormat,
+    PluginIdentifier, Project,
+};
+use pathos_render::{
+    Assets, Audio, AudioCache, AudioError, AudioProblem, FREQUENCIES, Frame, Samples, Score, State,
+    find, unfrozen_tracks,
+};
 use proptest::prelude::*;
 
 /// At 120 BPM, 960 ticks last half a second.
@@ -51,6 +59,17 @@ fn project(notes: &[NoteSpec]) -> Project {
         }));
     }
     history.present().clone()
+}
+
+/// The score of a project without assets.
+fn new_score(project: &Project, rate: NonZeroU32) -> Score {
+    Score::new(project, rate, &Assets::new()).unwrap()
+}
+
+/// The frames of a project without assets.
+fn render(project: &Project, rate: NonZeroU32, frames: usize) -> Vec<Frame> {
+    let render = pathos_render::render(project, rate, frames, &Assets::new());
+    render.unwrap().frames
 }
 
 /// The render of a project whose tracks are all centered, as one channel: both
@@ -162,7 +181,7 @@ proptest! {
         let project = project(&notes);
         let frames = 4 * rate.get() as usize;
         let whole = render(&project, rate, frames);
-        let score = Score::new(&project, rate);
+        let score = new_score(&project, rate);
         let mut state = score.new_state();
         let mut joined = Vec::new();
         let mut block = Vec::new();
@@ -395,7 +414,7 @@ fn a_loop_follows_the_tempo() {
     // From the second beat to the third: at 120 BPM from half a second to a
     // second, at 60 BPM from one second to two.
     assert_eq!(
-        Score::new(&fast, rate)
+        new_score(&fast, rate)
             .looped(SECOND / 2..SECOND)
             .looped_frames(),
         Some(24_000..48_000)
@@ -408,7 +427,7 @@ fn a_loop_follows_the_tempo() {
         },
     );
     assert_eq!(
-        Score::new(&slow, rate)
+        new_score(&slow, rate)
             .looped(SECOND / 2..SECOND)
             .looped_frames(),
         Some(48_000..96_000)
@@ -454,7 +473,7 @@ fn assert_clicks(frames: &[Frame], beats: &[usize]) {
 #[test]
 fn the_metronome_clicks_on_each_beat() {
     let rate = NonZeroU32::new(48_000).unwrap();
-    let score = Score::new(&project(&[]), rate).with_metronome();
+    let score = new_score(&project(&[]), rate).with_metronome();
     // At 120 BPM a beat is 24 000 frames.
     assert_clicks(
         &play(&score, 0, 100_000),
@@ -473,7 +492,7 @@ fn the_metronome_follows_the_tempo() {
             us_per_quarter: 1_000_000,
         },
     );
-    let score = Score::new(&project, rate).with_metronome();
+    let score = new_score(&project, rate).with_metronome();
     // 60 BPM from the third beat: a beat is then 48 000 frames.
     assert_clicks(
         &play(&score, 0, 150_000),
@@ -486,7 +505,7 @@ fn the_metronome_follows_the_tempo() {
 #[test]
 fn the_metronome_marks_the_first_beat_of_a_bar() {
     let rate = NonZeroU32::new(48_000).unwrap();
-    let score = Score::new(&project(&[]), rate).with_metronome();
+    let score = new_score(&project(&[]), rate).with_metronome();
     let click = |beat: u64| fnv1a(&play(&score, beat * 24_000, CLICK).concat());
     assert_eq!(click(0), click(4));
     assert_eq!(click(1), click(2));
@@ -506,8 +525,8 @@ fn the_metronome_adds_to_the_notes_in_any_block() {
         pitch: 60,
         velocity: 100,
     }]);
-    let score = Score::new(&notes, rate).with_metronome();
-    let clicks = play(&Score::new(&project(&[]), rate).with_metronome(), 0, 60_000);
+    let score = new_score(&notes, rate).with_metronome();
+    let clicks = play(&new_score(&project(&[]), rate).with_metronome(), 0, 60_000);
     let sum: Vec<Frame> = render(&notes, rate, 60_000)
         .iter()
         .zip(&clicks)
@@ -543,7 +562,7 @@ fn the_metronome_adds_to_the_notes_in_any_block() {
 fn the_metronome_ends_at_the_last_tick() {
     let rate = NonZeroU32::new(48_000).unwrap();
     let project = project(&[]);
-    let score = Score::new(&project, rate).with_metronome();
+    let score = new_score(&project, rate).with_metronome();
     let last = project.tempo_map().sample_of(48_000, MAX_TICK / PPQ * PPQ) as u64;
     let frames = play(&score, last - 24_000, 60_000);
     let sounding = sounding(&frames);
@@ -566,10 +585,10 @@ fn the_metronome_clicks_one_beat_at_a_time() {
             us_per_quarter: 1,
         },
     );
-    let score = Score::new(&project, rate).with_metronome();
+    let score = new_score(&project, rate).with_metronome();
     let frames = play(&score, 0, 4096);
     let single = play(
-        &Score::new(&self::project(&[]), rate).with_metronome(),
+        &new_score(&self::project(&[]), rate).with_metronome(),
         0,
         CLICK,
     );
@@ -590,7 +609,7 @@ fn the_metronome_clicks_one_beat_at_a_time() {
 #[test]
 fn the_metronome_clicks_at_its_pitches() {
     let rate = NonZeroU32::new(48_000).unwrap();
-    let score = Score::new(&project(&[]), rate).with_metronome();
+    let score = new_score(&project(&[]), rate).with_metronome();
     let falls = |beat: u64| {
         play(&score, beat * 24_000, CLICK)
             .windows(2)
@@ -624,7 +643,7 @@ fn a_long_note_above_the_rate_is_the_same_everywhere() {
     ] {
         history.edit(Edit::Apply(command)).unwrap();
     }
-    let score = Score::new(history.present(), NonZeroU32::new(8000).unwrap());
+    let score = new_score(history.present(), NonZeroU32::new(8000).unwrap());
     let mut state = score.new_state();
     let mut last = vec![[0.0; 2]; 8000];
     for second in 0..3600 {
@@ -639,7 +658,7 @@ fn a_long_note_above_the_rate_is_the_same_everywhere() {
 fn the_master_volume_leaves_the_metronome_alone() {
     let rate = NonZeroU32::new(48_000).unwrap();
     let clicks = |project: &Project| {
-        fnv1a(&play(&Score::new(project, rate).with_metronome(), 0, 50_000).concat())
+        fnv1a(&play(&new_score(project, rate).with_metronome(), 0, 50_000).concat())
     };
     let silent = with(project(&[]), Command::SetMasterVolume { volume: 0 });
     assert_eq!(clicks(&silent), clicks(&project(&[])));
@@ -954,7 +973,7 @@ proptest! {
         let project = build_rich_project(&spec);
         let spans = spans(&project, rate);
         let frames = render_len(&spans, rate);
-        let mut score = Score::new(&project, rate);
+        let mut score = new_score(&project, rate);
         if metronome {
             score = score.with_metronome();
         }
@@ -1383,9 +1402,22 @@ fn closed_form(
     voices: &[Vec<Voice>],
     frames: usize,
 ) -> Vec<Frame> {
+    let frozen = vec![None; voices.len()];
+    closed_form_with_frozen(project, rate, voices, &frozen, frames)
+}
+
+/// [`closed_form`], where each track also plays the frames that `frozen` has
+/// for it, if any, after its voices.
+fn closed_form_with_frozen(
+    project: &Project,
+    rate: NonZeroU32,
+    voices: &[Vec<Voice>],
+    frozen: &[Option<Vec<Frame>>],
+    frames: usize,
+) -> Vec<Frame> {
     let master = project.master_volume() as f32 / 1000.0;
     let mut out = vec![[0.0; 2]; frames];
-    for (track, voices) in voices.iter().enumerate() {
+    for (track, (voices, frozen)) in voices.iter().zip(frozen).enumerate() {
         let track = project.track(track as u64).unwrap();
         let volume = track.volume as f32 / 1000.0;
         let gains = [
@@ -1404,6 +1436,13 @@ fn closed_form(
                 for (sample, level) in out.iter_mut().zip(levels) {
                     *sample += level * envelope * wave;
                 }
+            }
+        }
+        for (frame, out) in out.iter_mut().enumerate() {
+            let stored = frozen.as_ref().and_then(|frozen| frozen.get(frame));
+            if let Some(stored) = stored {
+                out[0] += (gains[0] * master) * stored[0];
+                out[1] += (gains[1] * master) * stored[1];
             }
         }
     }
@@ -1462,7 +1501,7 @@ proptest! {
         let project = build_rich_project(&spec);
         let frames = render_len(&spans(&project, rate), rate);
         let (played, target) = (played.index(frames), target.index(frames));
-        let score = Score::new(&project, rate);
+        let score = new_score(&project, rate);
         let mut sizes = sizes.into_iter().cycle();
         let mut state = score.new_state();
         render_blocks(&score, &mut state, 0, played, &mut sizes);
@@ -1502,7 +1541,7 @@ proptest! {
         let start = start.index(frames);
         let end = start + fade + length.index(frames);
 
-        let score = Score::new(&project, rate);
+        let score = new_score(&project, rate);
         let mut sizes = sizes.into_iter().cycle();
         let mut state = score.new_state();
         let mut played = render_blocks(&score, &mut state, 0, end, &mut sizes);
@@ -1550,7 +1589,7 @@ fn the_tracks_add_up_to_the_render() {
     };
     let project = project(&[note(0, 0, 60), note(0, 100, 64), note(1, 50, 67)]);
     let rate = NonZeroU32::new(8000).unwrap();
-    let score = Score::new(&project, rate);
+    let score = new_score(&project, rate);
     assert_eq!(score.tracks().len() as u64, project.track_count());
     let mut out = vec![[0.0; 2]; 3000];
     for track in score.tracks() {
@@ -1584,7 +1623,7 @@ fn notes_of_every_pitch_follow_each_other() {
     assert_eq!(bits(&render(&project, rate, 5000)), bits(&expected));
 
     // The third chord sounds from frame 2000 up to 3000.
-    let score = Score::new(&project, rate);
+    let score = new_score(&project, rate);
     let mut state = score.new_state();
     let mut played = vec![[0.0; 2]; 2500];
     score.render(&mut state, 0, &mut played);
@@ -1599,4 +1638,377 @@ fn notes_of_every_pitch_follow_each_other() {
         bits(&played),
         bits(&closed_form(&project, rate, &voices, 2600))
     );
+}
+
+/// Samples that look random: `count` values from -1 up to 1.
+fn noise(seed: u32, count: usize) -> Vec<f32> {
+    let mut value = seed;
+    let next = || {
+        value = value.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (value >> 8) as f32 / 8_388_608.0 - 1.0
+    };
+    std::iter::repeat_with(next).take(count).collect()
+}
+
+fn mono_noise(seed: u32, rate: u32, frames: usize) -> Arc<Audio> {
+    Arc::new(Audio {
+        rate: NonZeroU32::new(rate).unwrap(),
+        samples: Samples::Mono(noise(seed, frames).as_chunks().0.to_vec()),
+    })
+}
+
+fn stereo_noise(seed: u32, rate: u32, frames: usize) -> Arc<Audio> {
+    Arc::new(Audio {
+        rate: NonZeroU32::new(rate).unwrap(),
+        samples: Samples::Stereo(noise(seed, 2 * frames).as_chunks().0.to_vec()),
+    })
+}
+
+/// The frames that a track frozen to `audio` plays at its own rate.
+fn both_channels(audio: &Audio) -> Vec<Frame> {
+    match &audio.samples {
+        Samples::Mono(frames) => frames.iter().map(|frame| [frame[0], frame[0]]).collect(),
+        Samples::Stereo(frames) => frames.clone(),
+    }
+}
+
+/// The hash that the tests give to the asset `index`. The render takes a hash
+/// as a name.
+fn hash(index: usize) -> ContentHash {
+    ContentHash::from_bytes([index as u8; 32])
+}
+
+fn set_plugin(track: u64) -> Command {
+    Command::SetPlugin {
+        track,
+        format: PluginFormat::Clap,
+        identifier: PluginIdentifier::new("synth").unwrap(),
+    }
+}
+
+/// Freezes `track` to `audio` under `hash`.
+fn freeze(track: u64, hash: ContentHash, audio: &Audio) -> Command {
+    let (frames, channels) = match &audio.samples {
+        Samples::Mono(frames) => (frames.len(), 1),
+        Samples::Stereo(frames) => (frames.len(), 2),
+    };
+    Command::FreezeTrack {
+        track,
+        hash,
+        frames: frames as u64,
+        rate: audio.rate.get().into(),
+        channels,
+    }
+}
+
+/// What the generated tests do to a track: its plugin, if any, and whether it
+/// is muted and soloed.
+#[derive(Clone, Debug)]
+struct Plugged {
+    plugin: Option<Option<(bool, u32, usize)>>,
+    muted: bool,
+    solo: bool,
+}
+
+/// A track with a plugin, half of them frozen to mono or stereo noise of a
+/// seed and a number of frames, or one without.
+fn plugged() -> impl Strategy<Value = Plugged> {
+    let audio = (any::<bool>(), any::<u32>(), 1usize..20_000);
+    let plugin = prop::option::of(prop::option::of(audio));
+    let rarely = || prop::bool::weighted(0.2);
+    (plugin, rarely(), rarely()).prop_map(|(plugin, muted, solo)| Plugged {
+        plugin,
+        muted,
+        solo,
+    })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    /// A frozen track plays its frames with the gains of a track, in its
+    /// place in the sum, and nothing after its end. A track whose plugin is
+    /// not frozen adds nothing. Neither plays its notes, and the others play
+    /// as without plugins. This holds for blocks of any size, and from any
+    /// frame on, where the frozen frames follow from their position alone.
+    #[test]
+    fn frozen_tracks_play_their_frames_among_the_others(
+        spec in rich_project_spec(),
+        plugged in prop::collection::vec(plugged(), 3),
+        rate in rate(),
+        target in any::<prop::sample::Index>(),
+        sizes in prop::collection::vec(1usize..4096, 1..10),
+    ) {
+        let mut project = build_rich_project(&spec);
+        let mut assets = Assets::new();
+        let mut frozen = Vec::new();
+        let plugged = &plugged[..spec.tracks.len()];
+        let any_solo = plugged.iter().any(|track| track.solo);
+        for (index, track) in plugged.iter().enumerate() {
+            let place = index as u64;
+            let (muted, solo) = (track.muted, track.solo);
+            project = with(project, Command::SetTrackMute { track: place, muted });
+            project = with(project, Command::SetTrackSolo { track: place, solo });
+            let mut plays = None;
+            if let Some(plugin) = track.plugin {
+                project = with(project, set_plugin(place));
+                if let Some((stereo, seed, frames)) = plugin {
+                    let noise = if stereo { stereo_noise } else { mono_noise };
+                    let audio = noise(seed, rate.get(), frames);
+                    project = with(project, freeze(place, hash(index), &audio));
+                    plays = (!muted && (solo || !any_solo)).then(|| both_channels(&audio));
+                    assets.insert(hash(index), audio);
+                }
+            }
+            frozen.push(plays);
+        }
+        let mut voices = voices(&project, rate);
+        for (voices, track) in voices.iter_mut().zip(plugged) {
+            if track.plugin.is_some() {
+                voices.clear();
+            }
+        }
+        let frames = render_len(&spans(&project, rate), rate).max(5_000);
+        let expected = closed_form_with_frozen(&project, rate, &voices, &frozen, frames);
+        let rendered = pathos_render::render(&project, rate, frames, &assets).unwrap();
+        prop_assert_eq!(bits(&rendered.frames), bits(&expected));
+
+        let score = Score::new(&project, rate, &assets).unwrap();
+        let mut sizes = sizes.into_iter().cycle();
+        let mut state = score.new_state();
+        let blocks = render_blocks(&score, &mut state, 0, frames, &mut sizes);
+        prop_assert_eq!(bits(&blocks), bits(&expected));
+
+        let target = target.index(frames);
+        score.reset(&mut state);
+        let after = render_blocks(&score, &mut state, target, frames - target, &mut sizes);
+        for (voices, frozen) in voices.iter_mut().zip(&mut frozen) {
+            voices.retain(|voice| voice.on >= target);
+            for voice in voices {
+                voice.on -= target;
+                voice.off -= target;
+            }
+            if let Some(frozen) = frozen {
+                frozen.drain(..target.min(frozen.len()));
+            }
+        }
+        let expected = closed_form_with_frozen(&project, rate, &voices, &frozen, after.len());
+        prop_assert_eq!(bits(&after), bits(&expected));
+    }
+}
+
+/// Three tracks at 48 kHz: one plays notes, one is frozen to mono audio at
+/// 44.1 kHz and one to stereo audio at 96 kHz.
+fn at_other_rates() -> (Project, Assets) {
+    let notes = [NoteSpec {
+        track: 0,
+        start: 100,
+        length: 900,
+        pitch: 64,
+        velocity: 90,
+    }];
+    let low = mono_noise(1, 44_100, 10_000);
+    let high = stereo_noise(2, 96_000, 30_000);
+    let mut project = project(&notes);
+    for command in [
+        Command::AddTrack,
+        set_plugin(1),
+        set_plugin(2),
+        freeze(1, hash(1), &low),
+        freeze(2, hash(2), &high),
+        Command::SetTrackVolume {
+            track: 1,
+            volume: 300,
+        },
+        Command::SetTrackPan { track: 2, pan: 150 },
+        Command::SetMasterVolume { volume: 900 },
+    ] {
+        project = with(project, command);
+    }
+    (project, Assets::from([(hash(1), low), (hash(2), high)]))
+}
+
+/// An asset at another rate is converted by the resampler, and frame n of the
+/// result is frame n of the song. CI checks this hash on each platform.
+#[test]
+fn an_asset_at_another_rate_is_converted_the_same_everywhere() {
+    let rate = NonZeroU32::new(48_000).unwrap();
+    let (project, assets) = at_other_rates();
+    let frozen: Vec<_> = [hash(1), hash(2)]
+        .map(|hash| {
+            let audio = &assets[&hash];
+            pathos_dsp::resample(&both_channels(audio), audio.rate, rate).unwrap()
+        })
+        .into();
+    assert_eq!((frozen[0].len(), frozen[1].len()), (10_885, 15_000));
+    let mut voices = voices(&project, rate);
+    voices[1].clear();
+    voices[2].clear();
+    let frozen: Vec<_> = [None]
+        .into_iter()
+        .chain(frozen.into_iter().map(Some))
+        .collect();
+    let expected = closed_form_with_frozen(&project, rate, &voices, &frozen, 40_000);
+    let rendered = pathos_render::render(&project, rate, 40_000, &assets).unwrap();
+    assert_eq!(bits(&rendered.frames), bits(&expected));
+    assert_eq!(rendered.unfrozen, []);
+    let hash = fnv1a(rendered.frames.as_flattened());
+    assert_eq!(
+        hash, 0xa0f4_a396_2d4c_c805,
+        "frozen render hash {hash:#018x}"
+    );
+}
+
+/// A missing asset, or one that cannot be converted, is an error and not
+/// silence, also when its track is not heard.
+#[test]
+fn a_render_without_the_audio_of_a_frozen_track_is_an_error() {
+    let (project, assets) = at_other_rates();
+    let muted = with(
+        project.clone(),
+        Command::SetTrackMute {
+            track: 2,
+            muted: true,
+        },
+    );
+    let error = |project: &Project, rate: u32, assets: &Assets| {
+        let rate = NonZeroU32::new(rate).unwrap();
+        pathos_render::render(project, rate, 10, assets).unwrap_err()
+    };
+    let mut missing = assets.clone();
+    missing.remove(&hash(2));
+    for project in [&project, &muted] {
+        assert_eq!(
+            error(project, 48_000, &missing),
+            AudioError {
+                hash: hash(2),
+                problem: AudioProblem::Missing,
+            }
+        );
+        let error = error(project, 2_000, &assets);
+        assert_eq!(error.hash, hash(2));
+        assert!(matches!(error.problem, AudioProblem::Conversion { .. }));
+    }
+    // Without its freeze, the track does not need its asset.
+    let unfrozen = with(project, set_plugin(2));
+    let rate = NonZeroU32::new(48_000).unwrap();
+    let rendered = pathos_render::render(&unfrozen, rate, 10, &missing).unwrap();
+    assert_eq!(rendered.unfrozen, [2]);
+}
+
+/// A track is reported exactly when it has a plugin that is not frozen and
+/// would be heard, whether it has notes or not. The render and the score
+/// report the same tracks.
+#[test]
+fn the_unfrozen_tracks_that_would_be_heard_are_reported() {
+    let rate = NonZeroU32::new(8_000).unwrap();
+    let audio = mono_noise(1, 8_000, 10);
+    let assets = Assets::from([(hash(0), audio.clone())]);
+    let choices = [false, true];
+    let mut reported = 0;
+    for plugin in choices {
+        for frozen in choices {
+            for muted in choices {
+                for solo in choices {
+                    for other_solo in choices {
+                        for notes in choices {
+                            let note = NoteSpec {
+                                track: 0,
+                                start: 0,
+                                length: 480,
+                                pitch: 60,
+                                velocity: 100,
+                            };
+                            let mut project = project(&[note][..usize::from(notes)]);
+                            if plugin || frozen {
+                                project = with(project, set_plugin(0));
+                            }
+                            if frozen {
+                                project = with(project, freeze(0, hash(0), &audio));
+                            }
+                            for (track, solo) in [(0, solo), (1, other_solo)] {
+                                project = with(project, Command::SetTrackSolo { track, solo });
+                            }
+                            project = with(project, Command::SetTrackMute { track: 0, muted });
+                            let heard = !muted && (solo || !other_solo);
+                            let expected: &[u64] = if plugin && !frozen && heard {
+                                &[0]
+                            } else {
+                                &[]
+                            };
+                            let rendered =
+                                pathos_render::render(&project, rate, 100, &assets).unwrap();
+                            assert_eq!(rendered.unfrozen, expected);
+                            let score = Score::new(&project, rate, &assets).unwrap();
+                            assert_eq!(score.unfrozen(), expected);
+                            assert_eq!(unfrozen_tracks(&project), expected);
+                            let sounds = rendered.frames.iter().any(|frame| *frame != [0.0; 2]);
+                            let plays = frozen || !plugin && notes;
+                            assert_eq!(sounds, heard && plays);
+                            reported += expected.len();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(reported, 6);
+}
+
+/// Scores made one after another with one cache load and convert each asset
+/// once, whatever the edits between them, and play what a score of its own
+/// plays. The audio that none of them plays is freed, and loaded again when a
+/// later one needs it.
+#[test]
+fn scores_share_the_audio_that_they_play() {
+    let rate = NonZeroU32::new(48_000).unwrap();
+    let (project, assets) = at_other_rates();
+    let mut cache = AudioCache::default();
+    let mut loaded = Vec::new();
+    let mut playing = None;
+    // Plays another project instead, and returns every load so far.
+    let mut next = |project: &Project| {
+        let load = |asset: &AssetRef| {
+            loaded.push(asset.hash);
+            find(&assets, asset)
+        };
+        let score = Score::cached(project, rate, &mut cache, load).unwrap();
+        let alone = Score::new(project, rate, &assets).unwrap();
+        assert_eq!(bits(&score.first(20_000)), bits(&alone.first(20_000)));
+        playing = Some(score);
+        loaded.clone()
+    };
+    let first = [hash(1), hash(2)];
+    assert_eq!(next(&project), first);
+    let mute = |track, muted| Command::SetTrackMute { track, muted };
+    let mut edited = project.clone();
+    for command in [
+        Command::SetTrackVolume {
+            track: 1,
+            volume: 10,
+        },
+        Command::SetTrackPan { track: 2, pan: 10 },
+        mute(1, true),
+        mute(1, false),
+        Command::SetTrackSolo {
+            track: 0,
+            solo: true,
+        },
+        Command::SetTrackSolo {
+            track: 0,
+            solo: false,
+        },
+        Command::AddTrack,
+        set_plugin(3),
+    ] {
+        edited = with(edited, command);
+        assert_eq!(next(&edited), first);
+    }
+    // Two tracks share one asset.
+    edited = with(edited, freeze(3, hash(1), &assets[&hash(1)]));
+    assert_eq!(next(&edited), first);
+    // Without the freezes, nothing plays the audio once this score does.
+    let unfrozen = with(with(project.clone(), set_plugin(1)), set_plugin(2));
+    assert_eq!(next(&unfrozen), first);
+    assert_eq!(next(&project), [hash(1), hash(2), hash(1), hash(2)]);
 }

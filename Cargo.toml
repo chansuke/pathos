@@ -11,13 +11,16 @@ publish = false
 [dependencies]
 gpui = "0.2.2"
 pathos-agent = { path = "crates/pathos-agent", version = "0.1.0" }
+pathos-assets = { path = "crates/pathos-assets", version = "0.1.0" }
 pathos-core = { path = "crates/pathos-core", version = "0.1.0" }
+pathos-folder = { path = "crates/pathos-folder", version = "0.1.0" }
 pathos-playback = { path = "crates/pathos-playback", version = "0.1.0" }
 pathos-render = { path = "crates/pathos-render", version = "0.1.0" }
 
 [dev-dependencies]
 # tests/architecture.rs reads the modules of the app and the crate graph.
 proc-macro2 = { version = "1", features = ["span-locations"] }
+proptest = "1"
 serde_json = "1"
 syn = { version = "2", features = ["full", "visit"] }
 
@@ -30,6 +33,7 @@ members = [
     "crates/pathos-assets",
     "crates/pathos-core",
     "crates/pathos-dsp",
+    "crates/pathos-folder",
     "crates/pathos-measure",
     "crates/pathos-playback",
     "crates/pathos-plugin-host",

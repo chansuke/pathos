@@ -7,7 +7,10 @@
 
 use std::num::NonZeroU32;
 
-use pathos_assets::{Asset, AssetId, AssetRef, Channels, InvalidAsset, InvalidAssetId};
+use pathos_assets::{
+    Asset, AssetId, AssetRef, Channels, InvalidAsset, InvalidAssetId, MAX_STATE_BYTES, PluginState,
+    StateId, StateTooLarge,
+};
 use proptest::prelude::*;
 
 fn asset(rate: u32, channels: Channels, samples: &[f32]) -> Result<Asset, InvalidAsset> {
@@ -195,4 +198,51 @@ fn a_path_is_not_an_id() {
         InvalidAssetId.to_string(),
         "not 64 lowercase hexadecimal digits"
     );
+}
+
+/// Known ids of states, which the projects on disk rely on as they do on
+/// those of assets. `sha256sum` gives the same values for the documented
+/// bytes.
+#[test]
+fn known_states_have_known_ids() {
+    let long: Vec<u8> = (0..=255).cycle().take(100_000).collect();
+    let ids = [vec![], b"state".to_vec(), long]
+        .map(|bytes| PluginState::new(bytes).unwrap().id().to_string());
+    assert_eq!(
+        ids,
+        [
+            "5ec3a4808e1c2c5afe981c58c8b0c6c5879570a7ee91d68124a72c5ff79590ae",
+            "c47133af8ebe75c6151352a4d223ef95516fc1fd9e0d928e6d67d647cacd14a9",
+            "8e7a5196228bb36c54ca82701aa1967a061b84875f99bbeb0080d77ef240ee0b"
+        ]
+    );
+}
+
+#[test]
+fn a_state_holds_its_bytes_up_to_a_limit() {
+    let state = PluginState::new(b"state".to_vec()).unwrap();
+    assert_eq!(state.bytes(), b"state");
+    assert_eq!(MAX_STATE_BYTES, 67_108_864);
+    let mut bytes = vec![0; MAX_STATE_BYTES];
+    let largest = PluginState::new(bytes.clone()).unwrap();
+    assert_eq!(largest.bytes().len(), MAX_STATE_BYTES);
+    bytes.push(0);
+    assert_eq!(PluginState::new(bytes), Err(StateTooLarge));
+    assert_eq!(
+        StateTooLarge.to_string(),
+        "a plugin state has at most 64 MiB"
+    );
+}
+
+/// The ids of assets and of states are their 32 bytes, in the order in which
+/// they print. The domain prefixes keep them apart.
+#[test]
+fn an_id_is_its_bytes() {
+    let bytes = std::array::from_fn(|index| 7 * index as u8);
+    let asset = AssetId::from_bytes(bytes);
+    let state = StateId::from_bytes(bytes);
+    assert_eq!((asset.to_bytes(), state.to_bytes()), (bytes, bytes));
+    let text: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    assert_eq!((asset.to_string(), state.to_string()), (text.clone(), text));
+    assert_eq!(format!("{state:?}"), format!("StateId({state})"));
 }

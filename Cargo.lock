@@ -4140,10 +4140,13 @@ version = "0.1.0"
 dependencies = [
  "gpui",
  "pathos-agent",
+ "pathos-assets",
  "pathos-core",
+ "pathos-folder",
  "pathos-playback",
  "pathos-render",
  "proc-macro2",
+ "proptest",
  "serde_json",
  "syn 2.0.119",
 ]
@@ -4153,8 +4156,11 @@ name = "pathos-agent"
 version = "0.1.0"
 dependencies = [
  "futures",
+ "pathos-assets",
  "pathos-core",
+ "pathos-folder",
  "pathos-measure",
+ "pathos-render",
  "serde",
  "serde_json",
 ]
@@ -4182,6 +4188,15 @@ name = "pathos-dsp"
 version = "0.1.0"
 dependencies = [
  "proptest",
+]
+
+[[package]]
+name = "pathos-folder"
+version = "0.1.0"
+dependencies = [
+ "pathos-assets",
+ "pathos-core",
+ "pathos-render",
 ]
 
 [[package]]
@@ -4229,7 +4244,9 @@ name = "pathos-reaper"
 version = "0.1.0"
 dependencies = [
  "hound",
+ "pathos-assets",
  "pathos-core",
+ "pathos-folder",
  "pathos-render",
  "proptest",
 ]

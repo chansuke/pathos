@@ -1,7 +1,12 @@
-//! One track of a score, and how its notes drive its device (ADR 38).
+//! One track of a score, and how its notes drive its device (ADR 38) or its
+//! frozen audio plays (ADR 41).
+
+use std::sync::Arc;
 
 use pathos_core::MAX_PITCH;
 use pathos_dsp::{Device, DeviceEvent, Frame, Triangle, Voices};
+
+use crate::audio::Audio;
 
 /// A note of a track, which sounds from frame `on` up to `off`.
 #[derive(Clone, Copy, Debug)]
@@ -12,16 +17,33 @@ pub(crate) struct Note {
     pub(crate) velocity: u8,
 }
 
-/// The notes of a track and the device that plays them. Only
-/// [`new_state`](Self::new_state) allocates, so the audio thread can call the
-/// other methods. A later score may render its version of the track with the
-/// same state (ADR 39).
+/// The audio that a frozen track plays from frame 0 of the song on. A sample
+/// follows from its frame alone, so it needs no state.
+#[derive(Clone, Debug)]
+pub(crate) struct Frozen {
+    /// At the rate of the score. Only dropping the score lets go of it, which
+    /// the audio thread never does (ADR 18).
+    pub(crate) audio: Arc<Audio>,
+    /// The gains of the track and the master in the left and the right
+    /// channel.
+    pub(crate) levels: Frame,
+    /// A track that is not heard keeps its audio, so that hearing it again
+    /// does not load and convert it.
+    pub(crate) heard: bool,
+}
+
+/// The notes of a track and the device that plays them, or the audio of a
+/// frozen track. Only [`new_state`](Self::new_state) allocates, so the audio
+/// thread can call the other methods. A later score may render its version of
+/// the track with the same state (ADR 39).
 #[derive(Clone, Debug)]
 pub struct Track<D = Triangle> {
     pub(crate) instrument: D,
     /// In the order of their note-ons and then their pitches, which is the
-    /// order in which the instrument adds them up.
+    /// order in which the instrument adds them up. A track with a plugin has
+    /// none, so those that sounded before it had one are released.
     pub(crate) notes: Vec<Note>,
+    pub(crate) frozen: Option<Frozen>,
 }
 
 /// What a track keeps from one frame to the next: the state of its device
@@ -82,12 +104,27 @@ impl<D: Device> Track<D> {
         state.sounding.retain(|note| !stops(note));
     }
 
-    /// Adds the frames from `start` on to `out`. It cuts them where notes
-    /// start and stop, so that each event falls on the first frame of a run.
+    /// Adds the frames from `start` on to `out`: first those of the notes,
+    /// then those of the frozen audio.
+    ///
     /// When `start` does not follow the last one rendered, as at the end of a
     /// loop, it first releases the notes that sound: their note-offs lie on
     /// frames that may never come, and their pitches may start again.
-    pub fn add(&self, state: &mut TrackState<D::State>, start: u64, mut out: &mut [Frame]) {
+    pub fn add(&self, state: &mut TrackState<D::State>, start: u64, out: &mut [Frame]) {
+        self.add_notes(state, start, out);
+        if let Some(Frozen {
+            audio,
+            levels,
+            heard: true,
+        }) = &self.frozen
+        {
+            audio.add(*levels, start, out);
+        }
+    }
+
+    /// Cuts `out` where notes start and stop, so that each event falls on the
+    /// first frame of a run.
+    fn add_notes(&self, state: &mut TrackState<D::State>, start: u64, mut out: &mut [Frame]) {
         let mut frame = u128::from(start);
         if frame != state.next {
             self.release(state);
@@ -186,6 +223,7 @@ mod tests {
                     velocity: 90,
                 })
                 .collect(),
+            frozen: None,
         }
     }
 

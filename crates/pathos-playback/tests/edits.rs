@@ -1,4 +1,5 @@
-//! What an edit during playback does to the notes that sound (ADR 39).
+//! What an edit during playback does to the notes that sound (ADR 39) and to
+//! frozen audio (ADR 41).
 
 #![expect(
     clippy::unwrap_used,
@@ -9,13 +10,19 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
-use pathos_core::{Command, Edit, Event, History, PPQ, Project, Tick};
+use pathos_core::{
+    AssetRef, Command, ContentHash, Edit, Event, History, PPQ, PluginFormat, PluginIdentifier,
+    Project, Tick,
+};
 use pathos_playback::engine::{Engine, Snapshot, Transport};
 use pathos_playback::handoff::{Publisher, handoff};
 use pathos_playback::state::States;
-use pathos_render::{FREQUENCIES, Frame, Score, Track, TrackState, render};
+use pathos_render::{
+    Assets, Audio, AudioCache, AudioError, FREQUENCIES, Frame, Samples, Score, Track, TrackState,
+    find,
+};
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;
 use proptest::test_runner::TestRunner;
@@ -33,8 +40,68 @@ const BLOCKS: [usize; 4] = [1, 64, 441, 5000];
 /// How often the generated steps must reach each rule.
 const MIN_HITS: usize = 30;
 
+/// The audio that the tests freeze tracks to: noise of different lengths, the
+/// first and the third stereo, at the rate of playback.
+static ASSETS: LazyLock<Assets> = LazyLock::new(|| {
+    let mut value = 1u32;
+    let mut noise = |count| -> Vec<f32> {
+        let next = || {
+            value = value.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (value >> 8) as f32 / 8_388_608.0 - 1.0
+        };
+        std::iter::repeat_with(next).take(count).collect()
+    };
+    let samples = [
+        Samples::Stereo(noise(2 * 20_000).as_chunks().0.to_vec()),
+        Samples::Mono(noise(3_000).as_chunks().0.to_vec()),
+        Samples::Stereo(noise(2 * 500).as_chunks().0.to_vec()),
+    ];
+    let audio = samples.map(|samples| {
+        Arc::new(Audio {
+            rate: RATE,
+            samples,
+        })
+    });
+    (0..).map(hash).zip(audio).collect()
+});
+
+/// The hash of the asset `index`. The render takes a hash as a name.
+fn hash(index: u8) -> ContentHash {
+    ContentHash::from_bytes([index; 32])
+}
+
+/// The frames that a track frozen to the asset `index` plays.
+fn stored(hash: ContentHash) -> Vec<Frame> {
+    match &ASSETS[&hash].samples {
+        Samples::Mono(frames) => frames.iter().map(|&[sample]| [sample; 2]).collect(),
+        Samples::Stereo(frames) => frames.clone(),
+    }
+}
+
+fn set_plugin(track: u64) -> Command {
+    Command::SetPlugin {
+        track,
+        format: PluginFormat::Vst3,
+        identifier: PluginIdentifier::new("synth").unwrap(),
+    }
+}
+
+/// Freezes `track` to the asset `index`.
+fn freeze(track: u64, index: u8) -> Command {
+    Command::FreezeTrack {
+        track,
+        hash: hash(index),
+        frames: stored(hash(index)).len() as u64,
+        rate: RATE.get().into(),
+        channels: if index == 1 { 1 } else { 2 },
+    }
+}
+
 /// A project with its playback, as the window holds them.
 struct Window {
+    audio: AudioCache,
+    /// How often an asset was loaded.
+    loads: usize,
     history: History,
     looped: Option<Range<Tick>>,
     metronome: bool,
@@ -50,6 +117,8 @@ impl Window {
         let (publisher, player) = handoff();
         let transport = Arc::new(Transport::default());
         let mut window = Self {
+            audio: AudioCache::default(),
+            loads: 0,
             history: History::default(),
             looped: None,
             metronome: false,
@@ -91,7 +160,11 @@ impl Window {
     }
 
     fn score(&self) -> Score {
-        let mut score = Score::new(self.project(), RATE);
+        self.with_settings(Score::new(self.project(), RATE, &ASSETS).unwrap())
+    }
+
+    /// `score` with the loop and the metronome of the window.
+    fn with_settings(&self, mut score: Score) -> Score {
         if let Some(ticks) = &self.looped {
             score = score.looped(ticks.clone());
         }
@@ -102,7 +175,13 @@ impl Window {
     }
 
     fn snapshot(&mut self) -> Snapshot {
-        Snapshot::new(self.score(), &mut self.states)
+        let load = |asset: &AssetRef| {
+            self.loads += 1;
+            find(&ASSETS, asset)
+        };
+        let project = self.history.present();
+        let score = Score::cached::<AudioError>(project, RATE, &mut self.audio, load).unwrap();
+        Snapshot::new(self.with_settings(score), &mut self.states)
     }
 
     fn publish(&mut self) {
@@ -160,6 +239,11 @@ fn two_tracks() -> Vec<Command> {
 fn after(commands: &[Command], frames: usize) -> Vec<Frame> {
     let window = Window::new(&[&two_tracks(), commands].concat());
     render(window.project(), RATE, frames)
+}
+
+/// The reference render of a project.
+fn render(project: &Project, rate: NonZeroU32, frames: usize) -> Vec<Frame> {
+    Score::new(project, rate, &ASSETS).unwrap().first(frames)
 }
 
 /// The render of `score` that starts at frame `start` from reset devices.
@@ -322,6 +406,7 @@ fn a_note_that_an_edit_changes_fades_out() {
                 solo: true,
             }],
         ),
+        ("add a plugin", vec![set_plugin(0)]),
     ];
     let before = after(&[], 1000 + FADE);
     for (what, commands) in edits {
@@ -573,9 +658,215 @@ fn a_track_that_comes_back_does_not_bring_its_old_sound() {
     }
 }
 
+/// The frames of the asset `index` from `start` on at unity gain, with
+/// silence after its end.
+fn frozen(index: u8, start: usize, frames: usize) -> Vec<Frame> {
+    let stored = stored(hash(index));
+    let frame = |frame| stored.get(frame).copied().unwrap_or_default();
+    (start..start + frames).map(frame).collect()
+}
+
+/// A note that sounds when its track gets a plugin is released, also when the
+/// track is frozen at once: the frozen frames play from the next one on, with
+/// the fading note below them. Nothing of it is left after the fade. Without
+/// its freeze, the track is silent at once. Without its plugin, it plays the
+/// notes that start from then on, and not the one that started before. An
+/// undo is an edit like the others.
+#[test]
+fn plugins_and_freezes_come_and_go_while_a_note_sounds() {
+    let silence = |frames| vec![[0; 2]; frames];
+    for block in BLOCKS {
+        // The fade alone, from a plugin that is not frozen.
+        let mut window = Window::new(&two_tracks());
+        window.play(1000, block);
+        window.apply(&[set_plugin(0)]);
+        window.publish();
+        let fade = window.play(500, block);
+        assert!(fade[..FADE - 1].iter().all(|frame| frame[0] != 0.0));
+        assert_eq!(bits(&fade[FADE..]), silence(500 - FADE));
+
+        let mut window = Window::new(&two_tracks());
+        window.play(1000, block);
+        window.apply(&[set_plugin(0), freeze(0, 0)]);
+        window.publish();
+        let both = frozen(0, 1000, 500).into_iter().zip(&fade);
+        let both: Vec<_> = both
+            .map(|(frozen, fade)| [fade[0] + frozen[0], fade[1] + frozen[1]])
+            .collect();
+        assert_eq!(bits(&both[FADE..]), bits(&frozen(0, 1000, 500)[FADE..]));
+        assert_eq!(bits(&window.play(500, block)), bits(&both));
+
+        // The frames go on with another freeze, and stop without one.
+        window.apply(&[freeze(0, 1)]);
+        window.publish();
+        assert_eq!(bits(&window.play(500, block)), bits(&frozen(1, 1500, 500)));
+        window.apply(&[Command::SetPluginParameter {
+            track: 0,
+            id: 1,
+            value: 2,
+        }]);
+        window.publish();
+        assert_eq!(bits(&window.play(500, block)), silence(500));
+        window.undo(1);
+        window.publish();
+        assert_eq!(bits(&window.play(500, block)), bits(&frozen(1, 2500, 500)));
+
+        // The first note lasts up to frame 4000, and the second one starts on
+        // frame 8000.
+        window.apply(&[Command::RemovePlugin { track: 0 }]);
+        window.publish();
+        let played = window.play(17_000, block);
+        assert_eq!(bits(&played[..5000]), silence(5000));
+        assert_eq!(
+            bits(&played),
+            bits(&from_reset(&window.score(), 3000, 17_000))
+        );
+        assert!(played[5001..8000].iter().any(|frame| frame[0] != 0.0));
+        window.undo(1);
+        window.publish();
+        assert_eq!(bits(&window.play(500, block)), silence(500));
+        window.transport.seek(2900);
+        assert_eq!(bits(&window.play(500, block)), bits(&frozen(1, 2900, 500)));
+    }
+}
+
+/// The frozen track is heard on the right only and the others on the left
+/// only. Edits of the other tracks, also ones that freeze them, leave every
+/// sample of it as it was, and so do a muted and soloed one, a seek to the
+/// playhead, and a loop.
+#[test]
+fn edits_of_other_tracks_leave_frozen_audio_as_it_was() {
+    let right = Command::SetTrackPan { track: 1, pan: 200 };
+    let mut setup = two_tracks();
+    setup.extend([
+        Command::SetTrackPan { track: 0, pan: 0 },
+        right,
+        Command::SetTrackVolume {
+            track: 1,
+            volume: 650,
+        },
+        set_plugin(1),
+        freeze(1, 0),
+    ]);
+    let edits = [
+        vec![remove_note(0, 2 * PPQ, 64)],
+        vec![Command::AddTrack, Command::SetTrackPan { track: 2, pan: 0 }],
+        vec![set_plugin(2), freeze(2, 0)],
+        vec![set_plugin(0)],
+        vec![freeze(0, 2)],
+        vec![Command::RemovePlugin { track: 0 }],
+        vec![Command::SetTrackMute {
+            track: 2,
+            muted: true,
+        }],
+    ];
+    let expected: Vec<f32> = stored(hash(0))
+        .iter()
+        .map(|frame| 0.65 * frame[1])
+        .collect();
+    let check = |played: &[Frame], start: usize| {
+        for (index, frame) in played.iter().enumerate() {
+            let expected = expected.get(start + index).copied().unwrap_or(0.0);
+            assert_eq!(frame[1].to_bits(), expected.to_bits(), "frame {index}");
+        }
+    };
+    for block in BLOCKS {
+        let mut window = Window::new(&setup);
+        let mut played = window.play(1000, block);
+        for commands in &edits {
+            window.apply(commands);
+            window.publish();
+            played.extend(window.play(600, block));
+        }
+        window.undo(4);
+        window.publish();
+        window.transport.seek(played.len() as u64);
+        played.extend(window.play(20_000, block));
+        check(&played, 0);
+        assert_eq!(window.loads, 2, "each piece of audio once");
+
+        // Each pass of the loop starts with its first frame.
+        window.looped = Some(PPQ / 2..PPQ);
+        window.publish();
+        window.transport.seek(1500);
+        let played = window.play(2500 + 3 * 2000, block);
+        check(&played[..2500], 1500);
+        for pass in played[2500..].chunks(2000) {
+            check(pass, 2000);
+        }
+    }
+}
+
+/// Many edits, mutes and solos of a frozen track and the others load its
+/// audio once. Nothing keeps it when the last snapshot that plays it is
+/// freed, which only the UI thread does: the engine keeps the one that it
+/// retired until `collect`.
+#[test]
+fn audio_is_loaded_once_and_freed_by_the_ui_thread() {
+    let samples = || Samples::Mono(vec![[0.5]; 100_000]);
+    let half = NonZeroU32::new(RATE.get() / 2).unwrap();
+    for rate in [RATE, half] {
+        let mut window = Window::new(&two_tracks());
+        window.apply(&[set_plugin(1), freeze(1, 1)]);
+        let mut last = None;
+        let mut loads = 0;
+        let mut snapshot = |window: &mut Window| {
+            let load = |_: &AssetRef| {
+                loads += 1;
+                let audio = Arc::new(Audio {
+                    rate,
+                    samples: samples(),
+                });
+                last = Some(Arc::downgrade(&audio));
+                Ok::<_, AudioError>(audio)
+            };
+            let project = window.history.present();
+            let score = Score::cached(project, RATE, &mut window.audio, load).unwrap();
+            let snapshot = Snapshot::new(score, &mut window.states);
+            window.publisher.publish(snapshot);
+            (loads, last.clone().unwrap())
+        };
+        let (_, audio) = snapshot(&mut window);
+        // Converted audio replaces what was loaded.
+        assert_eq!(audio.upgrade().is_some(), rate == RATE);
+        for volume in 0..50 {
+            window.publisher.collect();
+            window.apply(&[
+                Command::SetTrackVolume { track: 1, volume },
+                Command::SetTrackMute {
+                    track: 1,
+                    muted: volume % 2 == 0,
+                },
+                Command::SetTrackSolo {
+                    track: 0,
+                    solo: volume % 3 == 0,
+                },
+            ]);
+            assert_eq!(snapshot(&mut window).0, 1);
+            window.play(volume as usize * 3, 16);
+        }
+
+        window.publisher.collect();
+        window.play(1, 1);
+        window.apply(&[Command::RemovePlugin { track: 1 }]);
+        window.publisher.collect();
+        assert_eq!(snapshot(&mut window).0, 1);
+        // The engine takes the snapshot without the audio and retires the
+        // other one, so the audio is still there for a score.
+        window.play(100, 16);
+        assert_eq!(audio.upgrade().is_some(), rate == RATE);
+        window.publisher.collect();
+        assert!(audio.upgrade().is_none());
+        window.undo(1);
+        assert_eq!(snapshot(&mut window).0, 2);
+    }
+}
+
 #[derive(Clone, Debug)]
 enum Step {
     Edit(Edit),
+    /// Edits with each command that is accepted.
+    Plugin(Vec<Command>),
     Loop(Option<Range<Tick>>),
     /// Makes a snapshot and publishes it.
     Publish,
@@ -638,11 +929,24 @@ fn command() -> impl Strategy<Value = Command> {
     ]
 }
 
+/// Commands that give a track a plugin, freeze it, or both at once, or that
+/// remove its plugin.
+fn plugin() -> impl Strategy<Value = Vec<Command>> {
+    prop_oneof![
+        2 => (0u64..2).prop_map(|track| vec![set_plugin(track)]),
+        2 => (0u64..3).prop_map(|track| vec![Command::RemovePlugin { track }]),
+        2 => (0u64..3, 0u8..3).prop_map(|(track, index)| vec![freeze(track, index)]),
+        3 => (0u64..3, 0u8..3)
+            .prop_map(|(track, index)| vec![set_plugin(track), freeze(track, index)]),
+    ]
+}
+
 fn steps() -> impl Strategy<Value = Vec<Step>> {
     let looped = prop::option::of((0u64..1000, 0u64..600));
     let step = prop_oneof![
         12 => command().prop_map(|command| Step::Edit(Edit::Apply(command))),
-        3 => Just(Step::Edit(Edit::Undo)),
+        2 => plugin().prop_map(Step::Plugin),
+        4 => Just(Step::Edit(Edit::Undo)),
         2 => Just(Step::Edit(Edit::Redo)),
         3 => looped.prop_map(|looped| {
             Step::Loop(looped.map(|(start, length)| start..start + length))
@@ -656,7 +960,7 @@ fn steps() -> impl Strategy<Value = Vec<Step>> {
         10 => (1usize..1000, 1usize..500)
             .prop_map(|(frames, block)| Step::Fill { frames, block }),
     ];
-    prop::collection::vec(step, 1..150)
+    prop::collection::vec(step, 1..200)
 }
 
 /// A song that sounds from the start, for the steps to change.
@@ -718,7 +1022,11 @@ struct Part {
     number: usize,
     gains: Frame,
     master: f32,
+    /// None with a plugin.
     notes: Vec<Note>,
+    plugin: bool,
+    /// The frames that it plays if it is frozen and heard.
+    frozen: Option<Vec<Frame>>,
 }
 
 /// A snapshot as the rules know it.
@@ -751,7 +1059,8 @@ struct Oracle {
     reached: Reached,
 }
 
-/// How often each rule decided what becomes of a note that sounds.
+/// How often each rule decided what becomes of a note that sounds or of
+/// frozen audio.
 #[derive(Debug, Default)]
 struct Reached {
     kept: usize,
@@ -759,6 +1068,13 @@ struct Reached {
     looped: usize,
     reset: usize,
     removed: usize,
+    /// Notes that a plugin released.
+    plugged: usize,
+    /// Frozen frames that were played, those of them over a fading note, and
+    /// frames after the end of frozen audio.
+    frozen: usize,
+    over_fade: usize,
+    ended: usize,
 }
 
 impl Oracle {
@@ -773,10 +1089,15 @@ impl Oracle {
 
     fn plan(&self, project: &Project, looped: Option<Range<u64>>) -> Plan {
         let master = project.master_volume() as f32 / 1000.0;
+        let settings = (0..project.track_count()).filter_map(|track| project.track(track));
+        let any_solo = settings.into_iter().any(|track| track.solo);
         let numbers = self.tracks.iter().enumerate();
         let mut tracks: Vec<_> = numbers
             .map(|(track, &number)| {
+                let plugin = project.plugin(track as u64);
                 let track = project.track(track as u64).unwrap();
+                let heard = !track.muted && (track.solo || !any_solo);
+                let frozen = plugin.and_then(|plugin| plugin.freeze);
                 let volume = track.volume as f32 / 1000.0;
                 let gains = [
                     volume * ((200.0 - track.pan as f32) / 100.0).min(1.0),
@@ -787,6 +1108,8 @@ impl Oracle {
                     gains,
                     master,
                     notes: Vec::new(),
+                    plugin: plugin.is_some(),
+                    frozen: frozen.filter(|_| heard).map(|asset| stored(asset.hash)),
                 }
             })
             .collect();
@@ -810,6 +1133,9 @@ impl Oracle {
                     note.unwrap().1 = sample as u64;
                 }
             }
+        }
+        for track in tracks.iter_mut().filter(|track| track.plugin) {
+            track.notes.clear();
         }
         Plan {
             looped,
@@ -840,7 +1166,13 @@ impl Oracle {
                 let before = self.voices.len();
                 self.voices.retain(|number, _| numbers.contains(number));
                 self.reached.removed += before - self.voices.len();
-                for Part { number, notes, .. } in &plan.tracks {
+                for Part {
+                    number,
+                    notes,
+                    plugin,
+                    ..
+                } in &plan.tracks
+                {
                     for voice in self.voices.entry(*number).or_default() {
                         let Some((on, off, pitch, _)) = voice.note else {
                             continue;
@@ -851,6 +1183,7 @@ impl Oracle {
                         } else {
                             voice.release();
                             self.reached.changed += 1;
+                            self.reached.plugged += usize::from(*plugin);
                         }
                     }
                 }
@@ -873,8 +1206,19 @@ impl Oracle {
                         });
                     }
                     voices.retain(|voice| voice.elapsed < voice.length);
+                    let fades = !voices.is_empty();
                     for voice in voices {
                         voice.add(part, out);
+                    }
+                    if let Some(frozen) = &part.frozen {
+                        if let Some(frame) = frozen.get(self.position as usize) {
+                            out[0] += (part.gains[0] * part.master) * frame[0];
+                            out[1] += (part.gains[1] * part.master) * frame[1];
+                            self.reached.frozen += 1;
+                            self.reached.over_fade += usize::from(fades);
+                        } else {
+                            self.reached.ended += 1;
+                        }
                     }
                 }
                 self.position += 1;
@@ -911,6 +1255,11 @@ fn run(steps: &[Step]) -> Result<Reached, TestCaseError> {
             Step::Edit(edit) => {
                 window.edit(*edit);
                 oracle.edited(window.project().track_count() as usize);
+            }
+            Step::Plugin(commands) => {
+                for &command in commands {
+                    window.edit(Edit::Apply(command));
+                }
             }
             Step::Loop(looped) => window.looped = looped.clone(),
             Step::Publish => {
@@ -959,11 +1308,11 @@ fn run(steps: &[Step]) -> Result<Reached, TestCaseError> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(128))]
+    #![proptest_config(ProptestConfig::with_cases(192))]
 
     /// Whatever the edits, seeks, loops and blocks, and whenever snapshots
     /// are made, published, taken and collected, playback is what the rules
-    /// of ADR 38 and ADR 39 say, bit for bit. So no note sounds longer than
+    /// of ADR 38, ADR 39 and ADR 41 say, bit for bit. So no note sounds longer than
     /// they allow.
     #[test]
     fn playback_follows_the_rules_for_any_edits(steps in steps()) {
@@ -976,7 +1325,7 @@ proptest! {
 fn the_steps_reach_each_rule() {
     let mut runner = TestRunner::deterministic();
     let mut total = Reached::default();
-    for _ in 0..128 {
+    for _ in 0..192 {
         let steps = steps().new_tree(&mut runner).unwrap().current();
         let reached = run(&steps).unwrap();
         total.kept += reached.kept;
@@ -984,6 +1333,10 @@ fn the_steps_reach_each_rule() {
         total.looped += reached.looped;
         total.reset += reached.reset;
         total.removed += reached.removed;
+        total.plugged += reached.plugged;
+        total.frozen += reached.frozen;
+        total.over_fade += reached.over_fade;
+        total.ended += reached.ended;
     }
     let Reached {
         kept,
@@ -991,8 +1344,14 @@ fn the_steps_reach_each_rule() {
         looped,
         reset,
         removed,
+        plugged,
+        frozen,
+        over_fade,
+        ended,
     } = total;
-    for hits in [kept, changed, looped, reset, removed] {
+    for hits in [
+        kept, changed, looped, reset, removed, plugged, frozen, over_fade, ended,
+    ] {
         assert!(hits >= MIN_HITS, "{total:?}");
     }
 }

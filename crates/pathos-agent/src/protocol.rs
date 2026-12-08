@@ -38,10 +38,24 @@ pub struct Anchor {
 #[serde(tag = "response", rename_all = "snake_case")]
 pub enum Response {
     Project(ProjectState),
-    File { text: String },
-    Proposed { id: u64 },
-    Proposal { id: u64, status: Status },
-    Error { message: String },
+    File {
+        text: String,
+        /// The absolute path of the file, beside which its assets are. A
+        /// project that was never saved has none, nor has one whose path is
+        /// not UTF-8.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+    },
+    Proposed {
+        id: u64,
+    },
+    Proposal {
+        id: u64,
+        status: Status,
+    },
+    Error {
+        message: String,
+    },
 }
 
 impl Response {

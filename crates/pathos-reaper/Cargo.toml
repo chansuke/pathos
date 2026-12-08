@@ -13,6 +13,8 @@ pathos-core = { path = "../pathos-core", version = "0.1.0" }
 pathos-render = { path = "../pathos-render", version = "0.1.0" }
 
 [dev-dependencies]
+pathos-assets = { path = "../pathos-assets", version = "0.1.0" }
+pathos-folder = { path = "../pathos-folder", version = "0.1.0" }
 proptest = "1"
 hound = "3"
 
