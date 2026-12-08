@@ -13,8 +13,8 @@ env:
   # A pull request mutates only the lines it changes, in the core, the
   # devices, the assets, the folder, the agent interface, the editor, the
   # measurements, the render, the exchange with the plugin host, the
-  # plugins, playback and the rules for live plugins: one name and its
-  # paths per line. The schedule
+  # plugins, playback, the rules for live plugins and the app glue for live
+  # plugins: one name and its paths per line. The schedule
   # mutates the core, the agent interface and the editor in full (ADR 13).
   PARTS: |
     core crates/pathos-core
@@ -29,6 +29,7 @@ env:
     plugins crates/pathos-plugins
     playback crates/pathos-playback
     live crates/pathos-live
+    app src/live.rs src/controller.rs
 
 jobs:
   # Whether there is anything to mutate, so that a pull request that changes
@@ -130,6 +131,12 @@ jobs:
               playback) package=pathos-playback ;;
               # Its rules start no process, so its own tests are enough.
               live) package=pathos-live ;;
+              # The tests of the app give live plugins a host that has
+              # ended, so they start no process either (ADR 41).
+              app)
+                package=pathos
+                args=(-f src/live.rs -f src/controller.rs)
+                ;;
               plugin-ipc | plugins)
                 package=pathos-$name
                 # The tests with the real process are in the host's crate.
