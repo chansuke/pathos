@@ -4,7 +4,9 @@
 use std::time::Duration;
 
 use pathos_core::{Command, Edit, History, PPQ};
+use pathos_playback::engine::Snapshot;
 use pathos_playback::output::Output;
+use pathos_playback::state::States;
 use pathos_render::Score;
 
 #[expect(
@@ -30,7 +32,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let output = Output::open()?;
     println!("playing at {} Hz", output.sample_rate());
-    output.publish(Score::new(history.present(), output.sample_rate()));
+    let score = Score::new(history.present(), output.sample_rate());
+    output.publish(Snapshot::new(score, &mut States::default()));
     output.transport().play();
     std::thread::sleep(Duration::from_millis(2200));
     println!("reached frame {}", output.transport().position());

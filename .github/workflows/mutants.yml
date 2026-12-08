@@ -11,16 +11,19 @@ permissions:
 
 env:
   # A pull request mutates only the lines it changes, in the core, the
-  # devices, the agent interface, the editor, the measurements and the
-  # render: one name and its paths per line. The schedule mutates the core,
-  # the agent interface and the editor in full (ADR 13).
+  # devices, the assets, the agent interface, the editor, the measurements,
+  # the render and the exchange with the plugin host: one name and its paths
+  # per line. The schedule mutates the core, the agent interface and the
+  # editor in full (ADR 13).
   PARTS: |
     core crates/pathos-core
     dsp crates/pathos-dsp
+    assets crates/pathos-assets
     agent crates/pathos-agent
     editor src/editor.rs
     measure crates/pathos-measure
     render crates/pathos-render
+    plugin-ipc crates/pathos-plugin-ipc
 
 jobs:
   # Whether there is anything to mutate, so that a pull request that changes
@@ -108,6 +111,7 @@ jobs:
             case $name in
               core) package=pathos-core ;;
               dsp) package=pathos-dsp ;;
+              assets) package=pathos-assets ;;
               agent) package=pathos-agent ;;
               editor)
                 package=pathos
@@ -115,6 +119,11 @@ jobs:
                 ;;
               measure) package=pathos-measure ;;
               render) package=pathos-render ;;
+              plugin-ipc)
+                package=pathos-plugin-ipc
+                # The tests with the real process are in the host's crate.
+                args=(--test-package pathos-plugin-host)
+                ;;
             esac
             [ "$EVENT" = pull_request ] && args+=(--in-diff "$RUNNER_TEMP/$name.diff")
             nix develop -c cargo mutants -p "$package" --test-package "$package" \

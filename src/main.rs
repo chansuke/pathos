@@ -70,7 +70,7 @@ impl Pathos {
     }
 
     /// Stops playback, rewinds to the start and publishes the open project.
-    fn reset_transport_and_publish(&self) {
+    fn reset_transport_and_publish(&mut self) {
         if let Ok(output) = &self.output {
             output.transport().stop();
             output.transport().seek(0);
@@ -215,9 +215,9 @@ impl Pathos {
     }
 
     /// Hands the project as it should sound now to the audio thread (ADR 18).
-    fn publish(&self) {
+    fn publish(&mut self) {
         if let Ok(output) = &self.output {
-            output.publish(self.controller.score(output.sample_rate()));
+            output.publish(self.controller.snapshot(output.sample_rate()));
         }
     }
 
