@@ -21,7 +21,7 @@ use pathos_plugin_ipc::ring::Taken;
 use pathos_plugin_ipc::wait::{Cancel, Deadline};
 use pathos_test_plugin::ports::{
     BECOMES_INPUTS, BECOMES_INPUTS_LATER, EFFECT, HANGS_ON_LOAD, INPUTS, LAYOUTS, MAIN_LATER,
-    MONO_MAIN, MOST_CHANNELS, MOST_PORTS, NO_CHANNELS, NO_FLAG, NO_OUTPUT, NOT_DESCRIBED,
+    MONO_MAIN, MOST_CHANNELS, MOST_PORTS, NO_CHANNELS, NO_FLAG, NO_OUTPUT, NO_STATE, NOT_DESCRIBED,
     ONE_INPUT, OUTPUTS, REAL_TIME_ONLY, REFUSES_OFFLINE, RESTLESS, SURROUND, SURROUND_TYPE,
     TOO_MANY_CHANNELS, TOO_MANY_INPUTS, TOO_MANY_OUTPUTS, TOO_WIDE, WIDEST, layout,
 };
@@ -52,7 +52,13 @@ const START: Transport = Transport {
 };
 
 /// Those that another test loads.
-const ELSEWHERE: [&str; 4] = [RESTLESS, REAL_TIME_ONLY, REFUSES_OFFLINE, HANGS_ON_LOAD];
+const ELSEWHERE: [&str; 5] = [
+    NO_STATE,
+    RESTLESS,
+    REAL_TIME_ONLY,
+    REFUSES_OFFLINE,
+    HANGS_ON_LOAD,
+];
 
 /// Long enough for a busy machine. Only a failure waits for all of it.
 fn soon() -> Deadline {

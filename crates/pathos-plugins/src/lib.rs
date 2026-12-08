@@ -1,0 +1,14 @@
+//! What the window does with installed plugins (ADR 41). It loads none: each
+//! one runs in a host process, which `pathos-plugin-ipc` starts. The tests
+//! with the real process are in `pathos-plugin-host`.
+//!
+//! Nothing here starts by itself, but only after the user has asked for it.
+//! [`find`] and [`freeze`] wait, so [`jobs`] runs them on a thread of their
+//! own for the window.
+
+pub mod find;
+pub mod freeze;
+pub mod jobs;
+
+pub use pathos_plugin_ipc::app::HostProgram;
+pub use pathos_plugin_ipc::wait::Cancel;

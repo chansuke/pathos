@@ -9,12 +9,14 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+futures = { version = "0.3", default-features = false, features = ["std"] }
 gpui = "0.2.2"
 pathos-agent = { path = "crates/pathos-agent", version = "0.1.0" }
 pathos-assets = { path = "crates/pathos-assets", version = "0.1.0" }
 pathos-core = { path = "crates/pathos-core", version = "0.1.0" }
 pathos-folder = { path = "crates/pathos-folder", version = "0.1.0" }
 pathos-playback = { path = "crates/pathos-playback", version = "0.1.0" }
+pathos-plugins = { path = "crates/pathos-plugins", version = "0.1.0" }
 pathos-render = { path = "crates/pathos-render", version = "0.1.0" }
 
 [dev-dependencies]
@@ -38,6 +40,7 @@ members = [
     "crates/pathos-playback",
     "crates/pathos-plugin-host",
     "crates/pathos-plugin-ipc",
+    "crates/pathos-plugins",
     "crates/pathos-reaper",
     "crates/pathos-render",
     "crates/pathos-test-plugin",

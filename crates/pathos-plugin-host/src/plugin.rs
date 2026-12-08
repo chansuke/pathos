@@ -291,8 +291,13 @@ impl Plugin {
     }
 
     /// Sets all of the parameters in one flush, or none. CLAP lets the main
-    /// thread flush them only while the plugin is inactive.
+    /// thread flush them only while the plugin is inactive. It also says that
+    /// a host should not save and restore them for a plugin without the state
+    /// extension, which the values of a project would do.
     pub fn set_parameters(&mut self, values: &[(u32, f64)]) -> Result<(), Failure> {
+        self.extension::<PluginState>().ok_or(
+            "the plugin cannot save its state, so CLAP does not let a host restore its parameters",
+        )?;
         let params: PluginParams = self.extension().ok_or("the plugin has no parameters")?;
         let mut plugin = self
             .instance

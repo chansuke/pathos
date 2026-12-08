@@ -27,6 +27,12 @@ pub const HEADER_WIDTH: f32 = 240.0;
 pub const LANE_HEIGHT: f32 = 72.0;
 /// The space around the controls of a track header.
 const HEADER_PADDING: f32 = 12.0;
+/// The width of the plugin control of a track header.
+const PLUGIN_WIDTH: f32 = 88.0;
+/// The width of the plugin panel and of the proposal of an agent.
+const CARD_WIDTH: f32 = 400.0;
+/// The space around the plugin panel.
+const CARD_MARGIN: f32 = 12.0;
 /// The height of a row of controls in a track header.
 const CONTROL_HEIGHT: f32 = 22.0;
 pub const BEAT_WIDTH: f32 = 32.0;
@@ -92,6 +98,10 @@ pub enum Hit {
         start: Tick,
         pitch: u8,
     },
+    /// The control for the plugin in the header of a track.
+    Plugin {
+        track: u64,
+    },
     /// The mute button in the header of a track.
     Mute {
         track: u64,
@@ -132,14 +142,43 @@ fn lower_row(track: u64) -> f32 {
     lane_top(track) + LANE_HEIGHT - (LANE_HEIGHT - 2.0 * CONTROL_HEIGHT) / 3.0 - CONTROL_HEIGHT
 }
 
-/// The name of a track, in its upper row left of its buttons.
+/// The name of a track, in its upper row left of its plugin.
 pub fn name_rect(track: u64) -> Rect {
+    let plugin = plugin_rect(track);
     Rect {
         x: HEADER_PADDING,
-        y: upper_row(track),
-        width: mute_rect(track).x - 2.0 * HEADER_PADDING,
-        height: CONTROL_HEIGHT,
+        width: plugin.x - 4.0 - HEADER_PADDING,
+        ..plugin
     }
+}
+
+/// The control that shows and opens the plugin of a track, left of its
+/// buttons (ADR 41).
+pub fn plugin_rect(track: u64) -> Rect {
+    let mute = mute_rect(track);
+    Rect {
+        x: mute.x - 6.0 - PLUGIN_WIDTH,
+        width: PLUGIN_WIDTH,
+        ..mute
+    }
+}
+
+/// The panel for the plugin of a track, at the left of the lanes and over the
+/// piano roll. It is left of the proposal of an agent.
+pub fn plugin_panel_rect(view: &View) -> Rect {
+    Rect {
+        x: HEADER_WIDTH + CARD_MARGIN,
+        y: TIMELINE_TOP + CARD_MARGIN,
+        width: CARD_WIDTH,
+        height: view.height - FOOTER_HEIGHT - TIMELINE_TOP - 2.0 * CARD_MARGIN,
+    }
+}
+
+/// The left edge and the width of the proposal of an agent, at the right of
+/// the lanes. It is narrower in a window that is too narrow for it.
+pub fn proposal_span(width: f32) -> (f32, f32) {
+    let card = CARD_WIDTH.min(width - 32.0).max(0.0);
+    (width - card - 16.0, card)
 }
 
 /// The mute button of a track, left of its solo button.
@@ -434,7 +473,9 @@ fn lane_hit(project: &Project, x: f32, y: f32) -> Hit {
         return Hit::Nothing;
     };
     if x < HEADER_WIDTH {
-        return if mute_rect(track).contains(x, y) {
+        return if plugin_rect(track).contains(x, y) {
+            Hit::Plugin { track }
+        } else if mute_rect(track).contains(x, y) {
             Hit::Mute { track }
         } else if solo_rect(track).contains(x, y) {
             Hit::Solo { track }
@@ -539,6 +580,27 @@ mod tests {
         (rect.x + rect.width / 2.0, rect.y + rect.height / 2.0)
     }
 
+    /// At the smallest size and at that of a new window.
+    #[test]
+    fn the_plugin_panel_is_between_the_headers_and_the_proposal() {
+        let (width, height) = min_window_size();
+        let smallest = View {
+            width,
+            height,
+            scroll: 0.0,
+        };
+        for view in [smallest, VIEW] {
+            let panel = plugin_panel_rect(&view);
+            let (left, card) = proposal_span(view.width);
+            assert!(panel.x >= HEADER_WIDTH && panel.x + panel.width < left);
+            assert!(left + card <= view.width && card == CARD_WIDTH);
+            assert!(panel.y >= TIMELINE_TOP && panel.height >= 300.0);
+            assert!(panel.y + panel.height <= view.height - FOOTER_HEIGHT);
+        }
+        assert_eq!(proposal_span(232.0), (16.0, 200.0));
+        assert_eq!(proposal_span(10.0).1, 0.0);
+    }
+
     #[test]
     fn the_middle_of_each_clip_hits_it() {
         let project = project();
@@ -567,6 +629,13 @@ mod tests {
                 fader: Fader::Track(track),
             };
             assert_eq!(hit(&project, &VIEW, None, x, y), volume);
+            let (x, y) = center(plugin_rect(track));
+            assert_eq!(hit(&project, &VIEW, None, x, y), Hit::Plugin { track });
+            let (plugin, name) = (plugin_rect(track), name_rect(track));
+            assert_eq!((plugin.y, plugin.height), (name.y, name.height));
+            // The name keeps the width of three digits.
+            assert!(name.width >= 34.0 && name.x + name.width <= plugin.x);
+            assert!(plugin.x + plugin.width <= mute_rect(track).x);
             let [name, mute, solo, pan, rect] = [
                 name_rect(track),
                 mute_rect(track),

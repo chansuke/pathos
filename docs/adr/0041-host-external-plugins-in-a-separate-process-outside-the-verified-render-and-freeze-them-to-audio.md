@@ -113,6 +113,12 @@ which CLAP does not let a host change. A request has at most 16384 values, and
 a plugin with more than a million parameters is refused. The host does not
 compare the values afterwards, since a plugin can round them.
 
+CLAP says that a host should not save and restore the values of a plugin
+without its state extension. The values of a project would do that, so the
+host refuses them for such a plugin, and the freeze fails with that reason.
+They are never left out, since the plugin would then play something else than
+the project says. Without stored values, such a plugin can be frozen.
+
 Freezing sends one block at a time and waits for each, up to a deadline and
 unless it is cancelled. It gives every frame or an error, and after an error
 it gives nothing more. Each block has the song at its first frame: the
@@ -123,10 +129,76 @@ meter. CLAP holds a position as a signed 64-bit number with 31 bits after the
 binary point, so a position is at least 0 and less than 2^32. The tempo is
 finite and more than 0. Both sides check these values. Playback does not send
 the song yet. This adds only data to the request and no step, so
-`tla/PluginBlocks.tla` needs no change. The app drops as many frames from the
-start as the latency that the plugin reports. A restart that the plugin asks for during
-playback is done between blocks, and the app is told the new latency; during
-a freeze it is put off.
+`tla/PluginBlocks.tla` needs no change. A restart that the plugin asks for
+during playback is done between blocks, and the app is told the new latency;
+during a freeze it is put off.
+
+`pathos-plugins` finds the installed plugins and freezes tracks, and only the
+window uses it. Plugin code runs only after the user has clicked a button that
+searches or freezes: opening a project or the panel, or accepting a proposal
+of an agent, starts nothing, and an agent cannot start a freeze. One search or
+freeze runs at a time, on a thread of its own.
+
+A search looks in the folders of `CLAP_PATH`, then in the user's and then in
+the system's CLAP folder. The CLAP headers name these folders, but their order
+is our choice, so that a user can replace a plugin of the system. The search
+follows links, takes each file once, and stops after 20,000 entries or 4096
+plugin files. On macOS, a folder that ends in `.clap` is one plugin. A new
+host lists each file, with 30 seconds for each, so a file that crashes or
+hangs is a problem that the window shows, and the search goes on. The result
+lasts for the session. A freeze searches once if it does not know the plugin
+or its file is gone. Of the files with the plugin, the first is used, and the
+window shows it and the number of copies. If it fails, no other one is tried,
+since that could sound different.
+
+A freeze checks everything that needs no plugin before it runs one: the
+parameters are finite, the state is in the folder with the right hash, and the
+last note ends within ten minutes. Its notes come from the schedule of the
+model for the track alone, unmuted and soloed, so the mixer is not in the
+audio. It renders from frame 0 at 48 kHz in stereo, in blocks of at most 512
+frames and 1024 events. A block ends at each tempo change. The notes and the
+song are at their own frames, and as many frames are dropped from the start as
+the latency of the plugin, which is at most ten seconds. The freeze ends when
+the last note-off and the last sample above -120 dBFS are both five seconds
+old. Then the quiet frames at the end are removed, but at least one stays. At
+the latest, it ends 30 seconds after the last note and after ten minutes in
+all. If the plugin was not quiet for five seconds by then, the sound is cut
+there without a fade, and the window says so and where. A sound that comes
+back after five quiet seconds is lost. The end does not depend on any other
+track, and a sample that is not finite fails the freeze wherever it is, also
+in the frames that are dropped.
+
+The host has 120 seconds for each request and 60 for each block. There is no
+limit on the whole render, since a plugin can be slow. The user can cancel a
+freeze at any time. Only a step on the disk or a conversion still ends. Until
+then, no other search or freeze starts. Closing the window, or opening another
+project, also cancels it.
+
+The thread stores the asset, reads it again and checks it. Then it converts it
+to the rate of the audio device, if there is one, so that playback needs no
+conversion on the thread of the window. A freeze of which the samples before
+and after the conversion would take more than 1 GB fails. Only then can the
+window make the edit. It does not if:
+
+* the job was cancelled, also because another project was opened, even the
+  same one again;
+* the project has another folder now, which does not have the asset;
+* what the track plays is not exactly what was rendered. This is the value
+  that the model compares, so an edit that was undone, or one to the mixer,
+  keeps the result; or
+* the edit would remove steps of redo that came up while the freeze ran.
+
+The same asset again is no edit. An asset that is not used stays in the
+folder, as every asset does. A plugin can play something else each time, so
+freezing again can change the sound, while a stored freeze stays the same.
+
+This is an early preview and not ready for real productions. Opening a project
+still checks every freeze of its whole history and converts its audio on the
+thread of the window. Three minutes of frozen audio take 69 MB, also for each
+freeze that was replaced, so a project with many of them takes long to open
+and much space. A change of its own has to solve this. The window shows no
+windows of plugins and no parameters yet, so a plugin plays its state, if the
+project names one, and otherwise its default sound.
 
 At first, the host takes only instruments: a main output that is stereo or
 mono, and notes in CLAP's form or as MIDI. The main output is the one with
@@ -219,8 +291,9 @@ a plugin can sound without them and pathos cannot know whether it does. The
 measurements (ADR 36) have the same list for the master. As each track is
 measured alone and unmuted, they also say for every track whether its plugin
 is not frozen. A song lasts at least as long as its frozen audio, so that they
-include what rings on after the last clip. A track header in the window shows
-`NOT FROZEN` on a reported track.
+include what rings on after the last clip. A track header in the window says
+whether the plugin of its track is frozen, and `NOT FROZEN` stands out on a
+reported track.
 
 ### Consequences
 
@@ -236,6 +309,10 @@ include what rings on after the last clip. A track header in the window shows
 * Bad, because an agent can measure a plugin track only after it is frozen,
   and freezing a long track takes as long as rendering it.
 * Bad, because frozen audio that is cut can click.
+* Bad, because a plugin that loads its sounds after its state can miss the
+  first notes of a freeze, since the host does not know when it is ready.
+* Bad, because every freeze stays in the folder and in what is checked when a
+  project is opened.
 * Bad, because three formats are three hosts to write and keep working.
 * Bad, because a project with a plugin that is not frozen sounds different,
   or not at all, on a machine without that plugin.
@@ -273,6 +350,20 @@ include what rings on after the last clip. A track header in the window shows
   song that the plugin gets.
 * `crates/pathos-plugin-host/tests/no_allocation.rs` covers the audio thread
   while it exchanges blocks with the host.
+* A property test makes random edits and finds that what the app compares
+  changes exactly when the core removes a freeze, except for `set-plugin` and
+  `freeze-track`, which change the freeze themselves.
+* With the real host process, a property test freezes random notes, tempos,
+  states, parameters, latencies and block sizes. It compares every frame with
+  the formula of the test plugin, and changes of the mixer change none. Tests
+  cover each limit on the end, and samples that are not finite anywhere. They
+  also cover a crash and a hang in each step, a cancel in each step and while
+  the blocks of a fast plugin keep arriving, an asset that is damaged after it
+  was stored, a folder that cannot be written, a result that no longer fits,
+  and a window that goes while the plugin hangs. After each, they find that no
+  process is left.
+* CI checks that the Nix package on Linux has both programs in one folder,
+  that the host starts and that the plugin of the tests is not shipped.
 * Locally, as for ADR 34, REAPER loads the same plugin with the same state
   from a converted project, and the two renders are compared by measurements,
   to check the host's timing of events and its compensation of delay.
@@ -303,4 +394,8 @@ include what rings on after the last clip. A track header in the window shows
 * The VST3 license: <https://steinbergmedia.github.io/vst3_dev_portal/pages/VST+3+Licensing/VST3+License>
 * The CLAP host library in Rust: <https://github.com/prokopyl/clack>
 * Not yet checked: that REAPER loads CLAP plugins from a converted project on
-  Linux, and that plugin windows open as separate windows under Wayland.
+  Linux, and that plugin windows open as separate windows under Wayland. A
+  freeze was made only with the test plugin and with Surge XT from the Nix
+  store. Plugins from outside the Nix store, which can need libraries of
+  another system, plugins with a license, a signed app and bundles on macOS,
+  and whether five seconds at -120 dBFS suit real sounds are not checked.

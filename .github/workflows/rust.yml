@@ -75,11 +75,12 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Test the devices, the assets and the render
         run: nix develop -c cargo test --locked -p pathos-dsp -p pathos-assets -p pathos-render
-      - name: Test the plugin host
-        run: nix develop -c cargo test --locked -p pathos-plugin-ipc -p pathos-plugin-host
+      - name: Test the plugin host and the plugins
+        run: nix develop -c cargo test --locked -p pathos-plugin-ipc -p pathos-plugin-host -p pathos-plugins
 
   # Checks that the flake's default package builds (Cargo build flags, runtime
-  # wrappers, and bundled assets).
+  # wrappers, and bundled assets), and that the window can find the program in
+  # it that loads plugins (ADR 41).
   nix-build:
     runs-on: ubuntu-latest
     steps:
@@ -87,5 +88,9 @@ jobs:
         with:
           persist-credentials: false
       - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
+      - name: Test the check of the package
+        run: scripts/test-check-package.sh
       - name: Build the Nix package
-        run: nix build .#default --no-link
+        run: nix build .#default --out-link package
+      - name: Check the package
+        run: scripts/check-package.sh package

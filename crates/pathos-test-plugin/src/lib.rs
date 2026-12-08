@@ -11,6 +11,7 @@ use std::cell::Cell;
 use std::ffi::CStr;
 use std::fmt::Write as _;
 use std::io::{Read, Write as _};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
 
@@ -40,13 +41,19 @@ use crate::ports::{LAYOUTS, Layout, Offline, layout};
 pub const ID: &str = "pathos.test-plugin";
 pub const NAME: &str = "pathos test plugin";
 
+/// The names of a file that crashes or hangs when a host opens it. The test
+/// makes a copy with the name, so it changes no environment.
+pub const CRASH_FILE: &str = "crash.clap";
+pub const HANG_FILE: &str = "hang.clap";
+
 /// How loud the notes are, from 0 to 1.
 pub const GAIN: u32 = 1;
 /// The latency in frames. A change takes effect after a restart, for which
 /// the plugin asks.
 pub const LATENCY: u32 = 2;
 /// What goes wrong, which is one of the `FAULT_` values. It happens in the
-/// block in which the parameter is set.
+/// block in which the parameter is set. If it is set before the activation,
+/// it happens in the block with the frame [`FAULT_FRAME`].
 pub const FAULT: u32 = 3;
 /// How often the host called `on_main_thread`. The plugin asks for it when
 /// it starts. It cannot be set.
@@ -73,6 +80,16 @@ pub const REVERSED_RANGE: u32 = 11;
 /// If it is 1, the left channel of each block starts with the samples from
 /// which [`song::heard`] reads what the host says about the song.
 pub const SONG: u32 = 12;
+/// A frame, counted from the last reset.
+pub const FAULT_FRAME: u32 = 13;
+/// Where the plugin hangs before its first block, which is one of the
+/// `HANG_IN_` values.
+pub const HANG: u32 = 14;
+/// From the first of these frames up to the second one, the plugin plays
+/// [`DRONE`] without a note. They are counted from the last reset, and the
+/// sound comes later by the latency.
+pub const DRONE_START: u32 = 15;
+pub const DRONE_END: u32 = 16;
 
 pub const DEFAULT_GAIN: f64 = 0.5;
 pub const MAX_LATENCY: u32 = 4096;
@@ -89,7 +106,23 @@ pub const FAULT_FAILED: f64 = 5.0;
 /// The block is done, and the main thread hangs after it. It first starts
 /// another process and prints [`HANGS`].
 pub const FAULT_HANG_MAIN: f64 = 6.0;
-pub const HANGS: &str = "the main thread hangs";
+pub const HANGS: &str = "the plugin hangs";
+
+/// The plugin changes to the ports of [`ports::INPUTS`] while it is active,
+/// as with [`PORTS_NOW`]. The block is done once the host was told.
+pub const FAULT_PORTS: f64 = 7.0;
+
+/// In the flush of the parameters while the plugin is inactive, and in the
+/// activation.
+pub const HANG_IN_FLUSH: f64 = 1.0;
+pub const HANG_IN_ACTIVATION: f64 = 2.0;
+
+/// What the left channel gets for a drone; the right one gets minus half.
+pub const DRONE: f32 = 0.125;
+
+/// The plugin crashes or hangs as it loads a state with these first bytes.
+pub const STATE_CRASHES: &[u8; 8] = b"crashes!";
+pub const STATE_HANGS: &[u8; 8] = b"it hangs";
 
 /// What a note adds to the left channel, `age` frames after it starts; the
 /// right channel gets minus half of it. It is a ramp that starts again every
@@ -102,10 +135,10 @@ pub fn sample(age: u64, rate: u32, key: u8, velocity: f64, gain: f64) -> f32 {
 
 /// Each parameter: its identifier, name, largest value and whether the host
 /// cannot set it. The smallest value is always 0.
-const PARAMETERS: [(u32, &str, f64, bool); 12] = [
+const PARAMETERS: [(u32, &str, f64, bool); 16] = [
     (GAIN, "Gain", 1.0, false),
     (LATENCY, "Latency", MAX_LATENCY as f64, false),
-    (FAULT, "Fault", FAULT_HANG_MAIN, false),
+    (FAULT, "Fault", FAULT_PORTS, false),
     (CALLBACKS, "Callbacks", u32::MAX as f64, true),
     (OFFLINE, "Offline", 1.0, true),
     (PORTS, "Ports", (LAYOUTS.len() - 1) as f64, false),
@@ -115,6 +148,10 @@ const PARAMETERS: [(u32, &str, f64, bool); 12] = [
     (NO_RANGE, "No range", f64::NAN, false),
     (REVERSED_RANGE, "Reversed range", -1.0, false),
     (SONG, "Song", 1.0, false),
+    (FAULT_FRAME, "Fault frame", u32::MAX as f64, false),
+    (HANG, "Hang", HANG_IN_ACTIVATION, false),
+    (DRONE_START, "Drone start", u32::MAX as f64, false),
+    (DRONE_END, "Drone end", u32::MAX as f64, false),
 ];
 
 pub struct TestPlugin;
@@ -127,11 +164,21 @@ pub struct Shared<'a> {
     offline: AtomicU32,
     flushes: AtomicU32,
     parameter_count: AtomicU32,
+    has_state: bool,
     plays_song: AtomicBool,
+    /// The bits of a fault that was set before the activation, or 0.
+    fault: AtomicU64,
+    fault_frame: AtomicU32,
+    /// Whether the activation hangs.
+    hang_activation: AtomicBool,
+    drone_start: AtomicU32,
+    drone_end: AtomicU32,
     /// The layout that the main thread changes to.
     next_layout: AtomicU32,
     /// Whether the next `on_main_thread` changes the layout.
     change_now: AtomicBool,
+    /// Whether it has changed the layout.
+    changed: AtomicBool,
     /// Whether the next `on_main_thread` hangs.
     hang_main: AtomicBool,
     /// The saves that have not let a late block go on.
@@ -168,6 +215,13 @@ impl Shared<'_> {
             }
             PARAMETER_COUNT => self.parameter_count.store(value as u32, Ordering::Relaxed),
             SONG => self.plays_song.store(value == 1.0, Ordering::Relaxed),
+            FAULT_FRAME => self.fault_frame.store(value as u32, Ordering::Relaxed),
+            HANG if value == HANG_IN_FLUSH => hang(),
+            HANG => self
+                .hang_activation
+                .store(value == HANG_IN_ACTIVATION, Ordering::Relaxed),
+            DRONE_START => self.drone_start.store(value as u32, Ordering::Relaxed),
+            DRONE_END => self.drone_end.store(value as u32, Ordering::Relaxed),
             FAULT => return Some(value),
             _ => {}
         }
@@ -222,7 +276,7 @@ impl MainThread<'_> {
 
 /// Hangs after it has started another process, which must not outlive the
 /// host, and has printed [`HANGS`] to the standard error.
-fn hang_main() -> ! {
+fn hang() -> ! {
     let _child = std::process::Command::new("sleep").arg("600").spawn();
     eprintln!("{HANGS}");
     loop {
@@ -235,9 +289,10 @@ impl<'a> PluginMainThread<'a, Shared<'a>> for MainThread<'a> {
         self.shared.callbacks.fetch_add(1, Ordering::Relaxed);
         if self.shared.change_now.swap(false, Ordering::AcqRel) {
             self.change_layout();
+            self.shared.changed.store(true, Ordering::Release);
         }
         if self.shared.hang_main.load(Ordering::Acquire) {
-            hang_main();
+            hang();
         }
     }
 }
@@ -247,14 +302,16 @@ impl Plugin for TestPlugin {
     type Shared<'a> = Shared<'a>;
     type MainThread<'a> = MainThread<'a>;
 
-    fn declare_extensions(builder: &mut PluginExtensions<Self>, _shared: Option<&Shared<'_>>) {
+    fn declare_extensions(builder: &mut PluginExtensions<Self>, shared: Option<&Shared<'_>>) {
         builder
             .register::<PluginAudioPorts>()
             .register::<PluginLatency>()
             .register::<PluginNotePorts>()
             .register::<PluginParams>()
-            .register::<PluginRender>()
-            .register::<PluginState>();
+            .register::<PluginRender>();
+        if shared.is_none_or(|shared| shared.has_state) {
+            builder.register::<PluginState>();
+        }
     }
 }
 
@@ -262,7 +319,13 @@ impl Plugin for TestPlugin {
 pub struct TestEntry(PluginFactoryWrapper<Factory>);
 
 impl Entry for TestEntry {
-    fn new(_plugin_path: Option<&CStr>) -> Result<Self, EntryLoadError> {
+    fn new(plugin_path: Option<&CStr>) -> Result<Self, EntryLoadError> {
+        let path = plugin_path.and_then(|path| path.to_str().ok());
+        match path.and_then(|path| Path::new(path).file_name()?.to_str()) {
+            Some(CRASH_FILE) => std::process::abort(),
+            Some(HANG_FILE) => hang(),
+            _ => {}
+        }
         let descriptors = const { &LAYOUTS }.iter().map(descriptor);
         Ok(Self(PluginFactoryWrapper::new(Factory(
             descriptors.collect(),
@@ -310,7 +373,7 @@ impl PluginFactoryImpl for Factory {
         let (layout, descriptor) =
             descriptors.find(|(_, descriptor)| descriptor.id() == Some(plugin_id))?;
         if LAYOUTS.get(layout).is_some_and(|layout| layout.hangs) {
-            hang_main();
+            hang();
         }
         Some(PluginInstance::new::<TestPlugin>(
             host_info,
@@ -340,9 +403,16 @@ fn new_shared(host: HostSharedHandle<'_>, layout: usize) -> Shared<'_> {
         offline: AtomicU32::new(0),
         flushes: AtomicU32::new(0),
         parameter_count: AtomicU32::new(PARAMETERS.len() as u32),
+        has_state: LAYOUTS.get(layout).is_none_or(|layout| layout.has_state),
         plays_song: AtomicBool::new(false),
+        fault: AtomicU64::new(0),
+        fault_frame: AtomicU32::new(0),
+        hang_activation: AtomicBool::new(false),
+        drone_start: AtomicU32::new(0),
+        drone_end: AtomicU32::new(0),
         next_layout: AtomicU32::new(layout as u32),
         change_now: AtomicBool::new(false),
+        changed: AtomicBool::new(false),
         hang_main: AtomicBool::new(false),
         saves: Mutex::new(0),
         saved: Condvar::new(),
@@ -362,6 +432,8 @@ pub struct Processor<'a> {
     rate: u32,
     /// The end of the last block since the last reset.
     end: u64,
+    /// The frames since the last reset.
+    frame: u64,
     /// The layout after the activation.
     layout: &'static Layout,
     voices: Vec<Voice>,
@@ -407,6 +479,12 @@ impl Processor<'_> {
             left += sample(voice.age, self.rate, voice.key, voice.velocity, gain);
             voice.age += 1;
         }
+        let drone = [&self.shared.drone_start, &self.shared.drone_end]
+            .map(|frame| frame.load(Ordering::Relaxed).into());
+        if (drone[0]..drone[1]).contains(&self.frame) {
+            left += DRONE;
+        }
+        self.frame += 1;
         let frame = [left, left * -0.5];
         let length = self.delayed.len();
         let Some(delayed) = self.delayed.get_mut(self.position) else {
@@ -424,6 +502,9 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, MainThread<'a>> for Processor<'a> 
         shared: &'a Shared<'a>,
         config: PluginAudioConfiguration,
     ) -> Result<Self, PluginError> {
+        if shared.hang_activation.load(Ordering::Relaxed) {
+            hang();
+        }
         let latency = shared.latency.load(Ordering::Relaxed);
         if main_thread.active_latency.swap(latency, Ordering::Relaxed) != latency
             && let Some(extension) = main_thread.host.shared().get_extension::<HostLatency>()
@@ -443,6 +524,7 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, MainThread<'a>> for Processor<'a> 
         Ok(Self {
             shared,
             end: 0,
+            frame: 0,
             layout: main_thread.layout(),
             rate: config.sample_rate as u32,
             voices: Vec::with_capacity(256),
@@ -479,6 +561,11 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, MainThread<'a>> for Processor<'a> 
             .into_f32()
             .ok_or(PluginError::Message("no 32-bit output"))?;
         let mut fault = None;
+        let frame: u64 = self.shared.fault_frame.load(Ordering::Relaxed).into();
+        if (self.frame..self.frame + frames as u64).contains(&frame) {
+            let set_before = self.shared.fault.swap(0, Ordering::Relaxed);
+            fault = (set_before != 0).then(|| f64::from_bits(set_before));
+        }
         for batch in events.input.batch() {
             for event in batch.events() {
                 fault = self.handle(event).or(fault);
@@ -501,9 +588,14 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, MainThread<'a>> for Processor<'a> 
         }
         match fault {
             Some(FAULT_CRASH) => std::process::abort(),
-            Some(FAULT_HANG) => loop {
-                std::thread::park();
-            },
+            Some(FAULT_HANG) => hang(),
+            Some(FAULT_PORTS) => {
+                self.shared.changed.store(false, Ordering::Release);
+                self.shared.set(PORTS_NOW, layout(ports::INPUTS) as f64);
+                while !self.shared.changed.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+            }
             Some(FAULT_LATE) => self.shared.wait_for_a_save(),
             Some(FAULT_HANG_MAIN) => {
                 self.shared.hang_main.store(true, Ordering::Release);
@@ -524,6 +616,7 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, MainThread<'a>> for Processor<'a> 
 
     fn reset(&mut self) {
         self.end = 0;
+        self.frame = 0;
         self.voices.clear();
         self.delayed.fill([0.0; 2]);
         self.position = 0;
@@ -605,6 +698,11 @@ impl PluginStateImpl for MainThread<'_> {
         let mut latency = [0; 4];
         let mut layout = [0; 4];
         input.read_exact(&mut gain)?;
+        match &gain {
+            STATE_CRASHES => std::process::abort(),
+            STATE_HANGS => hang(),
+            _ => {}
+        }
         input.read_exact(&mut latency)?;
         input.read_exact(&mut layout)?;
         self.shared.set(GAIN, f64::from_le_bytes(gain));
@@ -649,7 +747,10 @@ impl PluginMainThreadParams for MainThread<'_> {
         match id.get() {
             GAIN => Some(shared.gain()),
             LATENCY => Some(count(&shared.latency)),
-            FAULT => Some(0.0),
+            FAULT | HANG => Some(0.0),
+            FAULT_FRAME => Some(count(&shared.fault_frame)),
+            DRONE_START => Some(count(&shared.drone_start)),
+            DRONE_END => Some(count(&shared.drone_end)),
             CALLBACKS => Some(count(&shared.callbacks)),
             OFFLINE => Some(count(&shared.offline)),
             FLUSHES => Some(count(&shared.flushes)),
@@ -682,7 +783,10 @@ impl PluginMainThreadParams for MainThread<'_> {
             if let Some(CoreEventSpace::ParamValue(change)) = event.as_core_event()
                 && let Some(id) = change.param_id()
             {
-                self.shared.set(id.get(), change.value());
+                let fault = self.shared.set(id.get(), change.value());
+                if let Some(fault) = fault {
+                    self.shared.fault.store(fault.to_bits(), Ordering::Relaxed);
+                }
             }
         }
     }

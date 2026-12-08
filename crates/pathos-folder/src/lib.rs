@@ -166,6 +166,15 @@ pub fn copy(
     check(Some(to), references)
 }
 
+/// The state of a plugin in `folder`, once its file is checked.
+pub fn load_state(
+    folder: Option<&AssetFolder>,
+    state: ContentHash,
+) -> Result<PluginState, FolderError> {
+    let folder = folder.ok_or(FolderError::Unsaved)?;
+    Ok(folder.load_state(StateId::from_bytes(state.to_bytes()))?)
+}
+
 /// The audio of `asset` in `folder`, once its file and its numbers are
 /// checked, for a render to play.
 pub fn load_audio(

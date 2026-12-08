@@ -27,6 +27,18 @@ const CRATES: &[(&str, &[&str])] = &[
     ("pathos-playback", &["pathos-core", "pathos-render"]),
     ("pathos-plugin-ipc", &[]),
     ("pathos-plugin-host", &["pathos-plugin-ipc"]),
+    // It starts processes, so only the window may use it, and no agent can
+    // (ADR 41). The tests with the real host are in pathos-plugin-host.
+    (
+        "pathos-plugins",
+        &[
+            "pathos-assets",
+            "pathos-core",
+            "pathos-folder",
+            "pathos-plugin-ipc",
+            "pathos-render",
+        ],
+    ),
     // Only the tests of pathos-plugin-host use it, so it is never shipped.
     ("pathos-test-plugin", &[]),
     ("pathos-reaper", &["pathos-core", "pathos-render"]),
@@ -44,6 +56,7 @@ const CRATES: &[(&str, &[&str])] = &[
             "pathos-core",
             "pathos-folder",
             "pathos-playback",
+            "pathos-plugins",
             "pathos-render",
         ],
     ),
@@ -70,16 +83,16 @@ const LAYERS: &[&[&str]] = &[
     &["editor", "theme"],
     &["controller"],
     // The views that gpui draws.
-    &["agent"],
+    &["agent", "plugin_panel"],
 ];
 
 /// The modules that draw with gpui. The others are plain Rust, so their
 /// tests need no window.
-const VIEWS: &[&str] = &["agent", "theme"];
+const VIEWS: &[&str] = &["agent", "plugin_panel", "theme"];
 
 /// Uses of `main.rs` from a module that are allowed: the window's view,
 /// whose `Context` a view of a part of the window draws in.
-const ROOT_ITEMS: &[(&str, &str)] = &[("agent", "Pathos")];
+const ROOT_ITEMS: &[(&str, &str)] = &[("agent", "Pathos"), ("plugin_panel", "Pathos")];
 
 #[test]
 fn crates_depend_only_on_the_crates_below_them() {

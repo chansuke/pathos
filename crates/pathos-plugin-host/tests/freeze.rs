@@ -1,0 +1,625 @@
+//! Freezing tracks with the real host process and the test plugin (ADR 41).
+//! The sound that they expect comes from the plugin's formula and the notes,
+//! and never from another render. `fast_freeze.rs` has quick tests that need
+//! no such sound. The slow search is here, so that it waits while the other
+//! slow tests run.
+
+#![expect(
+    clippy::unwrap_used,
+    reason = "helpers outside #[test] functions fail the test by panicking"
+)]
+
+mod scratch;
+mod studio;
+mod watched;
+
+use std::fs;
+use std::sync::Arc;
+use std::sync::mpsc;
+use std::time::Duration;
+
+use pathos_assets::MAX_STATE_BYTES;
+use pathos_core::{Document, Project};
+use pathos_folder::load_audio;
+use pathos_plugin_ipc::block::Frame;
+use pathos_plugins::Cancel;
+use pathos_plugins::find::{Catalog, PluginSearch, System, scan};
+use pathos_plugins::freeze::{
+    FreezeEnd, FreezeError, FreezeLimits, FreezeProgress, FreezeRequest, StaleFreeze, freeze,
+};
+use pathos_plugins::jobs::{JobNews, Jobs, NotFrozen, Outcome};
+use pathos_render::Samples;
+use pathos_test_plugin::ports::{MONO_MAIN, NO_STATE, REAL_TIME_ONLY};
+use pathos_test_plugin::{
+    CRASH_FILE, DEFAULT_GAIN, DRONE, DRONE_END, DRONE_START, FAULT, FAULT_CRASH, FAULT_FRAME,
+    FAULT_HANG, FAULT_PORTS, GAIN, HANG, HANG_FILE, HANG_IN_ACTIVATION, ID, LATENCY, MAX_LATENCY,
+    sample,
+};
+use proptest::prelude::*;
+use proptest::sample::select;
+use proptest::test_runner::{Config, TestRunner};
+
+use crate::scratch::{Scratch, find, search};
+use crate::studio::{RATE, Studio};
+use crate::watched::Watched;
+
+const SECOND: u64 = RATE as u64;
+
+/// A sample up to this level is quiet.
+const QUIET: f32 = 1.0 / 1_048_576.0;
+
+impl Studio {
+    fn project(&self) -> &Project {
+        self.document.history().present()
+    }
+}
+
+/// A state that the test plugin loads.
+fn state(gain: f64, latency: u32) -> Vec<u8> {
+    let layout = 0u32.to_le_bytes();
+    [&gain.to_le_bytes()[..], &latency.to_le_bytes(), &layout].concat()
+}
+
+fn frame(left: f32) -> Frame {
+    [left, left * -0.5]
+}
+
+fn is_loud(frame: &Frame) -> bool {
+    frame.iter().any(|sample| sample.abs() > QUIET)
+}
+
+/// What track 0 plays with this gain, up to the last frame that is not quiet.
+/// The plugin adds the notes in the order in which they start, and at one
+/// frame in the order of their keys.
+fn expected(project: &Project, gain: f64) -> Vec<Frame> {
+    let map = project.tempo_map();
+    let frame_of = |tick| u64::try_from(map.sample_of(SECOND, tick)).unwrap();
+    let mut notes: Vec<_> = project
+        .clips()
+        .iter()
+        .filter(|clip| clip.track == 0)
+        .flat_map(|clip| project.notes(clip.id).map(move |note| (clip.start, note)))
+        .map(|(start, note)| {
+            let start = start + note.start;
+            let frames = frame_of(start)..frame_of(start + note.length);
+            (frames, note.pitch, f64::from(note.velocity) / 127.0)
+        })
+        .collect();
+    notes.sort_by_key(|(frames, key, _)| (frames.start, *key));
+    let end = notes.iter().map(|(frames, ..)| frames.end).max();
+    let mut sound: Vec<_> = (0..end.unwrap_or(0))
+        .map(|at| {
+            let mut left = 0.0;
+            for (frames, key, velocity) in &notes {
+                if frames.contains(&at) {
+                    left += sample(at - frames.start, RATE, *key, *velocity, gain);
+                }
+            }
+            frame(left)
+        })
+        .collect();
+    let kept = sound.iter().rposition(is_loud).map_or(1, |last| last + 1);
+    sound.resize(kept, [0.0; 2]);
+    sound
+}
+
+/// Compares every frame, and does not print all of them.
+fn check(sound: &[Frame], expected: &[Frame]) {
+    let differs = sound.iter().zip(expected).position(|(a, b)| a != b);
+    if let Some(at) = differs {
+        panic!("frame {at} is {:?} and not {:?}", sound[at], expected[at]);
+    }
+    assert_eq!(sound.len(), expected.len());
+}
+
+/// A song of this test: what is set, the blocks and the notes.
+#[derive(Clone, Debug)]
+struct Song {
+    block: usize,
+    state: Option<(f64, u32)>,
+    gain: Option<f64>,
+    latency: Option<u32>,
+    lines: Vec<String>,
+}
+
+fn a_song() -> impl Strategy<Value = Song> {
+    let gain = || select(vec![0.0, 0.1, 0.25, 1.0]);
+    let latency = || select(vec![0, 1, 511, 512, 700, MAX_LATENCY]);
+    let tempo = (0..8u64, select(vec![20_000, 333_333, 500_000, 700_001]))
+        .prop_map(|(step, tempo)| format!("set-tempo {} {tempo}", step * 333));
+    let note =
+        (0..12u64, 1..700u64, 55..60u8, 1..=127u8).prop_map(|(step, length, key, velocity)| {
+            format!("add-note 0 {} {length} {key} {velocity}", step * 240)
+        });
+    (
+        select(vec![1usize, 100, 512, 8192]),
+        prop::option::of((gain(), latency())),
+        prop::option::of(gain()),
+        prop::option::of(latency()),
+        prop::collection::vec(tempo, 0..4),
+        prop::collection::vec(note, 0..12),
+    )
+        .prop_map(|(block, state, gain, latency, tempo, notes)| Song {
+            block,
+            state,
+            gain,
+            latency,
+            lines: [tempo, notes].concat(),
+        })
+}
+
+#[test]
+fn every_frame_is_that_of_the_notes_and_the_mixer_changes_none() {
+    let studio = std::cell::RefCell::new(Studio::new("every-frame", ID, &[]));
+    let start = studio.borrow().document.clone();
+    let run = |song: Song| {
+        let mut studio = studio.borrow_mut();
+        studio.document = start.clone();
+        // Other tests have the usual end. Every song ends within 3 seconds, so
+        // this one is enough to have all of its frames. Blocks of one frame
+        // are slow, so they have a shorter one.
+        let millis =
+            |short, long| Duration::from_millis(if song.block == 1 { short } else { long });
+        studio.limits = FreezeLimits {
+            block: song.block,
+            quiet: millis(20, 200),
+            tail: millis(100, 1000),
+            total: Duration::from_secs(4),
+            ..FreezeLimits::default()
+        };
+        for line in &song.lines {
+            // A note that overlaps another one is refused.
+            let _ = studio.document.edit(line.parse().unwrap());
+        }
+        if let Some((gain, latency)) = song.state {
+            studio.set_state(state(gain, latency));
+        }
+        if let Some(gain) = song.gain {
+            studio.set(&[(GAIN, gain)]);
+        }
+        if let Some(latency) = song.latency {
+            studio.set(&[(LATENCY, latency.into())]);
+        }
+        let gain = song.gain.or(song.state.map(|(gain, _)| gain));
+        let expected = expected(studio.project(), gain.unwrap_or(DEFAULT_GAIN));
+        let (sound, end) = studio.freeze();
+        check(&sound, &expected);
+        assert_eq!(end, FreezeEnd::Quiet);
+
+        studio.edit(&[
+            "add-track",
+            "add-clip 1 0 9600000",
+            "solo-track 1",
+            "mute-track 0",
+            "set-track-volume 0 7",
+            "set-track-pan 0 9",
+            "set-master-volume 0",
+        ]);
+        let (sound, _) = studio.freeze();
+        check(&sound, &expected);
+        Ok(())
+    };
+    // Each try to make a failure smaller starts two hosts.
+    let config = Config {
+        cases: 32,
+        max_shrink_iters: 32,
+        ..Config::default()
+    };
+    TestRunner::new(config).run(&a_song(), run).unwrap();
+    studio.into_inner().close();
+}
+
+#[test]
+fn a_mono_plugin_plays_on_both_sides() {
+    let mut studio = Studio::new("mono", MONO_MAIN, &["add-note 0 0 480 60 100"]);
+    let left = expected(studio.project(), DEFAULT_GAIN);
+    let both: Vec<_> = left.into_iter().map(|[left, _]| [left; 2]).collect();
+    check(&studio.freeze().0, &both);
+    studio.close();
+}
+
+#[test]
+fn the_state_comes_first_and_no_state_is_not_an_empty_one() {
+    let mut studio = Studio::new("state", ID, &["add-note 0 100 480 60 100"]);
+    let check_gain = |studio: &mut Studio, gain| {
+        let expected = expected(studio.project(), gain);
+        check(&studio.freeze().0, &expected);
+    };
+    check_gain(&mut studio, DEFAULT_GAIN);
+    studio.set(&[(GAIN, 0.75)]);
+    check_gain(&mut studio, 0.75);
+    studio.set_state(state(0.125, 64));
+    check_gain(&mut studio, 0.125);
+    studio.set(&[(GAIN, 0.25)]);
+    check_gain(&mut studio, 0.25);
+
+    // The largest state there is. The plugin ignores the bytes after its own.
+    let mut largest = state(0.5, 0);
+    largest.resize(MAX_STATE_BYTES, 7);
+    studio.set_state(largest);
+    check_gain(&mut studio, 0.5);
+
+    let not_loaded = "the plugin could not load the state";
+    let empty = studio.set_state(Vec::new());
+    assert_eq!(studio.failure("cannot load its state"), not_loaded);
+    let damaged = studio.folder().state_file(empty.id());
+    fs::write(&damaged, "damaged").unwrap();
+    let error = studio.error();
+    assert!(matches!(error, FreezeError::Folder(_)), "{error:?}");
+    studio.close();
+}
+
+/// Each value must fit, and those of a plugin without a state are refused and
+/// not left out.
+#[test]
+fn values_that_the_plugin_cannot_get_fail_the_freeze() {
+    for (name, id, values, expected) in [
+        (
+            "unknown",
+            ID,
+            &[(GAIN, 0.5), (999, 0.5)][..],
+            "the plugin has no parameter 999",
+        ),
+        (
+            "range",
+            ID,
+            &[(GAIN, 1.5)],
+            "parameter 1 cannot be 1.5: it is from 0 to 1",
+        ),
+        (
+            "no-state",
+            NO_STATE,
+            &[(GAIN, 0.25)],
+            "the plugin cannot save its state, so CLAP does not let a host restore its parameters",
+        ),
+    ] {
+        let mut studio = Studio::new(name, id, &["add-note 0 0 480 60 100"]);
+        studio.set(values);
+        assert_eq!(studio.failure("cannot set its parameters"), expected);
+        // Without the values it plays as it is.
+        studio.edit(&[&format!("set-plugin 0 clap {id}")]);
+        let expected = expected_default(&studio);
+        check(&studio.freeze().0, &expected);
+        studio.close();
+    }
+}
+
+fn expected_default(studio: &Studio) -> Vec<Frame> {
+    expected(studio.project(), DEFAULT_GAIN)
+}
+
+/// The sound is as long as the limits say, at every edge of them.
+#[test]
+fn a_freeze_ends_when_the_plugin_is_quiet_or_at_a_limit() {
+    let mut studio = Studio::new("ends", ID, &[]);
+    let nothing = vec![[0.0; 2]];
+    assert_eq!(studio.freeze(), (nothing.clone(), FreezeEnd::Quiet));
+
+    // It plays without a note, with a latency, and not right from the start.
+    // Frames of silence before the sound stay.
+    studio.set(&[(LATENCY, 100.0), (DRONE_START, 3000.0), (DRONE_END, 5000.0)]);
+    let mut drone = vec![[0.0; 2]; 3000];
+    drone.resize(5000, frame(DRONE));
+    let (sound, end) = studio.freeze();
+    check(&sound, &drone);
+    assert_eq!(end, FreezeEnd::Quiet);
+
+    // It plays on after the note, up to 30 seconds, and is cut there.
+    let mut longest = vec![frame(DRONE); 30 * SECOND as usize];
+    studio.set(&[(DRONE_START, 0.0), (DRONE_END, f64::from(u32::MAX))]);
+    let (sound, end) = studio.freeze();
+    check(&sound, &longest);
+    assert_eq!(end, FreezeEnd::Cut);
+    // A clip and a note of another track change nothing.
+    studio.edit(&[
+        "add-track",
+        "add-clip 1 0 960000",
+        "add-note 1 900000 1 60 1",
+    ]);
+    assert_eq!(studio.freeze().0.len(), longest.len());
+    studio.limits.tail = Duration::from_secs(3);
+    longest.truncate(3 * SECOND as usize);
+    check(&studio.freeze().0, &longest);
+
+    // Sound that comes back after five quiet seconds is too late.
+    let seconds = |frames: u64| f64::from(u32::try_from(frames).unwrap());
+    studio.limits = FreezeLimits::default();
+    for (start, kept) in [(5 * SECOND - 1, 5 * SECOND), (5 * SECOND, 1)] {
+        studio.set(&[
+            (DRONE_START, seconds(start)),
+            (DRONE_END, seconds(start + 1)),
+        ]);
+        let (sound, end) = studio.freeze();
+        assert_eq!((sound.len() as u64, end), (kept, FreezeEnd::Quiet));
+    }
+    studio.close();
+}
+
+/// A limit on the whole length cuts only the tail, never a note.
+#[test]
+fn the_last_note_can_end_at_the_longest_length() {
+    // A beat is half a second.
+    let mut studio = Studio::new("longest", ID, &["add-note 0 0 1920 60 127"]);
+    studio.limits.total = Duration::from_secs(1);
+    let (sound, end) = studio.freeze();
+    check(&sound, &expected_default(&studio));
+    assert_eq!((sound.len(), end), (48_000, FreezeEnd::Cut));
+    studio.edit(&["remove-note 0 0 60", "add-note 0 0 1921 60 127"]);
+    let error = studio.error();
+    assert!(matches!(error, FreezeError::TooLong(_)), "{error:?}");
+    studio.close();
+}
+
+/// The latency is known before the first block, in which the fault is.
+#[test]
+fn a_latency_over_the_limit_fails_before_the_first_block() {
+    let mut studio = Studio::new("latency", ID, &["add-note 0 0 480 60 100"]);
+    studio.limits.latency = Duration::from_millis(10);
+    studio.set(&[(LATENCY, 480.0)]);
+    check(&studio.freeze().0, &expected_default(&studio));
+    studio.set(&[(LATENCY, 481.0), (FAULT, FAULT_CRASH)]);
+    assert_eq!(
+        studio.failure("cannot prepare it"),
+        "its latency is 0.010 s, and at most 0.01 s are supported"
+    );
+    studio.close();
+}
+
+#[test]
+fn a_plugin_that_changes_its_ports_fails_the_freeze() {
+    let mut studio = Studio::new("ports", ID, &["add-note 0 0 4800 60 100"]);
+    // Before the first block, the host activates it again.
+    studio.edit(&["set-plugin 0 clap pathos.test-plugin.becomes-inputs-later"]);
+    check(&studio.freeze().0, &expected_default(&studio));
+    studio.edit(&[&format!("set-plugin 0 clap {ID}")]);
+    studio.set(&[(FAULT, FAULT_PORTS), (FAULT_FRAME, 10_500.0)]);
+    let error = studio.error().to_string();
+    assert!(error.contains(": cannot render it from frame "), "{error}");
+    studio.edit(&[&format!("set-plugin 0 clap {REAL_TIME_ONLY}")]);
+    assert_eq!(
+        studio.failure("cannot prepare it"),
+        "the plugin works only in real time, so it cannot be frozen"
+    );
+    studio.close();
+}
+
+/// A plugin that hangs without a cancel is ended at the limit of its step,
+/// which this test waits for.
+#[test]
+fn a_limit_ends_the_freeze_of_a_plugin_that_hangs() {
+    for (name, parameter, step, expected) in [
+        (
+            "activation",
+            (HANG, HANG_IN_ACTIVATION),
+            "cannot prepare it",
+            "the plugin host did not answer in time",
+        ),
+        (
+            "block",
+            (FAULT, FAULT_HANG),
+            "cannot render it from frame 0 on",
+            "the plugin did not finish in time",
+        ),
+    ] {
+        let mut studio = Studio::new(&format!("limit-{name}"), ID, &[]);
+        // Nothing cancels this freeze.
+        studio.cancel = Cancel::new().unwrap();
+        studio.set(&[parameter]);
+        // The scan has a limit of its own.
+        studio.catalog = studio.try_freeze_of_another_plugin();
+        let limit = Duration::from_secs(3);
+        (studio.limits.request, studio.limits.render_block) = (limit, limit);
+        assert_eq!(studio.failure(step), expected, "{name}");
+        studio.close();
+    }
+}
+
+impl Studio {
+    /// A catalog, from a freeze that fails once it has one.
+    fn try_freeze_of_another_plugin(&self) -> Option<Arc<Catalog>> {
+        let mut document = Document::default();
+        for line in ["add-track", "set-plugin 0 clap missing"] {
+            document.edit(line.parse().unwrap()).unwrap();
+        }
+        let request = FreezeRequest::new(&document, 0, Some(self.folder()), None).unwrap();
+        let search = PluginSearch {
+            program: self
+                .watched
+                .program(env!("CARGO_BIN_EXE_pathos-plugin-host")),
+            system: System::CURRENT,
+            folders: vec![self.plugins()],
+        };
+        let done = freeze(request, &search, None, &self.limits, &self.cancel, |_| {});
+        assert!(matches!(done.result, Err(FreezeError::NotFound { .. })));
+        done.catalog
+    }
+}
+
+impl Studio {
+    fn jobs(&self) -> Jobs {
+        Jobs::new(Ok(PluginSearch {
+            program: self
+                .watched
+                .program(env!("CARGO_BIN_EXE_pathos-plugin-host")),
+            system: System::CURRENT,
+            folders: vec![self.plugins()],
+        }))
+    }
+
+    /// Starts a freeze as the window does.
+    fn start(&self, jobs: &mut Jobs) -> mpsc::Receiver<JobNews> {
+        let job = jobs.freeze(&self.document, 0, Some(self.folder()), None);
+        let (sender, news) = mpsc::channel();
+        let say = move |it| {
+            let _ = sender.send(it);
+        };
+        job.unwrap().start(say).unwrap();
+        news
+    }
+
+    /// Takes everything that the job says, and gives what comes of its end.
+    fn hear(&self, jobs: &mut Jobs, news: &mpsc::Receiver<JobNews>) -> Vec<Outcome> {
+        let folder = self.folder();
+        let outcomes = news
+            .iter()
+            .map(|it| jobs.hear(it, &self.document, Some(&folder)));
+        outcomes
+            .filter(|outcome| !matches!(outcome, Outcome::Nothing))
+            .collect()
+    }
+}
+
+/// The edits of a user while the plugin renders do not stop it. The result is
+/// stored, and whether it fits is found at the end.
+#[test]
+fn a_job_gives_an_edit_only_if_the_track_still_plays_the_same() {
+    let mut studio = Studio::new("jobs", ID, &["add-note 0 0 480 60 100"]);
+    let mut jobs = studio.jobs();
+    let news = studio.start(&mut jobs);
+    studio.edit(&["remove-note 0 0 60", "add-note 0 0 480 60 99"]);
+    let outcomes = studio.hear(&mut jobs, &news);
+    let [
+        Outcome::Frozen {
+            track: 0,
+            result: Err(NotFrozen::Stale(stale)),
+        },
+    ] = &outcomes[..]
+    else {
+        panic!("{outcomes:?}");
+    };
+    assert_eq!(*stale, StaleFreeze::TrackChanged);
+    assert_eq!(
+        studio.stored().len(),
+        1,
+        "it is stored, but nothing names it"
+    );
+
+    let news = studio.start(&mut jobs);
+    studio.edit(&[
+        "remove-note 0 0 60",
+        "add-note 0 0 480 60 99",
+        "mute-track 0",
+    ]);
+    let outcomes = studio.hear(&mut jobs, &news);
+    let [
+        Outcome::Frozen {
+            track: 0,
+            result: Ok(ready),
+        },
+    ] = &outcomes[..]
+    else {
+        panic!("{outcomes:?}");
+    };
+    studio.document.edit(ready.edit.unwrap()).unwrap();
+    let freeze = studio.project().plugin(0).unwrap().freeze.unwrap();
+    let audio = load_audio(Some(&studio.folder()), &freeze).unwrap();
+    let Samples::Stereo(sound) = &audio.samples else {
+        panic!("mono");
+    };
+    check(sound, &expected_default(&studio));
+    assert_eq!(jobs.running(), None);
+    studio.close();
+}
+
+/// The window drops its jobs when it closes. A hang of the plugin does not
+/// keep its processes, and nothing but the drop cancels here.
+#[test]
+fn no_process_outlives_the_jobs_of_the_window() {
+    let (hung, hangs) = mpsc::channel();
+    let mut studio = Studio::with("jobs-drop", ID, &[], move || {
+        let _ = hung.send(());
+    });
+    studio.set(&[(HANG, HANG_IN_ACTIVATION)]);
+    let mut jobs = studio.jobs();
+    let news = studio.start(&mut jobs);
+    hangs.recv_timeout(Duration::from_secs(15)).unwrap();
+    drop(jobs);
+    studio.watched.check_that_all_ended();
+    let said = news.iter().count();
+    assert!(said > 0, "the thread has ended with a result");
+    fs::remove_dir_all(&studio.path).unwrap();
+}
+
+/// A plugin that crashes is not replaced by another copy of it. A file that
+/// is gone is searched for again.
+#[test]
+fn the_first_copy_is_used_until_its_file_is_gone() {
+    let mut studio = Studio::new("copies", ID, &["add-note 0 0 480 60 100"]);
+    let first = studio.plugins().join("test.clap");
+    let second = studio.plugins().join("zzz.clap");
+    fs::copy(&first, &second).unwrap();
+    studio.freeze();
+    assert_eq!(studio.catalog.as_ref().unwrap().problems, []);
+    fs::write(&first, "not a plugin any more").unwrap();
+    let failure = studio.failure("cannot load it");
+    assert!(failure.contains("is not a CLAP plugin"), "{failure}");
+    fs::remove_file(&first).unwrap();
+    let before = studio.catalog.clone();
+    check(&studio.freeze().0, &expected_default(&studio));
+    let found = studio.catalog.as_ref().unwrap();
+    assert_ne!(Some(found), before.as_ref());
+    assert!(found.plugins.iter().all(|plugin| plugin.file == second));
+    studio.close();
+}
+
+/// The stored asset is read again and checked before there is a result, so
+/// damage between the two is found.
+#[test]
+fn an_asset_that_is_damaged_after_it_was_stored_gives_no_result() {
+    let mut studio = Studio::new("damaged", ID, &["add-note 0 0 480 60 100"]);
+    let done = studio.try_freeze(|step| {
+        if step == FreezeProgress::Checking {
+            let [stored] = &studio.stored()[..] else {
+                panic!("one asset is stored");
+            };
+            let mut bytes = fs::read(stored).unwrap();
+            *bytes.last_mut().unwrap() ^= 1;
+            fs::write(stored, bytes).unwrap();
+        }
+    });
+    let error = done.result.unwrap_err();
+    assert!(matches!(error, FreezeError::Folder(_)), "{error:?}");
+
+    // The next freeze stores it again.
+    check(&studio.freeze().0, &expected_default(&studio));
+    studio.close();
+}
+
+#[test]
+fn a_folder_that_cannot_be_written_gives_no_result() {
+    let mut studio = Studio::new("folder", ID, &["add-note 0 0 480 60 100"]);
+    let folder = studio.folder();
+    fs::write(folder.path(), "a file in its place").unwrap();
+    let error = studio.error().to_string();
+    let expected = format!("cannot store the sound in {}: ", folder.path().display());
+    assert!(error.starts_with(&expected), "{error}");
+    fs::remove_file(folder.path()).unwrap();
+    check(&studio.freeze().0, &expected_default(&studio));
+    studio.close();
+}
+
+#[test]
+fn a_file_that_crashes_or_hangs_does_not_stop_the_scan() {
+    let scratch = Scratch::new("faults");
+    let watched = Watched::new("find-faults", || {});
+    let crash = scratch.plugin(CRASH_FILE);
+    let hang = scratch.plugin(HANG_FILE);
+    let good = scratch.plugin("later.clap");
+    let search = search(&watched, vec![scratch.0.clone()]);
+    // The limit of the file that hangs is waited for.
+    let limit = Duration::from_secs(5);
+    let catalog = scan(&search, limit, &Cancel::new().unwrap()).unwrap();
+    watched.check_that_all_ended();
+    assert_eq!(find(&catalog, ID), Some(good));
+    let [crashed, hung] = &catalog.problems[..] else {
+        panic!("{:?}", catalog.problems);
+    };
+    assert_eq!((&crashed.place, &hung.place), (&crash, &hang));
+    assert!(
+        crashed
+            .reason
+            .starts_with("the plugin host ended: signal: 6"),
+        "{crashed}"
+    );
+    assert_eq!(hung.reason, "the plugin host did not answer in time");
+}

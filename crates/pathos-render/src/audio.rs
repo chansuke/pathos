@@ -34,6 +34,28 @@ pub fn find(assets: &Assets, asset: &AssetRef) -> Result<Arc<Audio>, AudioError>
     })
 }
 
+/// The audio of `asset` at `rate`, as a score plays it. A minute takes about
+/// half a second, and audio that has the rate already is not copied. So a
+/// thread that may wait can convert audio before a score needs it.
+pub fn at_rate(
+    asset: &AssetRef,
+    audio: Arc<Audio>,
+    rate: NonZeroU32,
+) -> Result<Arc<Audio>, AudioError> {
+    if audio.rate == rate {
+        return Ok(audio);
+    }
+    let converted = audio.at(rate).map_err(|error| AudioError {
+        hash: asset.hash,
+        problem: AudioProblem::Conversion {
+            from: audio.rate,
+            to: rate,
+            error,
+        },
+    })?;
+    Ok(Arc::new(converted))
+}
+
 impl Audio {
     fn at(&self, rate: NonZeroU32) -> Result<Self, ResampleError> {
         let samples = match &self.samples {
@@ -96,18 +118,7 @@ impl AudioCache {
         if let Some(audio) = self.audio.get(&key).and_then(Weak::upgrade) {
             return Ok(audio);
         }
-        let mut audio = load(asset)?;
-        if audio.rate != rate {
-            let converted = audio.at(rate).map_err(|error| AudioError {
-                hash: asset.hash,
-                problem: AudioProblem::Conversion {
-                    from: audio.rate,
-                    to: rate,
-                    error,
-                },
-            })?;
-            audio = Arc::new(converted);
-        }
+        let audio = at_rate(asset, load(asset)?, rate)?;
         self.audio.insert(key, Arc::downgrade(&audio));
         Ok(audio)
     }
@@ -200,6 +211,22 @@ mod tests {
         let other = get(&asset('b'), LOW).unwrap();
         assert!(!Arc::ptr_eq(&low, &other));
         assert_eq!(loads, 3);
+    }
+
+    /// A score takes audio that was converted for its rate as it is.
+    #[test]
+    fn audio_that_was_converted_before_is_what_a_score_plays() {
+        let mut cache = AudioCache::default();
+        let asset = asset('a');
+        let before = audio(0.5);
+        let same = at_rate(&asset, before.clone(), LOW).unwrap();
+        assert!(Arc::ptr_eq(&same, &before));
+        let converted = at_rate(&asset, before.clone(), HIGH).unwrap();
+        let load = |audio: &Arc<Audio>| Ok::<_, AudioError>(audio.clone());
+        let played = cache.get(&asset, HIGH, |_| load(&converted)).unwrap();
+        assert!(Arc::ptr_eq(&played, &converted));
+        let played = AudioCache::default().get(&asset, HIGH, |_| load(&before));
+        assert_eq!(played.unwrap(), converted);
     }
 
     /// The cache frees what nothing else uses, forgets it when it is

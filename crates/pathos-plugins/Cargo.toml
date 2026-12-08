@@ -1,0 +1,23 @@
+[package]
+name = "pathos-plugins"
+description = "Finds the installed plugins for pathos and freezes tracks with them, in host processes of their own (ADR 41)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+pathos-assets = { path = "../pathos-assets", version = "0.1.0" }
+pathos-core = { path = "../pathos-core", version = "0.1.0" }
+pathos-folder = { path = "../pathos-folder", version = "0.1.0" }
+pathos-plugin-ipc = { path = "../pathos-plugin-ipc", version = "0.1.0" }
+pathos-render = { path = "../pathos-render", version = "0.1.0" }
+
+[dev-dependencies]
+pathos-measure = { path = "../pathos-measure", version = "0.1.0" }
+proptest = "1"
+
+[lints]
+workspace = true

@@ -283,9 +283,14 @@ impl Editor {
 
     /// Handles `input` and returns whether the project changed.
     pub fn handle(&mut self, input: Input) -> bool {
-        let Some(edit) = self.edit_for(input) else {
-            return false;
-        };
+        match self.edit_for(input) {
+            Some(edit) => self.edit(edit),
+            None => false,
+        }
+    }
+
+    /// Makes `edit` and returns whether the project changed.
+    pub fn edit(&mut self, edit: Edit) -> bool {
         let next_clip_id = self.history().next_clip_id();
         self.rejected = self.document.edit(edit).err();
         if self.rejected.is_none() {
@@ -303,6 +308,16 @@ impl Editor {
         }
     }
 
+    /// What lies under a point of the window.
+    pub fn hit(&self, x: f32, y: f32) -> Hit {
+        if layout::master_rect(self.width).contains(x, y) {
+            let fader = Fader::Master;
+            return Hit::Volume { fader };
+        }
+        let project = self.history().present();
+        layout::hit(project, &self.view(), self.selected(), x, y)
+    }
+
     /// The edit `input` makes, if any, after updating the selection, the drag
     /// and the pointer.
     fn edit_for(&mut self, input: Input) -> Option<Edit> {
@@ -311,14 +326,7 @@ impl Editor {
         match input {
             Input::Down { x, y, clicks } => {
                 self.pointer = (x, y);
-                let hit = if layout::master_rect(self.width).contains(x, y) {
-                    Hit::Volume {
-                        fader: Fader::Master,
-                    }
-                } else {
-                    layout::hit(project, &view, self.selected(), x, y)
-                };
-                match hit {
+                match self.hit(x, y) {
                     Hit::Lane { track, tick } if clicks == 2 => {
                         Some(Edit::Apply(Command::AddClip {
                             track,
@@ -385,7 +393,8 @@ impl Editor {
                         start,
                         pitch: pitch.into(),
                     })),
-                    Hit::Nothing => None,
+                    // The controller opens its panel.
+                    Hit::Plugin { .. } | Hit::Nothing => None,
                 }
             }
             Input::Move { x, y } => {
@@ -540,6 +549,29 @@ mod tests {
     fn click(editor: &mut Editor, (x, y): (f32, f32), clicks: usize) {
         editor.handle(Input::Down { x, y, clicks });
         editor.handle(Input::Up { x, y });
+    }
+
+    /// The edit of a finished freeze or of the plugin panel, which no gesture
+    /// makes. A click on the plugin of a track is none.
+    #[test]
+    fn an_edit_from_outside_is_made_as_a_gesture_is() {
+        let mut editor = Editor::default();
+        let edit = |line: &str| line.parse::<Edit>().unwrap();
+        assert!(editor.edit(edit("add-track")));
+        assert!(!editor.edit(edit("remove-plugin 0")));
+        assert_eq!(editor.rejected(), Some(EditError::NoPlugin));
+        let (x, y) = center(crate::layout::plugin_rect(0));
+        assert_eq!(editor.hit(x, y), Hit::Plugin { track: 0 });
+        click(&mut editor, (x, y), 1);
+        click(&mut editor, (x, y), 2);
+        let (x, y) = center(master_rect(WINDOW_WIDTH));
+        let master = Hit::Volume {
+            fader: Fader::Master,
+        };
+        assert_eq!(editor.hit(x, y), master);
+        assert!(editor.edit(edit("set-plugin 0 clap a")));
+        assert_eq!(editor.rejected(), None);
+        assert_eq!(editor.document().save(), "add-track\nset-plugin 0 clap a\n");
     }
 
     #[test]
