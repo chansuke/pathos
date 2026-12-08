@@ -98,9 +98,20 @@ latency that the plugin reports. A restart that the plugin asks for during
 playback is done between blocks, and the app is told the new latency; during
 a freeze it is put off.
 
-At first, the host takes only instruments: no audio input, one output that is
-stereo or mono, and notes in CLAP's form or as MIDI. A mono output plays on
-both sides. Other plugins are refused with the reason.
+At first, the host takes only instruments: a main output that is stereo or
+mono, and notes in CLAP's form or as MIDI. The main output is the one with
+CLAP's flag for it, or else the first. A mono output plays on both sides. The
+plugin gets a buffer for every port that it describes: its audio inputs are
+silent, and its other outputs are not played. A plugin can have at most 256
+inputs, 256 outputs, 64 channels in a port, and 64 MiB of samples in all
+ports at the largest block. Other plugins are refused with the reason.
+
+The host reads the ports before each activation, while the plugin is
+inactive. CLAP lets a plugin change them only then. If it says that they
+changed while it was being activated, the host activates it again, and
+refuses it after four times. If it says so while it is active, its blocks
+fail until the host has restarted it in playback, and a freeze fails. The
+host ends if it cannot use the ports after a restart.
 
 The formats come in this order:
 
