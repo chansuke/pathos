@@ -487,11 +487,7 @@ impl Controller {
         if let Some((JobKind::Freeze { track: frozen }, progress)) = self.jobs.running()
             && frozen == track
         {
-            return match progress {
-                Some(FreezeProgress::Rendering(percent)) => format!("FREEZING {percent}%"),
-                Some(FreezeProgress::Saving | FreezeProgress::Checking) => "SAVING".into(),
-                _ => "FREEZING".into(),
-            };
+            return freezing_label(progress);
         }
         let plugin = self.editor.history().present().plugin(track);
         let frozen = plugin.is_some_and(|plugin| plugin.freeze.is_some());
@@ -1174,6 +1170,15 @@ fn plugin_file(
         ));
     };
     Ok((voice, found.file.clone()))
+}
+
+/// What the header of a track says while it is frozen, as far as `progress`.
+fn freezing_label(progress: Option<FreezeProgress>) -> String {
+    match progress {
+        Some(FreezeProgress::Rendering(percent)) => format!("FREEZING {percent}%"),
+        Some(FreezeProgress::Saving | FreezeProgress::Checking) => "SAVING".into(),
+        None | Some(FreezeProgress::Scanning | FreezeProgress::Loading) => "FREEZING".into(),
+    }
 }
 
 fn freeze_of(track: u64) -> String {
@@ -2586,9 +2591,160 @@ mod tests {
             read_only: true,
             ..gain.clone()
         };
+        assert!(
+            controller.live.asks_list(0),
+            "the panel of its track is open"
+        );
         let listed = Said::Parameters(Ok(vec![gain, count]));
         assert!(!controller.hear_live(say(listed), NOW));
         (controller, say)
+    }
+
+    /// `Open window` asks the live plugin of the panel's track, and `Close
+    /// window` closes it.
+    #[test]
+    fn the_panel_opens_and_closes_the_plugins_window() {
+        let scratch = Scratch::new("window");
+        let (mut controller, say) = listed(&scratch);
+        assert_eq!(controller.plugin_window(0), Window::Closed);
+        controller.open_plugin_window();
+        assert_eq!(controller.plugin_window(0), Window::Opening);
+        assert!(!controller.hear_live(say(Said::Window(Ok(()))), NOW));
+        assert_eq!(controller.plugin_window(0), Window::Open);
+        controller.close_plugin_window();
+        assert_eq!(controller.plugin_window(0), Window::Closed);
+    }
+
+    /// A link whose host never has a block ready in time.
+    struct Late;
+
+    impl pathos_plugin_ipc::ring::Link for Late {
+        fn exchange(
+            &mut self,
+            _: &[pathos_plugin_ipc::block::Event],
+            _: Option<pathos_plugin_ipc::block::Transport>,
+            _: bool,
+            _: &mut [pathos_plugin_ipc::block::Frame],
+        ) -> pathos_plugin_ipc::ring::Played {
+            use pathos_plugin_ipc::ring::{Exchanged, Played, Taken};
+            let taken = Taken::Late;
+            Played::Exchanged(Exchanged {
+                taken,
+                sent: Ok(()),
+            })
+        }
+    }
+
+    /// The panel changes with time while a track says `LATE`, and while a
+    /// plugin that ended waits to start again, which a poll then starts.
+    #[test]
+    fn the_panel_follows_a_late_plugin_and_one_that_starts_again() {
+        let scratch = Scratch::new("late");
+        let mut controller = with_panel(&scratch, &TWO_PLUGINS);
+        let start = loaded(&mut controller);
+        let (document, run) = (start.document, start.run);
+        let mut report = None;
+        let end = |format, it: Arc<pathos_playback::live::LiveReport>| {
+            report = Some(it.clone());
+            LiveState::new(Box::new(NoHost), format, it)
+        };
+        assert!(controller.live.ready(document, 0, run, 0, NOW, end));
+        controller.watch_live(NOW);
+        assert!(!controller.live_changes());
+        assert_eq!(controller.next_live_poll(), None);
+
+        let mut state = LiveState::new(Box::new(Late), FORMAT, report.unwrap());
+        let project = controller.editor.history().present();
+        let assets = pathos_render::Assets::new();
+        let score = Score::new(project, RATE, &assets).unwrap();
+        let mut out = [[0.0; 2]; 512];
+        state.pull(score.live(0).unwrap(), &score, 0, 0, 0, &mut out);
+        controller.watch_live(NOW);
+        assert_eq!(controller.plugin_label(0), "LATE");
+        assert!(controller.live_changes());
+        assert_eq!(controller.next_live_poll(), None);
+
+        let later = NOW + crate::live::LATE_SHOWN;
+        let ended = LiveNews {
+            document,
+            track: 0,
+            run,
+            said: Said::Ended("it crashed".into()),
+        };
+        assert!(controller.hear_live(ended, later));
+        controller.watch_live(later);
+        assert_eq!(controller.plugin_label(0), "ENDED");
+        assert!(controller.live_changes());
+        let (pathos_live::session::Status::Retry { at }, false) = controller.live_status(0) else {
+            panic!("it does not start again");
+        };
+        assert!(at > later);
+        assert_eq!(controller.next_live_poll(), Some(at));
+        controller.poll_live(at);
+        let again = controller.take_live_starts();
+        assert_eq!(again.len(), 1);
+        assert_eq!((again[0].track, again[0].run), (0, run + 1));
+    }
+
+    /// `Keep settings` asks the plugin of the panel's track for its change,
+    /// which the project then keeps.
+    #[test]
+    fn keep_settings_keeps_what_the_plugin_changed() {
+        let scratch = Scratch::new("keep-settings");
+        let (mut controller, say, hash) = changed_live(&scratch);
+        controller.keep_settings();
+        assert_eq!(controller.plugin_label(0), "CHECKING");
+        let captured = Said::Captured {
+            ask: 1,
+            number: 1,
+            state: Some(hash),
+        };
+        assert!(controller.hear_live(say(captured), NOW));
+        assert_eq!(state_of(&controller), Some(hash));
+        assert_eq!(controller.plugin_label(0), "LIVE");
+    }
+
+    /// The panel lists the instruments of the last search that pass its
+    /// filter.
+    #[test]
+    fn the_panel_lists_the_instruments_of_the_last_search() {
+        let scratch = Scratch::new("choices");
+        let mut controller = with_panel(&scratch, &["add-track"]);
+        let plugin = |identifier: &str, name: &str| InstalledPlugin {
+            format: pathos_core::PluginFormat::Clap,
+            identifier: pathos_core::PluginIdentifier::new(identifier).unwrap(),
+            name: name.into(),
+            file: PathBuf::from(format!("/{identifier}.clap")),
+            instrument: true,
+        };
+        let catalog = Catalog {
+            plugins: vec![plugin("org.synth", "Synth"), plugin("org.piano", "Piano")],
+            problems: Vec::new(),
+        };
+        assert!(controller.choices().is_empty(), "nothing was searched");
+        controller.jobs = Jobs::with_catalog(nowhere(), catalog);
+        let names = |controller: &Controller| {
+            let choices = controller.choices().into_iter();
+            choices.map(|it| it.plugin.name).collect::<Vec<_>>()
+        };
+        assert_eq!(names(&controller), ["Synth", "Piano"]);
+        controller.filter(Some('p'));
+        assert_eq!(names(&controller), ["Piano"]);
+        controller.close_panel();
+        assert!(controller.choices().is_empty());
+    }
+
+    /// The header of a track that is frozen says how far the freeze is.
+    #[test]
+    fn a_freezing_track_says_how_far_its_freeze_is() {
+        let label = |progress| freezing_label(progress);
+        assert_eq!(label(None), "FREEZING");
+        assert_eq!(label(Some(FreezeProgress::Scanning)), "FREEZING");
+        assert_eq!(label(Some(FreezeProgress::Loading)), "FREEZING");
+        let rendering = Some(FreezeProgress::Rendering(42));
+        assert_eq!(label(rendering), "FREEZING 42%");
+        assert_eq!(label(Some(FreezeProgress::Saving)), "SAVING");
+        assert_eq!(label(Some(FreezeProgress::Checking)), "SAVING");
     }
 
     /// The values that the panel shows of the parameters of track 0's plugin.
@@ -2749,6 +2905,9 @@ mod tests {
         assert!(controller.saving_live());
         assert_eq!(controller.plugin_label(0), "CHECKING");
         assert!(controller.needs_close_confirmation());
+        // Other news does not end the save that waits for the capture.
+        assert!(!controller.hear_live(say(Said::Parameters(Ok(Vec::new()))), NOW));
+        assert!(controller.saving_live());
 
         let captured = Said::Captured {
             ask: 1,

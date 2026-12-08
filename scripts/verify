@@ -16,8 +16,9 @@
 #                                        folder, the agent interface, the
 #                                        editor, the measurements, the
 #                                        render, the exchange with the plugin
-#                                        host, the plugins, playback and
-#                                        the rules for live plugins
+#                                        host, the plugins, playback, the
+#                                        rules for live plugins and the
+#                                        app glue for live plugins
 #                                        changed since the merge-base with
 #                                        REV (ADR 13)
 #   scripts/verify tla                   TLC on each specification in tla/
@@ -130,8 +131,8 @@ adr_index() {
 # Mutates the lines changed since the merge-base with $base in the core, the
 # devices, the assets, the folder, the agent interface, the editor, the
 # measurements, the render, the exchange with the plugin host, the plugins,
-# playback and the rules for live plugins, as the Mutants workflow does for a
-# pull request.
+# playback, the rules for live plugins and the app glue for live plugins, as
+# the Mutants workflow does for a pull request.
 mutants() {
   local merge_base name paths package changes status=0 tests
   merge_base=$(git merge-base "$base" HEAD) || return
@@ -164,6 +165,7 @@ plugin-ipc pathos-plugin-ipc crates/pathos-plugin-ipc
 plugins pathos-plugins crates/pathos-plugins
 playback pathos-playback crates/pathos-playback
 live pathos-live crates/pathos-live
+app pathos src/live.rs src/controller.rs
 LIST
   return "$status"
 }

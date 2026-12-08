@@ -1217,6 +1217,139 @@ mod tests {
         assert_eq!(live.status(4), Status::Off);
     }
 
+    impl Live {
+        /// Whether a list of `track`'s parameters was asked of its run and
+        /// not answered.
+        pub(crate) fn asks_list(&self, track: u64) -> bool {
+            self.runs.get(&track).is_some_and(|run| run.listing)
+        }
+    }
+
+    /// Track 0's run with a thread, which plays.
+    fn live_with_thread() -> Live {
+        let mut live = Live::default();
+        load(&mut live, &project(&TWO), 0);
+        let start = live.take_starts().remove(0);
+        let program = HostProgram::new("/nonexistent/pathos-plugin-host");
+        live.spawned(0, 1, start.spawn(program, |_| {}), NOW);
+        assert!(live.ready(0, 0, 1, 0, NOW, end));
+        live
+    }
+
+    /// A list is asked of a plugin that plays, once, and again only after
+    /// its run has said something that may have changed a value since the
+    /// list was asked for.
+    #[test]
+    fn a_list_is_asked_again_only_after_the_run_said_something() {
+        let mut live = Live::default();
+        load(&mut live, &project(&TWO), 0);
+        let start = live.take_starts().remove(0);
+        let program = HostProgram::new("/nonexistent/pathos-plugin-host");
+        live.spawned(0, 1, start.spawn(program, |_| {}), NOW);
+        live.list(0);
+        assert!(!live.asks_list(0), "it does not play yet");
+        assert!(live.ready(0, 0, 1, 0, NOW, end));
+        live.list(0);
+        assert!(live.asks_list(0));
+
+        let say = |said| LiveNews {
+            document: 0,
+            track: 0,
+            run: 1,
+            said,
+        };
+        let other = || Said::Changed {
+            number: 1,
+            change: HostChange::Other,
+        };
+        let listed = || Said::Parameters(Ok(Vec::new()));
+        // A change while the list is asked for, which it may not have.
+        assert!(!live.hear(say(other()), NOW, false, None));
+        live.list(0);
+        assert!(!live.hear(say(listed()), NOW, false, None));
+        assert!(!live.asks_list(0));
+        live.list(0);
+        assert!(
+            live.asks_list(0),
+            "the change came after the list was asked"
+        );
+        assert!(!live.hear(say(listed()), NOW, false, None));
+        live.list(0);
+        assert!(!live.asks_list(0), "nothing was said since");
+
+        assert!(live.hear(say(Said::Done { number: 1 }), NOW, false, None));
+        live.list(0);
+        assert!(live.asks_list(0));
+    }
+
+    /// A drag on a plugin whose run has no thread yet starts the run again
+    /// with the dragged value.
+    #[test]
+    fn a_drag_on_a_run_without_a_thread_starts_it_again_with_the_value() {
+        let mut live = Live::default();
+        load(&mut live, &project(&TWO), 0);
+        assert_eq!(starts(&mut live).len(), 1);
+        assert!(live.ready(0, 0, 1, 0, NOW, end));
+        assert!(live.heard(0, 0, 1, What::Saves(Saves::Comparable), NOW));
+        live.preview(0, 3, 0.5, None);
+        let restarted = live.take_starts();
+        assert_eq!(restarted.len(), 1);
+        let value = pathos_core::Parameter {
+            id: 3,
+            value: 0.5_f64.to_bits(),
+        };
+        assert_eq!((restarted[0].track, restarted[0].run), (0, 2));
+        assert_eq!(restarted[0].voice.parameters, [value]);
+    }
+
+    /// Unload forgets the click and the start of its own track only.
+    #[test]
+    fn unload_forgets_only_what_waits_for_its_track() {
+        let project = project(&TWO);
+        let mut live = Live::default();
+        load(&mut live, &project, 0);
+        assert!(live.ready(0, 0, 1, 0, NOW, end));
+        load(&mut live, &project, 1);
+        live.unload(0);
+        assert_eq!(starts(&mut live), [(1, 2, file(1))]);
+
+        let mut live = Live::default();
+        load(&mut live, &project, 0);
+        let voice = Voice::of(&project, 1).unwrap();
+        live.queue(vec![live.click(1, &voice)], FORMAT);
+        assert!(live.is_queued(1), "the first one still loads");
+        live.unload(0);
+        assert!(live.is_queued(1));
+        live.unload(1);
+        assert!(!live.is_queued(1));
+    }
+
+    /// Playback forgets the live states of the tracks that are gone.
+    #[test]
+    fn the_states_of_removed_tracks_are_forgotten() {
+        let project = project(&TWO);
+        let mut live = Live::default();
+        load(&mut live, &project, 0);
+        assert!(live.ready(0, 0, 1, 0, NOW, end));
+        load(&mut live, &project, 1);
+        assert!(live.ready(0, 1, 2, 0, NOW, end));
+        live.keep(1);
+        assert_eq!(played(&mut live, 2), [true, false]);
+    }
+
+    /// The debug form names the tracks with a run and why a click started
+    /// nothing.
+    #[test]
+    fn the_debug_form_names_the_runs_and_the_refusals() {
+        let mut live = live_with_thread();
+        load(&mut live, &project(&TWO), 0);
+        let text = format!("{live:?}");
+        assert!(text.starts_with("Live { session: "), "{text}");
+        let refused = NotLoaded::Running.to_string();
+        let tail = format!("runs: [0], refused: {{0: {refused:?}}}, .. }}");
+        assert!(text.ends_with(&tail), "{text}");
+    }
+
     /// A link whose host never has a block ready in time.
     struct Late;
 
@@ -1287,8 +1420,10 @@ mod tests {
         let mut out = [[0.0; 2]; 512];
         state.pull(score.live(0).unwrap(), &score, 0, 0, 0, &mut out);
         assert_eq!(live.label(0, false), Some("MODIFIED"), "it was not counted");
+        assert!(!live.shows_late());
         live.watch(NOW);
         assert_eq!(live.label(0, false), Some("LATE"));
+        assert!(live.shows_late());
         assert_eq!(live.label(0, true), None);
         let late = format!("{modified} - blocks late 1");
         assert_eq!(live.describe(0), late);
@@ -1296,13 +1431,21 @@ mod tests {
         assert_eq!(live.label(0, false), Some("LATE"));
         live.watch(NOW + LATE_SHOWN);
         assert_eq!(live.label(0, false), Some("MODIFIED"));
+        assert!(!live.shows_late());
         assert_eq!(live.describe(0), late);
 
         let later = NOW + Duration::from_secs(10);
+        let quiet = NOW + pathos_live::session::QUIET;
+        assert_eq!(live.next_poll(), Some(quiet), "the change is captured then");
         assert!(live.heard(0, 0, 1, What::Restarting, later));
         assert_eq!(live.label(0, false), Some("RESTARTING"));
         assert!(live.heard(0, 0, 1, What::Ended("it crashed".into()), later));
         assert_eq!(live.label(0, true), Some("ENDED"));
+        let Status::Retry { at } = live.status(0) else {
+            panic!("it does not start again");
+        };
+        assert!(at > later);
+        assert_eq!(live.next_poll(), Some(at));
         live.watch(later + Duration::from_millis(100));
         assert_eq!(live.describe(0), "Plugin ended - starts again in 1 s");
         live.poll(later + Duration::from_secs(1), None);

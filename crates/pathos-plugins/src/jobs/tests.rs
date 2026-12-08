@@ -222,6 +222,17 @@ fn a_scan_gives_a_catalog_or_an_error_that_keeps_the_last_one() {
     assert!(!jobs.is_ending());
 }
 
+/// Jobs made with a catalog have it, and their first job starts with it.
+#[test]
+fn jobs_with_a_catalog_start_with_it() {
+    let mut jobs = Jobs::with_catalog(Ok(search(Vec::new())), catalog("given"));
+    assert_eq!(jobs.catalog(), Some(&catalog("given")));
+    assert_eq!(jobs.running(), None);
+    let job = jobs.scan().unwrap();
+    assert_eq!(job.number(), 1);
+    assert_eq!(job.catalog.as_deref(), Some(&catalog("given")));
+}
+
 #[test]
 fn only_one_job_runs_and_each_reason_is_given() {
     let (mut jobs, document) = (jobs(), song());
