@@ -65,13 +65,16 @@
             version = "0.1.0";
             src = self;
             cargoLock.lockFile = ./Cargo.lock;
-            # The window, and the MCP server through which agents reach it
-            # (ADR 35).
+            # The window, the MCP server through which agents reach it
+            # (ADR 35), and the process that loads plugins, which the window
+            # looks for in its own folder (ADR 41).
             cargoBuildFlags = [
               "-p"
               "pathos"
               "-p"
               "pathos-agent"
+              "-p"
+              "pathos-plugin-host"
             ];
 
             nativeBuildInputs = [
