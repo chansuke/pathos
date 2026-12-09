@@ -5,7 +5,11 @@
 - On NixOS, enable Vulkan with `hardware.graphics.enable = true;`. On other
   Linux distributions, run the Nix-built binary through
   [nixGL](https://github.com/nix-community/nixGL), or build outside
-  `nix develop`.
+  `nix develop`. With an NVIDIA GPU, the shell sets a Cargo runner that does
+  this: it builds nixGL for the driver's version into `~/.cache/pathos` the
+  first time, and runs each program through it. Delete that link to build it
+  again. The runner leaves programs as they are on NixOS and without an
+  NVIDIA driver.
 - On Linux, the file prompts need an XDG desktop portal.
 - On macOS with Xcode installed, a plain `cargo run` outside `nix develop` also
   works.

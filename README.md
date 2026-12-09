@@ -35,8 +35,10 @@ nix develop
 cargo run
 ```
 
-On NixOS, set `hardware.graphics.enable = true;`. On other distributions, use
-[nixGL](https://github.com/nix-community/nixGL).
+On NixOS, set `hardware.graphics.enable = true;`. On other distributions with
+an NVIDIA GPU, `cargo run` goes through
+[nixGL](https://github.com/nix-community/nixGL), which the first run builds
+for the driver. With another GPU, use nixGL yourself.
 
 ### macOS (Apple Silicon)
 
