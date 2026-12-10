@@ -637,7 +637,11 @@ mod tests {
             assert_eq!((plugin.y, plugin.height), (name.y, name.height));
             // The name keeps the width of three digits.
             assert!(name.width >= 34.0 && name.x + name.width <= plugin.x);
-            assert!(plugin.x + plugin.width <= mute_rect(track).x);
+            assert_eq!(
+                plugin.x + plugin.width + 6.0,
+                mute_rect(track).x,
+                "the plugin beside the buttons"
+            );
             let [name, mute, solo, pan, rect] = [
                 name_rect(track),
                 mute_rect(track),

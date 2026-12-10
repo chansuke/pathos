@@ -92,3 +92,84 @@ pub fn panel_key(key: &str, typed: Option<&str>) -> Option<KeyAction> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_key_respects_priority_and_modifiers() {
+        // Proposal keys only fire when a proposal is shown and secondary is off.
+        assert_eq!(route_key("enter", false, false, false), None);
+        assert_eq!(route_key("escape", false, false, false), None);
+        let apply = Some(KeyAction::ApplyProposal);
+        assert_eq!(route_key("enter", false, false, true), apply);
+        let dismiss = Some(KeyAction::DismissProposal);
+        assert_eq!(route_key("escape", false, false, true), dismiss);
+        assert_eq!(route_key("enter", true, false, true), None);
+        assert_eq!(route_key("escape", true, false, true), None);
+
+        // File shortcuts take priority over plain editor keys when secondary is held.
+        let save = |choose| Some(KeyAction::Save { choose });
+        assert_eq!(route_key("s", true, false, true), save(false));
+        assert_eq!(route_key("s", true, true, true), save(true));
+        assert_eq!(route_key("o", true, false, true), Some(KeyAction::Open));
+        assert_eq!(route_key("o", false, false, false), None);
+
+        // Transport keys, with or without a modifier.
+        let play = Some(KeyAction::PlayOrStop);
+        assert_eq!(route_key("space", false, false, true), play);
+        assert_eq!(route_key("space", true, false, false), play);
+        assert_eq!(
+            route_key("home", false, false, false),
+            Some(KeyAction::Rewind)
+        );
+
+        // Loop and metronome toggles require no secondary modifier.
+        let looping = Some(KeyAction::ToggleLoop);
+        assert_eq!(route_key("l", false, false, false), looping);
+        assert_eq!(route_key("l", true, false, false), None);
+        let metronome = Some(KeyAction::ToggleMetronome);
+        assert_eq!(route_key("k", false, false, false), metronome);
+        assert_eq!(route_key("k", true, false, false), None);
+
+        // Editor keys.
+        let editor = |key| Some(KeyAction::Editor(key));
+        assert_eq!(route_key("z", true, false, false), editor(Key::Undo));
+        assert_eq!(route_key("z", true, true, false), editor(Key::Redo));
+        assert_eq!(route_key("y", true, false, false), editor(Key::Redo));
+        assert_eq!(route_key("y", true, true, false), editor(Key::Redo));
+        assert_eq!(route_key("z", false, false, false), None);
+        assert_eq!(route_key("z", false, true, false), None);
+        assert_eq!(route_key("y", false, false, false), None);
+        assert_eq!(route_key("t", false, false, false), editor(Key::AddTrack));
+        assert_eq!(route_key("t", false, true, false), editor(Key::AddTrack));
+        assert_eq!(route_key("t", true, false, false), None);
+        assert_eq!(route_key("s", false, false, false), editor(Key::SplitClip));
+        let delete = editor(Key::DeleteClip);
+        assert_eq!(route_key("delete", false, false, false), delete);
+        assert_eq!(route_key("backspace", false, false, false), delete);
+        assert_eq!(route_key("delete", true, false, false), None);
+        assert_eq!(route_key("x", false, false, false), None);
+    }
+
+    /// In the panel, a key types the one character it gives, and nothing
+    /// that is not printable.
+    #[test]
+    fn panel_keys_type_one_printable_character() {
+        for (key, typed, expected) in [
+            ("t", Some("t"), Some(KeyAction::Filter('t'))),
+            ("t", Some("T"), Some(KeyAction::Filter('T'))),
+            ("space", Some(" "), Some(KeyAction::Filter(' '))),
+            ("backspace", None, Some(KeyAction::ShortenFilter)),
+            ("escape", None, Some(KeyAction::ClosePanel)),
+            ("delete", None, None),
+            ("enter", Some("\n"), None),
+            ("tab", Some("\t"), None),
+            ("x", Some("xy"), None),
+            ("x", Some(""), None),
+        ] {
+            assert_eq!(panel_key(key, typed), expected, "{key}");
+        }
+    }
+}

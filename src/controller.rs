@@ -222,6 +222,8 @@ impl Controller {
         if changed {
             self.notice = None;
         }
+        // The plugin gets the newest value if it lacks it, or the project's
+        // voice if the edit was not accepted.
         self.edited();
         self.list_parameters();
         changed
@@ -486,9 +488,8 @@ impl Controller {
             return false;
         }
         *reached = Some(value);
-        let folder = self.saved.folder();
-        self.live
-            .preview(slide.track, slide.id, value, folder.as_ref());
+        let (track, id) = (slide.track, slide.id);
+        self.preview_parameter(track, id, value);
         true
     }
 
@@ -499,23 +500,7 @@ impl Controller {
         let Some((slide, reached)) = self.slide.take() else {
             return false;
         };
-        let voice = Voice::of(self.editor.history().present(), slide.track);
-        let Some(value) = reached else {
-            self.live.cancel(slide.track);
-            return false;
-        };
-        let command = self
-            .live
-            .commit(slide.track, (slide.id, value), voice.as_ref());
-        let changed = command.is_some_and(|command| self.editor.edit(Edit::Apply(command)));
-        if changed {
-            self.notice = None;
-        }
-        // The plugin gets the newest value if it lacks it, or the project's
-        // voice if the edit was not accepted.
-        self.edited();
-        self.list_parameters();
-        changed
+        self.commit_parameter(slide.track, slide.id, reached)
     }
 
     /// Ends the drag after `Escape`: the plugin goes back to the project's
@@ -523,9 +508,7 @@ impl Controller {
     #[cfg(test)]
     pub fn cancel_slide(&mut self) {
         if let Some((slide, _)) = self.slide.take() {
-            self.live.cancel(slide.track);
-            self.edited();
-            self.list_parameters();
+            self.cancel_parameter_slide(slide.track);
         }
     }
 
@@ -1451,87 +1434,99 @@ mod tests {
         doc
     }
 
+    /// The runner hands the controller each edit that the window accepted,
+    /// and the controller says whether its copy of the project took it.
     #[test]
-    fn route_key_respects_priority_and_modifiers() {
-        // Proposal keys only fire when a proposal is shown and secondary is off.
-        assert_eq!(route_key("enter", false, false, false), None);
-        assert_eq!(route_key("escape", false, false, false), None);
-        assert_eq!(
-            route_key("enter", false, false, true),
-            Some(Action::ApplyProposal)
-        );
-        assert_eq!(
-            route_key("escape", false, false, true),
-            Some(Action::DismissProposal)
-        );
-        assert_eq!(route_key("enter", true, false, true), None);
-        assert_eq!(route_key("escape", true, false, true), None);
+    fn an_edit_of_the_window_is_made_in_the_controller() {
+        let mut controller = Controller {
+            notice: Some(Notice::Failed("old".into())),
+            ..Controller::default()
+        };
+        assert!(controller.apply_window_edit("add-track".parse().unwrap()));
+        assert_eq!(controller.notice, None);
+        assert!(!controller.apply_window_edit("remove-plugin 0".parse().unwrap()));
+        assert!(controller.apply_window_edit("mute-track 0".parse().unwrap()));
+        assert_eq!(controller.edits_since(0), ["add-track", "mute-track 0"]);
+        assert_eq!(controller.edits_since(1), ["mute-track 0"]);
+        assert_eq!(controller.edits_since(2), Vec::<String>::new());
+    }
 
-        // File shortcuts take priority over plain editor keys when secondary is held.
-        assert_eq!(
-            route_key("s", true, false, true),
-            Some(Action::Save { choose: false })
-        );
-        assert_eq!(
-            route_key("s", true, true, true),
-            Some(Action::Save { choose: true })
-        );
-        assert_eq!(route_key("o", true, false, true), Some(Action::Open));
-        assert_eq!(route_key("o", false, false, false), None);
+    /// A volume that the window drags is heard before it is an edit.
+    #[test]
+    fn what_the_window_drags_is_heard() {
+        let mut controller = Controller::default();
+        let mut playback = Playback::new();
+        controller.replace(document(&NOTE), PathBuf::from("a.pathos"));
+        assert!(playback.sounds(&mut controller));
+        let silent = Command::SetTrackVolume {
+            track: 0,
+            volume: 0,
+        };
+        controller.set_window_pending(Some(silent));
+        assert!(!playback.sounds(&mut controller));
+        controller.set_window_pending(None);
+        assert!(playback.sounds(&mut controller));
+    }
 
-        // Transport keys.
-        assert_eq!(
-            route_key("space", false, false, true),
-            Some(Action::PlayOrStop)
-        );
-        assert_eq!(route_key("home", false, false, false), Some(Action::Rewind));
+    /// The panel, the loop and the metronome of the window reach playback.
+    #[test]
+    fn the_window_syncs_its_panel_and_playback_options() {
+        let mut controller = Controller::default();
+        controller.replace(document(&["add-track"]), PathBuf::from("a.pathos"));
+        let panel = PluginPanel {
+            track: 0,
+            filter: "syn".into(),
+        };
+        controller.sync_window_panel(Some(panel.clone()));
+        assert_eq!(controller.panel(), Some(&panel));
+        controller.sync_window_panel(None);
+        assert_eq!(controller.panel(), None);
 
-        // Loop and metronome toggles require no secondary modifier.
-        assert_eq!(
-            route_key("l", false, false, false),
-            Some(Action::ToggleLoop)
-        );
-        assert_eq!(route_key("l", true, false, false), None);
-        assert_eq!(
-            route_key("k", false, false, false),
-            Some(Action::ToggleMetronome)
-        );
-        assert_eq!(route_key("k", true, false, false), None);
+        controller.sync_window_playback_options(Some(0..PPQ), true);
+        assert_eq!(controller.looping, Some(0..PPQ));
+        assert!(controller.metronome);
+        controller.sync_window_playback_options(None, false);
+        assert_eq!(controller.looping, None);
+        assert!(!controller.metronome);
+    }
 
-        // Editor keys.
-        assert_eq!(
-            route_key("z", true, false, false),
-            Some(Action::Editor(Key::Undo))
-        );
-        assert_eq!(
-            route_key("z", true, true, false),
-            Some(Action::Editor(Key::Redo))
-        );
-        assert_eq!(
-            route_key("y", true, false, false),
-            Some(Action::Editor(Key::Redo))
-        );
-        assert_eq!(route_key("z", false, false, false), None);
-        assert_eq!(route_key("y", false, false, false), None);
-        assert_eq!(
-            route_key("t", false, false, false),
-            Some(Action::Editor(Key::AddTrack))
-        );
-        assert_eq!(route_key("t", true, false, false), None);
-        assert_eq!(
-            route_key("s", false, false, false),
-            Some(Action::Editor(Key::SplitClip))
-        );
-        assert_eq!(
-            route_key("delete", false, false, false),
-            Some(Action::Editor(Key::DeleteClip))
-        );
-        assert_eq!(
-            route_key("backspace", false, false, false),
-            Some(Action::Editor(Key::DeleteClip))
-        );
-        assert_eq!(route_key("delete", true, false, false), None);
-        assert_eq!(route_key("x", false, false, false), None);
+    /// The window shows the oldest proposal of an agent, and whether it has
+    /// commands to apply.
+    #[test]
+    fn the_window_is_shown_the_oldest_proposal() {
+        let mut controller = Controller::default();
+        controller.replace(document(&["add-track"]), PathBuf::from("a.pathos"));
+        assert_eq!(controller.proposal_view(), None);
+        for (summary, command) in [("mute", "mute-track 0"), ("track", "add-track")] {
+            let request = Request::Propose {
+                summary: summary.into(),
+                commands: vec![command.into()],
+                anchor: None,
+            };
+            let proposed = controller.handle_request(request);
+            assert!(matches!(proposed, Response::Proposed { .. }));
+        }
+        let shown = controller.proposal_view().unwrap();
+        assert_eq!(shown.summary, "mute");
+        assert!(shown.has_commands);
+        assert_eq!(shown.pending, 2);
+        controller.dismiss_proposal();
+        let shown = controller.proposal_view().unwrap();
+        assert_eq!(shown.summary, "track");
+        assert_eq!(shown.pending, 1);
+    }
+
+    /// The window lists a label for the plugin of each track, and is told
+    /// whether live plugins have changes that the project does not keep.
+    #[test]
+    fn the_window_is_given_the_plugins_of_the_project() {
+        let scratch = Scratch::new("snapshot");
+        let controller = with_panel(&scratch, &["add-track", "add-track", "set-plugin 1 clap a"]);
+        let snapshot = controller.plugins_snapshot(&Err("no live plugins".into()));
+        assert_eq!(snapshot.track_labels, ["PLUGIN", "NOT FROZEN"]);
+        assert!(!snapshot.has_unsaved_live);
+        let live = snapshot.live_track.unwrap();
+        assert!(!live.has_live_format);
     }
 
     #[test]
@@ -2303,8 +2298,10 @@ mod tests {
              one sample rate is more than 32 times the other",
             recording().id()
         );
+        assert_eq!(controller.unplayable(), Some(expected.as_str()));
         assert_eq!(controller.status(None), Some((expected, true)));
         assert!(controller.snapshot(RATE).is_some());
+        assert_eq!(controller.unplayable(), None);
     }
 
     /// An agent can name only what is in the folder of the open project, and
@@ -2947,6 +2944,49 @@ mod tests {
         assert_eq!(value(&controller), []);
         assert_eq!(controller.take_live_starts().len(), 1);
         assert_eq!(controller.parameters(), None);
+    }
+
+    /// A value that the window previews reaches the plugin: one whose run
+    /// has no thread yet starts again with it. `Escape` takes the plugin
+    /// back to the project's voice.
+    #[test]
+    fn a_previewed_value_reaches_the_plugin_and_escape_takes_it_back() {
+        use pathos_live::settled::Saves;
+
+        let scratch = Scratch::new("preview");
+        let mut controller = with_panel(&scratch, &TWO_PLUGINS);
+        let start = loaded(&mut controller);
+        let (document, run) = (start.document, start.run);
+        let end = |format, report| LiveState::new(Box::new(NoHost), format, report);
+        assert!(controller.live.ready(document, 0, run, 0, NOW, end));
+        let saves = LiveNews {
+            document,
+            track: 0,
+            run,
+            said: Said::Saves(Saves::Comparable),
+        };
+        controller.hear_live(saves, NOW);
+        assert!(controller.take_live_starts().is_empty());
+
+        controller.preview_parameter(0, 3, 0.5);
+        let restarted = controller.take_live_starts();
+        let dragged = pathos_core::Parameter {
+            id: 3,
+            value: 0.5_f64.to_bits(),
+        };
+        let parameters: Vec<_> = restarted
+            .iter()
+            .map(|it| it.voice.parameters.clone())
+            .collect();
+        assert_eq!(parameters, [vec![dragged]]);
+
+        controller.cancel_parameter_slide(0);
+        let restarted = controller.take_live_starts();
+        let parameters: Vec<_> = restarted
+            .iter()
+            .map(|it| it.voice.parameters.clone())
+            .collect();
+        assert_eq!(parameters, [vec![]]);
     }
 
     fn shown_gain(controller: &Controller) -> Parameter {

@@ -200,6 +200,9 @@ pub struct RuntimeSync {
 mod tests {
     use super::*;
 
+    /// A bar of 4/4, written here so that the tests do not take the code's.
+    const BAR: u64 = 4 * PPQ;
+
     #[test]
     fn an_anchor_is_named_by_its_track_and_bars() {
         let anchor = |track, start, end| AnchorView { track, start, end };

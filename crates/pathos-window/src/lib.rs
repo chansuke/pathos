@@ -1209,6 +1209,225 @@ mod tests {
         }
     }
 
+    fn synced(sync: RuntimeSync) -> WindowAction {
+        WindowAction::RuntimeSynced(Box::new(sync))
+    }
+
+    /// The footer shows a rejected edit first, then a failure or why the
+    /// project cannot play, then the outcome of a save or freeze, and then a
+    /// missing audio device.
+    #[test]
+    fn the_status_shows_the_most_urgent_message() {
+        let mut state = WindowState::with_audio(Some("busy".into()), Some(48_000));
+        assert_eq!(state.audio.error.as_deref(), Some("busy"));
+        assert_eq!(state.audio.sample_rate, Some(48_000));
+        let no_audio = Some(("No audio output: busy".into(), true));
+        assert_eq!(state.status(), no_audio);
+
+        state.notice = Some(Notice::Saved(PathBuf::from("/song.pathos")));
+        assert_eq!(state.status(), Some(("Saved /song.pathos".into(), false)));
+        state.notice = Some(Notice::Frozen("Froze track 1".into()));
+        assert_eq!(state.status(), Some(("Froze track 1".into(), false)));
+        state.unplayable = Some("cannot play".into());
+        assert_eq!(state.status(), Some(("cannot play".into(), true)));
+        state.unplayable = None;
+        state.notice = Some(Notice::Failed("cannot save".into()));
+        assert_eq!(state.status(), Some(("cannot save".into(), true)));
+
+        PathosWindow::update(&mut state, WindowAction::RemovePlugin);
+        let remove = synced(RuntimeSync {
+            applied_edits: vec!["remove-plugin 0".into()],
+            notice: Some(Some(Notice::Failed("cannot save".into()))),
+            ..RuntimeSync::default()
+        });
+        PathosWindow::update(&mut state, remove);
+        let rejected = state.editor.rejected().unwrap().to_string();
+        assert_eq!(state.status(), Some((rejected, true)));
+
+        assert_eq!(WindowState::default().status(), None);
+    }
+
+    /// The header of a track names its plugin as the runner says, or else
+    /// whether the project has one and whether it is frozen.
+    #[test]
+    fn the_plugin_label_comes_from_the_runner_or_the_project() {
+        let mut state = WindowState::default();
+        for line in ["add-track", "add-track", "set-plugin 1 clap a"] {
+            assert!(state.editor.edit(line.parse().unwrap()));
+        }
+        assert_eq!(state.plugin_label(0), "PLUGIN");
+        assert_eq!(state.plugin_label(1), "NOT FROZEN");
+        state.plugins.track_labels = vec!["Synth".into(), "Bass".into()];
+        assert_eq!(state.plugin_label(0), "Synth");
+        assert_eq!(state.plugin_label(1), "Bass");
+    }
+
+    /// A panel whose track an undo removed is not shown.
+    #[test]
+    fn the_panel_of_a_removed_track_is_not_shown() {
+        let mut state = WindowState::default();
+        assert!(state.editor.edit("add-track".parse().unwrap()));
+        let panel = |track| PluginPanel {
+            track,
+            filter: String::new(),
+        };
+        state.panel = Some(panel(0));
+        assert_eq!(state.panel(), Some(&panel(0)));
+        state.panel = Some(panel(1));
+        assert_eq!(state.panel(), None);
+    }
+
+    /// Each of playback, a falling meter and a live plugin's status needs
+    /// frames on its own.
+    #[test]
+    fn each_moving_part_needs_animation_on_its_own() {
+        assert!(!WindowState::default().needs_animation());
+        let mut playing = WindowState::default();
+        playing.audio.playing = true;
+        assert!(playing.needs_animation());
+        let mut metered = WindowState::default();
+        metered.meter.update([0.5, 0.5], Duration::from_millis(16));
+        assert!(metered.needs_animation());
+        let mut live = WindowState::default();
+        live.plugins.live_animating = true;
+        assert!(live.needs_animation());
+    }
+
+    /// A drag of a volume is heard before it is an edit: each move that
+    /// changes it asks for a preview, and one that does not asks nothing.
+    #[test]
+    fn a_dragged_volume_is_previewed_while_it_changes() {
+        let mut harness = TestHarness::<PathosWindow>::new(WindowState::default());
+        harness.send(key("t"));
+        harness.take_effects();
+        let rect = layout::volume_rect(0);
+        let (x, y) = (rect.x + rect.width / 2.0, rect.y + rect.height / 2.0);
+        let preview = |volume| WindowEffect::PreviewAudio {
+            command: Some(format!("set-track-volume 0 {volume}")),
+        };
+        harness.send(WindowAction::MouseDown { x, y, clicks: 1 });
+        assert_eq!(harness.take_effects(), vec![preview(1000)]);
+        harness.send(WindowAction::MouseMove { x, y: y - 24.0 });
+        assert_eq!(harness.take_effects(), vec![preview(1995)]);
+        harness.send(WindowAction::MouseMove { x, y: y - 24.0 });
+        assert!(harness.take_effects().is_empty());
+        harness.send(WindowAction::MouseUp { x, y: y - 24.0 });
+        let edited = WindowEffect::ProjectEdited {
+            edit: "set-track-volume 0 1995".into(),
+        };
+        assert_eq!(harness.take_effects(), vec![edited]);
+    }
+
+    /// The panel sets and removes the plugin of its track as edits, and
+    /// an edit that the project rejects is not one.
+    #[test]
+    fn the_panel_sets_and_removes_the_plugin_of_its_track() {
+        let mut harness = TestHarness::<PathosWindow>::new(WindowState::default());
+        harness.send(key("t"));
+        let choose = WindowAction::ChoosePlugin {
+            format: "clap".into(),
+            identifier: "a".into(),
+        };
+        harness.send(choose.clone());
+        harness.take_effects();
+        assert_eq!(harness.state.editor.document().save(), "add-track\n");
+
+        harness.state.panel = Some(PluginPanel {
+            track: 0,
+            filter: String::new(),
+        });
+        harness.state.notice = Some(Notice::Failed("old".into()));
+        harness.send(choose);
+        let edited = |edit: &str| WindowEffect::ProjectEdited { edit: edit.into() };
+        assert_eq!(harness.take_effects(), vec![edited("set-plugin 0 clap a")]);
+        assert_eq!(harness.state.notice, None);
+        harness.send(WindowAction::RemovePlugin);
+        assert_eq!(harness.take_effects(), vec![edited("remove-plugin 0")]);
+        harness.send(WindowAction::RemovePlugin);
+        assert!(harness.take_effects().is_empty());
+        let trace = "add-track\nset-plugin 0 clap a\nremove-plugin 0\n";
+        assert_eq!(harness.state.editor.document().save(), trace);
+    }
+
+    /// Opening a file replaces the document that the window edits, and ends
+    /// a drag of a parameter. The edits of a proposal keep the selection.
+    #[test]
+    fn the_runner_replaces_the_document_and_applies_edits() {
+        let mut harness = TestHarness::<PathosWindow>::new(WindowState::default());
+        harness.send(key("t"));
+        harness.take_effects();
+        harness.state.editor.resize(900.0, 500.0);
+        let slide = Slide::new(0, 7, 10.0, 0.5, (0.0, 1.0)).map(|slide| (slide, None));
+        harness.state.slide = slide;
+        harness.send(synced(RuntimeSync {
+            replaced_document: Some("add-track\nadd-track\n".into()),
+            ..RuntimeSync::default()
+        }));
+        assert!(harness.take_effects().is_empty());
+        let state = &harness.state;
+        assert_eq!(state.editor.history().present().track_count(), 2);
+        assert_eq!(state.slide, None);
+        assert_eq!(state.editor.view().width, 900.0);
+
+        harness.state.notice = Some(Notice::Failed("old".into()));
+        harness.send(synced(RuntimeSync {
+            applied_edits: vec!["mute-track 1".into()],
+            preserve_view: true,
+            notice: None,
+            ..RuntimeSync::default()
+        }));
+        let state = &harness.state;
+        assert!(state.editor.history().present().track(1).unwrap().muted);
+        assert_eq!(state.notice, None);
+    }
+
+    /// The window closes after a save only once the save has finished, and
+    /// not while live plugins still capture.
+    #[test]
+    fn the_window_closes_after_a_save_only_when_it_is_complete() {
+        let mut harness = TestHarness::<PathosWindow>::new(WindowState {
+            closing_after_save: true,
+            ..WindowState::default()
+        });
+        harness.send(synced(RuntimeSync {
+            saving_live: false,
+            save_completed: false,
+            ..RuntimeSync::default()
+        }));
+        assert!(harness.take_effects().is_empty());
+        assert!(harness.state.closing_after_save);
+        harness.send(synced(RuntimeSync {
+            saving_live: true,
+            save_completed: true,
+            ..RuntimeSync::default()
+        }));
+        assert!(harness.take_effects().is_empty());
+        assert!(harness.state.closing_after_save);
+        harness.send(synced(RuntimeSync {
+            saving_live: false,
+            save_completed: true,
+            ..RuntimeSync::default()
+        }));
+        assert_eq!(harness.take_effects(), vec![WindowEffect::CloseWindow]);
+    }
+
+    /// Only frequent actions that overwrite each other share a history entry.
+    #[test]
+    fn other_actions_are_not_coalesced() {
+        for action in [
+            key("t"),
+            WindowAction::MouseDown {
+                x: 1.0,
+                y: 2.0,
+                clicks: 1,
+            },
+            WindowAction::PlayOrStop,
+            WindowAction::RuntimeSynced(Box::default()),
+        ] {
+            assert_eq!(PathosWindow::coalesce_key(&action), None, "{action:?}");
+        }
+    }
+
     #[test]
     fn window_state_and_action_schema_serialize_cleanly() {
         let mut harness = TestHarness::<PathosWindow>::new(WindowState::default());

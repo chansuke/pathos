@@ -1227,6 +1227,58 @@ mod tests {
         assert_eq!(editor.rejected(), None);
     }
 
+    /// The document of a file that is opened takes the place of the one
+    /// edited, in a window of the same size, with nothing selected.
+    #[test]
+    fn a_replaced_document_keeps_the_size_of_the_window() {
+        let mut editor = with_clip();
+        editor.resize(900.0, 500.0);
+        let mut other = Document::default();
+        other.edit(Edit::Apply(Command::AddTrack)).unwrap();
+        editor.replace_document(other);
+        assert_eq!(editor.document().save(), "add-track\n");
+        assert_eq!(editor.selected(), None);
+        let view = editor.view();
+        assert_eq!((view.width, view.height), (900.0, 500.0));
+    }
+
+    /// A batch of edits, such as an agent's proposal, says whether it changed
+    /// the document and which of its edits was rejected. It keeps the
+    /// selection.
+    #[test]
+    fn a_batch_says_whether_it_changed_the_document() {
+        let mut editor = with_clip();
+        let selected = editor.selected();
+        let add = |doc: &mut Document| doc.edit(Edit::Apply(Command::AddTrack)).map_err(Ok);
+        assert_eq!(editor.apply_document_batch::<()>(add), Ok(true));
+        assert_eq!(editor.selected(), selected);
+        assert_edits(&editor, &and(Command::AddTrack));
+        assert_eq!(editor.apply_document_batch::<()>(|_| Ok(())), Ok(false));
+        let remove = Edit::Apply(Command::RemovePlugin { track: 0 });
+        let rejected = |doc: &mut Document| doc.edit(remove).map_err(Ok);
+        assert_eq!(editor.apply_document_batch::<()>(rejected), Ok(false));
+        assert_eq!(editor.rejected(), Some(EditError::NoPlugin));
+        assert_eq!(
+            editor.apply_document_batch(|_| Err(Err("gone"))),
+            Err("gone")
+        );
+        assert_eq!(editor.rejected(), None);
+    }
+
+    /// An edit that keeps the view says whether it was accepted.
+    #[test]
+    fn an_edit_that_keeps_the_view_says_whether_it_was_accepted() {
+        let mut editor = with_clip();
+        let selected = editor.selected();
+        assert!(editor.edit_preserving_view(Edit::Apply(Command::AddTrack)));
+        assert_eq!(editor.selected(), selected);
+        assert_edits(&editor, &and(Command::AddTrack));
+        let remove = Edit::Apply(Command::RemovePlugin { track: 0 });
+        assert!(!editor.edit_preserving_view(remove));
+        assert_eq!(editor.rejected(), Some(EditError::NoPlugin));
+        assert_edits(&editor, &and(Command::AddTrack));
+    }
+
     #[test]
     fn handling_reports_whether_the_project_changed() {
         let mut editor = with_clip();
