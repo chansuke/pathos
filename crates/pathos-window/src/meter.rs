@@ -6,6 +6,8 @@
 use std::time::Duration;
 
 use pathos_render::Frame;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 
 /// How fast a shown level falls after its peak.
 const FALL_DECIBELS_PER_SECOND: f32 = 24.0;
@@ -29,7 +31,7 @@ pub enum Zone {
     Clip,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Meter {
     /// The level shown in each channel, as a gain.
     levels: Frame,
@@ -38,7 +40,7 @@ pub struct Meter {
 
 /// The loudest level a channel has shown lately, and how long ago it was
 /// reached.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 struct Hold {
     level: f32,
     age: Duration,
@@ -221,7 +223,7 @@ mod tests {
 
     #[test]
     fn zone_classifies_levels_at_the_exact_minus_6_db_and_full_scale_boundaries() {
-        let high = 10f32.powf(-6.0 / 20.0);
+        let high = 10f32.powf(HIGH_DECIBELS / 20.0);
         assert_eq!(zone(0.0), Zone::Low);
         assert_eq!(zone(0.5), Zone::Low);
         assert_eq!(zone(high * (1.0 - 1e-6)), Zone::Low);

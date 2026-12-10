@@ -38,7 +38,9 @@ wildcards = "deny"
 # plugins, and only the test plugin is one. clack-extensions wraps the other
 # two clack crates.
 deny = [
-    { crate = "gpui", wrappers = ["pathos"], reason = "only the app draws with gpui: put window code in src/, and keep the crates plain Rust" },
+    { crate = "gpui", wrappers = ["pathos", "silon-gpui", "silon-ui"], reason = "only the app draws with gpui: put window code in src/, and keep the crates plain Rust" },
+    { crate = "silon-gpui", wrappers = ["pathos", "silon-ui"], reason = "only the app draws with gpui: keep pathos-window and the domain crates on silon-core" },
+    { crate = "silon-ui", wrappers = ["pathos"], reason = "only the app draws with gpui: keep pathos-window and the domain crates on silon-core" },
     { crate = "cpal", wrappers = ["pathos-playback"], reason = "only pathos-playback opens an audio device (ADR 18): render offline with pathos-render, or play through pathos-playback" },
     { crate = "clack-host", wrappers = ["pathos-plugin-host", "clack-extensions"], reason = "only pathos-plugin-host loads plugins, in a process of its own (ADR 41): reach it through pathos-plugin-ipc" },
     { crate = "clack-plugin", wrappers = ["pathos-test-plugin", "clack-extensions"], reason = "only the test plugin is a plugin, and it is never shipped (ADR 41)" },

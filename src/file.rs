@@ -11,9 +11,7 @@ use pathos_agent::Folder;
 use pathos_assets::AssetFolder;
 use pathos_core::{Document, Edit, LoadError, ProjectFile, Reference};
 use pathos_folder::FolderError;
-
-/// The extension the save prompt suggests.
-pub const EXTENSION: &str = "pathos";
+use pathos_window::saved::SavedState;
 
 #[derive(Debug)]
 pub enum OpenError {
@@ -115,6 +113,15 @@ impl Saved {
         self.path.as_deref()
     }
 
+    /// Pure serializable metadata synced into [`pathos_window::WindowState`].
+    pub fn state(&self) -> SavedState {
+        SavedState {
+            path: self.path.clone(),
+            exists: self.exists,
+            edits: self.edits,
+        }
+    }
+
     /// The folder of the project, which a project that was never saved does
     /// not have.
     pub fn folder(&self) -> Option<AssetFolder> {
@@ -147,13 +154,9 @@ impl Saved {
     }
 
     /// The window title: the file name, marked when there are unsaved changes.
+    #[cfg(test)]
     pub fn title(&self, document: &Document) -> String {
-        let name = self
-            .path()
-            .and_then(Path::file_name)
-            .map_or("untitled".into(), |name| name.to_string_lossy());
-        let mark = if self.modified(document) { " *" } else { "" };
-        format!("{name}{mark} · pathos")
+        self.state().title(document)
     }
 
     /// Where the file prompts start: the folder of the document's file, or

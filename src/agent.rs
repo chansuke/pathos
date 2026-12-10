@@ -1,59 +1,42 @@
 //! The proposals of agents and the findings of reviews in the window (ADR 35,
 //! ADR 36).
 
-use gpui::{Context, Div, FontWeight, MouseButton, MouseDownEvent, div, prelude::*, px, rgb, rgba};
-use pathos_agent::{Anchor, Proposal};
-use pathos_core::PPQ;
+use gpui::{App, Div, FontWeight, MouseButton, MouseDownEvent, div, prelude::*, px, rgb, rgba};
+use pathos_window::WindowAction;
+use pathos_window::layout::{self, TIMELINE_TOP};
+use pathos_window::view_model::{ProposalView, anchor_label};
+use silon_gpui::Dispatcher;
+use silon_ui::Theme;
 
-use crate::Pathos;
-use crate::layout::{self, TIMELINE_TOP};
-use crate::theme::{
-    ACCENT, BACKGROUND, CONTROL, CONTROL_BORDER, GRID, MONO, PANEL, SOFT_TEXT, SUBTLE_TEXT, key_cap,
-};
+use crate::theme::{ACCENT, CONTROL_BORDER, SOFT_TEXT, key_cap};
 
 /// The most changes a proposal shows; the rest are counted.
 const SHOWN_CHANGES: usize = 8;
-
-/// The ticks of a bar, as the ruler counts them.
-const BAR: u64 = 4 * PPQ;
-
-/// Where a finding is, as the window names tracks and bars.
-pub fn anchor_label(anchor: &Anchor) -> String {
-    let place = match anchor.track {
-        Some(track) => format!("Track {}", track + 1),
-        None => "Master".into(),
-    };
-    let (first, last) = (anchor.start / BAR + 1, (anchor.end - 1) / BAR + 1);
-    if first == last {
-        format!("{place}, bar {first}")
-    } else {
-        format!("{place}, bars {first} to {last}")
-    }
-}
 
 /// The oldest pending proposal at the top right of the lanes, with where it
 /// points if it is a finding, the changes it makes, the number of proposals
 /// and the keys that apply or dismiss it. A finding without commands can only
 /// be dismissed.
 pub fn proposal_card(
-    proposal: &Proposal,
-    pending: usize,
+    proposal: &ProposalView,
     width: f32,
-    cx: &mut Context<Pathos>,
+    dispatcher: Dispatcher<WindowAction>,
+    cx: &App,
 ) -> Div {
+    let theme = Theme::of(cx);
     let (left, card_width) = layout::proposal_span(width);
     let more = proposal.changes.len().saturating_sub(SHOWN_CHANGES);
     let header = div()
         .flex()
         .justify_between()
         .text_size(px(10.0))
-        .text_color(rgb(SUBTLE_TEXT))
+        .text_color(theme.colors.text_muted)
         .child(if proposal.anchor.is_some() {
             "REVIEW FINDING"
         } else {
             "AGENT PROPOSAL"
         })
-        .children((pending > 1).then(|| format!("1 OF {pending}")));
+        .children((proposal.pending > 1).then(|| format!("1 OF {}", proposal.pending)));
     let summary = (!proposal.summary.is_empty()).then(|| {
         div()
             .text_sm()
@@ -72,9 +55,9 @@ pub fn proposal_card(
             .flex_col()
             .gap_0p5()
             .p_2()
-            .rounded(px(4.0))
-            .bg(rgb(BACKGROUND))
-            .font_family(MONO)
+            .rounded(theme.radius_sm)
+            .bg(theme.colors.background)
+            .font_family(theme.font_mono.clone())
             .text_size(px(11.0))
             .text_color(rgb(SOFT_TEXT))
             .children(
@@ -93,40 +76,42 @@ pub fn proposal_card(
             .gap_2()
             .px_2()
             .py_1()
-            .rounded(px(6.0))
+            .rounded(theme.radius_md)
             .border_1()
             .text_sm()
             .child(label)
-            .child(key_cap(key));
+            .child(key_cap(key, cx));
         if primary {
             button
                 .bg(rgba(ACCENT << 8 | 0x29))
                 .border_color(rgba(ACCENT << 8 | 0xb3))
         } else {
             button
-                .bg(rgb(CONTROL))
+                .bg(theme.colors.neutral)
                 .border_color(rgb(CONTROL_BORDER))
                 .text_color(rgb(SOFT_TEXT))
         }
     };
+    let dismiss = dispatcher.clone();
+    let apply = dispatcher;
     let buttons = div()
         .flex()
         .justify_end()
         .gap_2()
         .child(button("Dismiss", "Esc", false).on_mouse_down(
             MouseButton::Left,
-            cx.listener(|this, _: &MouseDownEvent, _, cx| {
+            move |_: &MouseDownEvent, _, cx| {
                 cx.stop_propagation();
-                this.dismiss_proposal(cx);
-            }),
+                dismiss.dispatch(WindowAction::DismissProposal, cx);
+            },
         ))
-        .children((!proposal.commands.is_empty()).then(|| {
+        .children(proposal.has_commands.then(|| {
             button("Apply", "Enter", true).on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                move |_: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
-                    this.apply_proposal(cx);
-                }),
+                    apply.dispatch(WindowAction::ApplyProposal, cx);
+                },
             )
         }));
     div()
@@ -140,8 +125,8 @@ pub fn proposal_card(
         .p_3()
         .rounded(px(8.0))
         .border_1()
-        .border_color(rgb(GRID))
-        .bg(rgb(PANEL))
+        .border_color(theme.colors.border)
+        .bg(theme.colors.surface)
         .shadow_lg()
         .child(header)
         .children(anchor)
@@ -149,49 +134,7 @@ pub fn proposal_card(
         .children(changes)
         .child(buttons)
         // A click on the card is not a click on the lanes under it.
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|_, _: &MouseDownEvent, _, cx| cx.stop_propagation()),
-        )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn an_anchor_is_named_by_its_track_and_bars() {
-        let anchor = |track, start, end| Anchor { track, start, end };
-        assert_eq!(anchor_label(&anchor(Some(0), 0, BAR)), "Track 1, bar 1");
-        assert_eq!(
-            anchor_label(&anchor(None, BAR + PPQ, 3 * BAR + 1)),
-            "Master, bars 2 to 4"
-        );
-    }
-
-    #[test]
-    fn anchor_label_handles_one_tick_ranges_and_exact_bar_boundaries() {
-        let anchor = |track, start, end| Anchor { track, start, end };
-        // Single-tick ranges at bar start, bar end, and next bar start.
-        assert_eq!(anchor_label(&anchor(Some(0), 0, 1)), "Track 1, bar 1");
-        assert_eq!(
-            anchor_label(&anchor(Some(1), BAR - 1, BAR)),
-            "Track 2, bar 1"
-        );
-        assert_eq!(anchor_label(&anchor(None, BAR, BAR + 1)), "Master, bar 2");
-        // Crossing a bar boundary by one tick spans both bars.
-        assert_eq!(
-            anchor_label(&anchor(Some(0), BAR - 1, BAR + 1)),
-            "Track 1, bars 1 to 2"
-        );
-        // Exact multi-bar range ends inclusively at the last bar covered.
-        assert_eq!(
-            anchor_label(&anchor(None, 0, 2 * BAR)),
-            "Master, bars 1 to 2"
-        );
-        assert_eq!(
-            anchor_label(&anchor(Some(2), BAR, 2 * BAR)),
-            "Track 3, bar 2"
-        );
-    }
+        .on_mouse_down(MouseButton::Left, |_: &MouseDownEvent, _, cx| {
+            cx.stop_propagation();
+        })
 }

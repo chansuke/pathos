@@ -1,0 +1,23 @@
+[package]
+name = "pathos-window"
+description = "Pure Elm Architecture feature for the pathos window, without gpui or IO"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+pathos-core = { path = "../pathos-core", version = "0.1.0" }
+pathos-live = { path = "../pathos-live", version = "0.1.0" }
+pathos-render = { path = "../pathos-render", version = "0.1.0" }
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+silon-core = "0.1.1"
+
+[dev-dependencies]
+serde_json = "1"
+
+[lints]
+workspace = true

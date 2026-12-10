@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use pathos_agent::{Proposals, Request, Response};
+use pathos_agent::{ApplyError, Proposals, Request, Response};
 use pathos_core::{AssetRef, Command, ContentHash, Document, Edit, PluginFormat, Project, Tick};
 use pathos_folder::{FolderError, load_audio};
 use pathos_live::session::{Fixed, NotLoaded, Status, Unkept};
@@ -21,121 +21,22 @@ use pathos_plugins::freeze::{self, FreezeEnd, FreezeProgress, Ready};
 use pathos_plugins::jobs::{Job, JobKind, JobNews, Jobs, NotStarted, Outcome};
 use pathos_plugins::live::{LiveNews, LiveRun, LiveStart, Parameter};
 use pathos_render::{Audio, AudioCache, Score, TrackState};
+#[cfg(test)]
+use pathos_window::editor::{self, Input};
+use pathos_window::editor::{Editor, Slide};
+#[cfg(test)]
+use pathos_window::layout::Hit;
+use pathos_window::readout;
+#[cfg(test)]
+use pathos_window::routing::{KeyAction as Action, panel_key, route_key};
+use pathos_window::view_model::{
+    AnchorView, EditableErrorView, LiveStatusView, LiveTrackView, LiveUnkeptView, ParameterView,
+    PluginChoiceView, PluginWindowView, PluginsSnapshot, ProposalView,
+};
+pub use pathos_window::view_model::{Notice, PluginPanel};
 
-use crate::editor::{self, Editor, Input, Key, Slide};
 use crate::file::{self, Saved};
-use crate::layout::Hit;
 use crate::live::{Live, Window, window_title};
-use crate::readout;
-
-/// The outcome of the last save, open or freeze, shown until the next
-/// accepted edit.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Notice {
-    Saved(PathBuf),
-    Frozen(String),
-    Failed(String),
-}
-
-/// What a keystroke in the window does, in priority order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Action {
-    ApplyProposal,
-    DismissProposal,
-    Save {
-        choose: bool,
-    },
-    Open,
-    PlayOrStop,
-    Rewind,
-    ToggleLoop,
-    ToggleMetronome,
-    /// Takes back the value that the user drags on a plugin's parameter.
-    CancelSlide,
-    ClosePanel,
-    /// Adds a character to the filter of the plugin panel.
-    Filter(char),
-    /// Removes the last character of the filter.
-    ShortenFilter,
-    Editor(Key),
-}
-
-/// Maps a keystroke to its window action.
-///
-/// Priority order:
-/// 1. Proposal actions (`Enter` / `Escape` when a proposal is shown and no
-///    secondary modifier is held).
-/// 2. File actions (`Ctrl/Cmd+S`, `Ctrl/Cmd+Shift+S`, `Ctrl/Cmd+O`).
-/// 3. Transport actions (`Space`, `Home`).
-/// 4. Loop and metronome toggles (`L`, `K` without secondary modifier).
-/// 5. Editor keys (`Ctrl/Cmd+Z`, `Ctrl/Cmd+Shift+Z`, `Ctrl/Cmd+Y`, `T`, `S`,
-///    `Delete`, `Backspace`).
-pub fn route_key(key: &str, secondary: bool, shift: bool, has_proposal: bool) -> Option<Action> {
-    if !secondary && has_proposal {
-        match key {
-            "enter" => return Some(Action::ApplyProposal),
-            "escape" => return Some(Action::DismissProposal),
-            _ => {}
-        }
-    }
-    if secondary {
-        match key {
-            "s" => return Some(Action::Save { choose: shift }),
-            "o" => return Some(Action::Open),
-            _ => {}
-        }
-    }
-    match key {
-        "space" => return Some(Action::PlayOrStop),
-        "home" => return Some(Action::Rewind),
-        _ => {}
-    }
-    if !secondary {
-        match key {
-            "l" => return Some(Action::ToggleLoop),
-            "k" => return Some(Action::ToggleMetronome),
-            _ => {}
-        }
-    }
-    editor_key(key, secondary, shift).map(Action::Editor)
-}
-
-fn editor_key(key: &str, secondary: bool, shift: bool) -> Option<Key> {
-    match key {
-        "z" if secondary && shift => Some(Key::Redo),
-        "z" if secondary => Some(Key::Undo),
-        "y" if secondary => Some(Key::Redo),
-        _ if secondary => None,
-        "t" => Some(Key::AddTrack),
-        "s" => Some(Key::SplitClip),
-        "delete" | "backspace" => Some(Key::DeleteClip),
-        _ => None,
-    }
-}
-
-/// What a keystroke without a secondary modifier does while the plugin panel
-/// is open: it types in the filter. `typed` is the text of the key.
-fn panel_key(key: &str, typed: Option<&str>) -> Option<Action> {
-    match key {
-        "escape" => return Some(Action::ClosePanel),
-        "backspace" => return Some(Action::ShortenFilter),
-        _ => {}
-    }
-    let mut characters = typed?.chars();
-    match (characters.next(), characters.next()) {
-        (Some(one), None) if !one.is_control() => Some(Action::Filter(one)),
-        _ => None,
-    }
-}
-
-/// The panel for the plugin of a track.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PluginPanel {
-    pub track: u64,
-    /// The panel lists the instruments with this text in their name or
-    /// identifier, in any case.
-    pub filter: String,
-}
 
 /// An instrument that the panel lists.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -157,6 +58,8 @@ pub struct Controller {
     pub metronome: bool,
     /// What agents proposed through the socket (ADR 35).
     pub proposals: Proposals,
+    /// Pending preview command from a drag running in `PathosWindow`.
+    window_pending: Option<Command>,
     /// The states in which playback keeps the sound of the open document's
     /// tracks (ADR 39).
     states: States<TrackState>,
@@ -191,11 +94,14 @@ pub struct Controller {
     /// The drag of a live plugin's parameter in the panel, and the value it
     /// has reached, once it moved.
     slide: Option<(Slide, Option<f64>)>,
+    /// Whether `PathosWindow` is currently sliding a parameter slider.
+    window_sliding: bool,
 }
 
 impl Controller {
     /// Routes a keystroke, whose text is `typed`. The keys of a proposal that
     /// is shown come first, and then those of an open plugin panel.
+    #[cfg(test)]
     pub fn route_key(
         &mut self,
         key: &str,
@@ -216,6 +122,7 @@ impl Controller {
 
     /// Handles an editor gesture and returns whether a new snapshot should be
     /// published.
+    #[cfg(test)]
     pub fn handle(&mut self, input: Input) -> bool {
         if let Input::Down { x, y, .. } = input
             && let Hit::Plugin { track } = self.editor.hit(x, y)
@@ -259,6 +166,206 @@ impl Controller {
         self.next_job = None;
         self.unloading = None;
         self.slide = None;
+        self.window_pending = None;
+        self.window_sliding = false;
+    }
+
+    /// Applies an edit already accepted by [`pathos_window::PathosWindow`] to
+    /// keep playback states and live plugins in lockstep.
+    pub fn apply_window_edit(&mut self, edit: Edit) -> bool {
+        self.window_pending = None;
+        if self.editor.edit(edit) {
+            let tracks = self.editor.history().present().track_count();
+            self.states.keep(tracks as usize);
+            self.notice = None;
+            self.edited();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Updates the pending volume/pan drag preview from [`pathos_window::PathosWindow`].
+    pub fn set_window_pending(&mut self, pending: Option<Command>) {
+        self.window_pending = pending;
+    }
+
+    /// Syncs the open plugin panel state from [`pathos_window::PathosWindow`].
+    pub fn sync_window_panel(&mut self, panel: Option<PluginPanel>) {
+        self.panel = panel;
+        self.list_parameters();
+    }
+
+    /// Syncs loop and metronome toggles from [`pathos_window::PathosWindow`].
+    pub fn sync_window_playback_options(&mut self, looping: Option<Range<Tick>>, metronome: bool) {
+        self.looping = looping;
+        self.metronome = metronome;
+    }
+
+    /// Sends a live parameter preview value while sliding in the panel.
+    pub fn preview_parameter(&mut self, track: u64, id: u32, value: f64) {
+        self.window_sliding = true;
+        let folder = self.saved.folder();
+        self.live.preview(track, id, value, folder.as_ref());
+    }
+
+    /// Commits a parameter slide that ended in [`pathos_window::PathosWindow`].
+    pub fn commit_parameter(&mut self, track: u64, id: u32, value: Option<f64>) -> bool {
+        self.window_sliding = false;
+        let voice = Voice::of(self.editor.history().present(), track);
+        let Some(value) = value else {
+            self.live.cancel(track);
+            return false;
+        };
+        let command = self.live.commit(track, (id, value), voice.as_ref());
+        let changed = command.is_some_and(|command| self.editor.edit(Edit::Apply(command)));
+        if changed {
+            self.notice = None;
+        }
+        self.edited();
+        self.list_parameters();
+        changed
+    }
+
+    /// Cancels a parameter slide after `Escape` in [`pathos_window::PathosWindow`].
+    pub fn cancel_parameter_slide(&mut self, track: u64) {
+        self.window_sliding = false;
+        self.live.cancel(track);
+        self.edited();
+        self.list_parameters();
+    }
+
+    /// Trace lines of edits appended to the document since `before`.
+    pub fn edits_since(&self, before: usize) -> Vec<String> {
+        self.editor.document().edits()[before..]
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    /// Why playback cannot build a snapshot, if any.
+    pub fn unplayable(&self) -> Option<&str> {
+        self.unplayable.as_deref()
+    }
+
+    /// Pure serializable projection of the oldest pending agent proposal.
+    pub fn proposal_view(&mut self) -> Option<ProposalView> {
+        let document = self.editor.document();
+        let pending = self.proposals.pending(document);
+        let shown = self.proposals.shown(document)?;
+        Some(ProposalView {
+            summary: shown.summary.clone(),
+            changes: shown.changes.clone(),
+            anchor: shown.anchor.map(|anchor| AnchorView {
+                track: anchor.track,
+                start: anchor.start,
+                end: anchor.end,
+            }),
+            has_commands: !shown.commands.is_empty(),
+            pending,
+        })
+    }
+
+    /// Pure serializable projection of plugin catalog, jobs, and live runs
+    /// for [`pathos_window::WindowState`].
+    pub fn plugins_snapshot(&self, format: &Result<Format, String>) -> PluginsSnapshot {
+        let project = self.editor.history().present();
+        let track_labels = (0..project.track_count())
+            .map(|track| self.plugin_label(track))
+            .collect();
+        let catalog = self.jobs.catalog();
+        let choices = self
+            .choices()
+            .into_iter()
+            .map(|choice| PluginChoiceView {
+                format: choice.plugin.format.to_string(),
+                identifier: choice.plugin.identifier.to_string(),
+                name: choice.plugin.name,
+                file: choice.plugin.file,
+                copies: choice.copies,
+            })
+            .collect();
+        let scan_problems = catalog
+            .map(|catalog| catalog.problems.iter().map(ToString::to_string).collect())
+            .unwrap_or_default();
+        let live_track = self.panel().map(|panel| {
+            let track = panel.track;
+            let (status, queued) = self.live_status(track);
+            let (said, errors) = self.describe_live(track);
+            let chosen_file = project.plugin(track).and_then(|plugin| {
+                catalog
+                    .and_then(|it| it.find(plugin.format, &plugin.identifier))
+                    .map(|found| found.file.clone())
+            });
+            let parameters = self.parameters().map(|listed| {
+                listed.map(|params| {
+                    params
+                        .into_iter()
+                        .map(|parameter| ParameterView {
+                            id: parameter.id,
+                            name: parameter.name,
+                            min: parameter.min,
+                            max: parameter.max,
+                            value: parameter.value,
+                            read_only: parameter.read_only,
+                        })
+                        .collect()
+                })
+            });
+            LiveTrackView {
+                status: match status {
+                    Status::Off => LiveStatusView::Off,
+                    Status::Loading | Status::Restarting => LiveStatusView::Starting,
+                    Status::Live => LiveStatusView::Live,
+                    Status::Retry { .. } => LiveStatusView::Waiting,
+                    Status::Failed => LiveStatusView::Failed,
+                },
+                queued,
+                said,
+                errors,
+                cannot_load: self.cannot_load(track, format),
+                window: match self.plugin_window(track) {
+                    Window::Closed => PluginWindowView::Closed,
+                    Window::Opening => PluginWindowView::Opening,
+                    Window::Open => PluginWindowView::Open,
+                    Window::Failed(reason) => PluginWindowView::Failed(reason),
+                },
+                unkept: self.live_unkept(track).map(|unkept| match unkept {
+                    Unkept::Waiting => LiveUnkeptView::Waiting,
+                    Unkept::Offered(_) => LiveUnkeptView::Offered,
+                    Unkept::Checking => LiveUnkeptView::Other,
+                }),
+                can_freeze_without_changes: self.can_freeze_without_changes(track),
+                load_all_count: self.load_all_count(),
+                fixed: match self.editable(track) {
+                    Ok(()) => None,
+                    Err(Fixed::NotLive) => Some(EditableErrorView::NotLive),
+                    Err(Fixed::CannotSave(reason)) => Some(EditableErrorView::CannotSave(reason)),
+                },
+                parameters,
+                cannot_freeze: self.cannot_freeze(track),
+                chosen_file,
+                has_live_format: format.is_ok(),
+            }
+        });
+        PluginsSnapshot {
+            track_labels,
+            catalog_searched: catalog.is_some(),
+            choices,
+            scan_problems,
+            job_running: self.jobs.running().is_some(),
+            job_ending: self.jobs.is_ending(),
+            job_label: self.job_label(),
+            live_track,
+            has_unsaved_live: !self.live.modified_tracks().is_empty(),
+            live_animating: self.live_changes(),
+            next_live_poll_ms: self.next_live_poll().map(|duration| {
+                duration
+                    .as_nanos()
+                    .div_ceil(1_000_000)
+                    .min(u128::from(u64::MAX)) as u64
+            }),
+        }
     }
 
     /// Brings the live plugins to the project after an accepted edit, an
@@ -277,6 +384,7 @@ impl Controller {
         self.jobs = Jobs::new(search);
     }
 
+    #[cfg(test)]
     pub fn jobs(&self) -> &Jobs {
         &self.jobs
     }
@@ -287,6 +395,7 @@ impl Controller {
         self.panel.as_ref().filter(|panel| panel.track < tracks)
     }
 
+    #[cfg(test)]
     fn open_panel(&mut self, track: u64) {
         let filter = String::new();
         self.panel = Some(PluginPanel { track, filter });
@@ -298,6 +407,7 @@ impl Controller {
     fn list_parameters(&mut self) {
         if let Some(track) = self.panel().map(|panel| panel.track)
             && self.slide.is_none()
+            && !self.window_sliding
         {
             self.live.list(track);
         }
@@ -344,6 +454,7 @@ impl Controller {
     /// Starts a drag at `x` of `parameter` of the live plugin of the panel's
     /// track, if it may be set and its range is finite. Returns whether it
     /// started.
+    #[cfg(test)]
     pub fn begin_slide(&mut self, parameter: &Parameter, x: f32) -> bool {
         let Some(track) = self.panel().map(|panel| panel.track) else {
             return false;
@@ -358,12 +469,14 @@ impl Controller {
     }
 
     /// Whether the user drags a parameter of a live plugin.
+    #[cfg(test)]
     pub fn sliding(&self) -> bool {
         self.slide.is_some()
     }
 
     /// Moves the drag to `x`, which the plugin hears. Returns whether its
     /// value changed.
+    #[cfg(test)]
     pub fn slide_to(&mut self, x: f32) -> bool {
         let Some((slide, reached)) = &mut self.slide else {
             return false;
@@ -381,6 +494,7 @@ impl Controller {
 
     /// Ends the drag: its value becomes one edit, unless the project has it
     /// or it did not move. Returns whether the project changed.
+    #[cfg(test)]
     pub fn end_slide(&mut self) -> bool {
         let Some((slide, reached)) = self.slide.take() else {
             return false;
@@ -406,6 +520,7 @@ impl Controller {
 
     /// Ends the drag after `Escape`: the plugin goes back to the project's
     /// voice, and the project does not change.
+    #[cfg(test)]
     pub fn cancel_slide(&mut self) {
         if let Some((slide, _)) = self.slide.take() {
             self.live.cancel(slide.track);
@@ -414,11 +529,13 @@ impl Controller {
         }
     }
 
+    #[cfg(test)]
     pub fn close_panel(&mut self) {
         self.panel = None;
     }
 
     /// Adds a character to the filter of the panel, or removes the last one.
+    #[cfg(test)]
     pub fn filter(&mut self, typed: Option<char>) {
         if let Some(panel) = &mut self.panel {
             match typed {
@@ -438,6 +555,7 @@ impl Controller {
 
     /// Sets the plugin of the track of the panel, which starts without a
     /// state, parameters and a freeze. Returns whether the project changed.
+    #[cfg(test)]
     pub fn choose(&mut self, plugin: &InstalledPlugin) -> bool {
         self.edit_panel_track(|track| Command::SetPlugin {
             track,
@@ -448,10 +566,12 @@ impl Controller {
 
     /// Removes the plugin of the track of the panel. Returns whether the
     /// project changed.
+    #[cfg(test)]
     pub fn remove_plugin(&mut self) -> bool {
         self.edit_panel_track(|track| Command::RemovePlugin { track })
     }
 
+    #[cfg(test)]
     fn edit_panel_track(&mut self, command: impl FnOnce(u64) -> Command) -> bool {
         let Some(track) = self.panel().map(|panel| panel.track) else {
             return false;
@@ -939,6 +1059,7 @@ impl Controller {
 
     /// Checks whether opening another file is allowed; if there are unsaved
     /// changes, records a failure notice and returns `false`.
+    #[cfg(test)]
     pub fn can_open(&mut self) -> bool {
         if self.needs_close_confirmation() {
             self.notice = Some(Notice::Failed(
@@ -1003,7 +1124,16 @@ impl Controller {
     /// the project changed. Records a failure notice when the folder no
     /// longer has what it refers to.
     pub fn apply_proposal(&mut self) -> bool {
-        let applied = self.editor.apply_proposal(&mut self.proposals, &self.saved);
+        let proposals = &mut self.proposals;
+        let saved = &self.saved;
+        let applied = self.editor.apply_document_batch(|document| {
+            proposals
+                .apply(document, saved)
+                .map_err(|error| match error {
+                    ApplyError::Rejected(edit_error) => Ok(edit_error),
+                    ApplyError::Reference(problem) => Err(problem),
+                })
+        });
         match applied {
             Ok(changed) => {
                 if changed {
@@ -1031,6 +1161,7 @@ impl Controller {
 
     /// Loops the selected clip, or every clip, and stops looping when a loop
     /// is on (ADR 22).
+    #[cfg(test)]
     pub fn toggle_loop(&mut self) {
         self.looping = match self.looping {
             Some(_) => None,
@@ -1038,6 +1169,7 @@ impl Controller {
         };
     }
 
+    #[cfg(test)]
     pub fn toggle_metronome(&mut self) {
         self.metronome = !self.metronome;
     }
@@ -1070,7 +1202,8 @@ impl Controller {
     }
 
     fn score(&mut self, sample_rate: NonZeroU32) -> Result<Score, FolderError> {
-        let heard = self.editor.heard();
+        let pending = self.window_pending.or_else(|| self.editor.pending());
+        let heard = self.editor.heard_with(pending);
         let folder = self.saved.folder();
         let prepared = self.prepared.as_ref();
         let load = |asset: &AssetRef| match prepared {
@@ -1097,6 +1230,7 @@ impl Controller {
     }
 
     /// The file name shown in the top bar and close prompt.
+    #[cfg(test)]
     pub fn document_name(&self) -> String {
         self.saved
             .path()
@@ -1109,6 +1243,7 @@ impl Controller {
     /// The status line for the footer: `(message, is_error)`, or `None` when
     /// nothing overrides the key legend. What just failed comes first, and
     /// then that the project cannot be played.
+    #[cfg(test)]
     pub fn status(&self, audio_error: Option<&str>) -> Option<(String, bool)> {
         if let Some(error) = self.editor.rejected() {
             return Some((error.to_string(), true));
@@ -1214,6 +1349,7 @@ mod tests {
     use pathos_playback::handoff::{Publisher, handoff};
     use pathos_playback::live::LiveState;
     use pathos_plugins::live::Said;
+    use pathos_window::editor::Key;
 
     use super::*;
 
@@ -1789,7 +1925,7 @@ mod tests {
         let mut controller = Controller::default();
         controller.search_plugins_with(nowhere());
         controller.replace(document(lines), scratch.0.join("song.pathos"));
-        let rect = crate::layout::plugin_rect(0);
+        let rect = pathos_window::layout::plugin_rect(0);
         let (x, y) = (rect.x + 1.0, rect.y + 1.0);
         assert!(!controller.handle(Input::Down { x, y, clicks: 1 }));
         assert_eq!(controller.panel().map(|panel| panel.track), Some(0));
@@ -3026,6 +3162,117 @@ mod tests {
         assert!(controller.unload());
         assert!(is_off(&controller, 0));
         assert!(!controller.needs_close_confirmation());
+    }
+
+    #[test]
+    fn a_proposal_is_applied_only_while_the_project_is_as_it_was() {
+        let mut controller = Controller::default();
+        let lines = ["add-track".to_string(), "add-clip 0 0 3840".to_string()];
+        controller
+            .proposals
+            .propose(
+                controller.editor.document(),
+                &controller.saved,
+                String::new(),
+                &lines,
+            )
+            .unwrap();
+        assert!(controller.apply_proposal());
+        assert_eq!(
+            controller.editor.document().save(),
+            "add-track\nadd-clip 0 0 3840\n"
+        );
+        assert_eq!(controller.editor.rejected(), None);
+
+        controller
+            .proposals
+            .propose(
+                controller.editor.document(),
+                &controller.saved,
+                String::new(),
+                &lines[..1],
+            )
+            .unwrap();
+        controller.handle(Input::Key(pathos_window::editor::Key::AddTrack));
+        // The new track made the proposal stale.
+        assert!(!controller.apply_proposal());
+        assert_eq!(controller.editor.history().present().track_count(), 2);
+    }
+
+    #[test]
+    fn a_proposal_whose_references_are_wrong_is_not_applied() {
+        struct Right;
+        impl pathos_agent::Folder for Right {
+            fn project(&self) -> Option<PathBuf> {
+                None
+            }
+
+            fn check(&self, _: &[pathos_core::Reference]) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let mut controller = Controller::default();
+        let state = format!("set-plugin-state 0 {}", "a".repeat(64));
+        let lines = ["add-track", "set-plugin 0 clap synth", &state].map(String::from);
+        controller
+            .proposals
+            .propose(controller.editor.document(), &Right, String::new(), &lines)
+            .unwrap();
+        controller.handle(Input::Key(pathos_window::editor::Key::Redo));
+        assert_eq!(
+            controller.editor.rejected(),
+            Some(pathos_core::EditError::NothingToRedo)
+        );
+        assert!(!controller.apply_proposal());
+        assert!(matches!(
+            controller.notice,
+            Some(Notice::Failed(ref msg)) if msg.starts_with("save the project first")
+        ));
+        assert_eq!(controller.editor.document(), &Document::default());
+        assert_eq!(controller.editor.rejected(), None);
+    }
+
+    #[test]
+    fn a_rejected_add_clip_does_not_select_a_clip_created_later_with_that_id() {
+        use pathos_window::layout::{BEAT_WIDTH, HEADER_WIDTH, LANE_HEIGHT, lane_top};
+        let in_lane = |track, beats: f32| {
+            (
+                HEADER_WIDTH + beats * BEAT_WIDTH,
+                lane_top(track) + LANE_HEIGHT / 2.0,
+            )
+        };
+        let mut controller = Controller::default();
+        controller.handle(Input::Key(pathos_window::editor::Key::AddTrack));
+        let (x, y) = in_lane(0, 4.0);
+        controller.handle(Input::Down { x, y, clicks: 2 });
+        controller.handle(Input::Up { x, y });
+        assert_eq!(controller.editor.selected(), Some(0));
+        let (x, y) = in_lane(0, 0.5);
+        controller.handle(Input::Down { x, y, clicks: 1 });
+        controller.handle(Input::Up { x, y });
+        assert_eq!(controller.editor.selected(), None);
+
+        let (x, y) = in_lane(0, 2.0);
+        assert!(!controller.handle(Input::Down { x, y, clicks: 2 }));
+        assert_eq!(
+            controller.editor.rejected(),
+            Some(pathos_core::EditError::Overlap)
+        );
+        assert_eq!(controller.editor.selected(), None);
+
+        let lines = ["add-clip 0 7680 3840".to_string()];
+        controller
+            .proposals
+            .propose(
+                controller.editor.document(),
+                &controller.saved,
+                "second clip".into(),
+                &lines,
+            )
+            .unwrap();
+        assert!(controller.apply_proposal());
+        assert_eq!(controller.editor.history().present().clips().len(), 2);
+        assert_eq!(controller.editor.selected(), None);
     }
 
     /// A link to a host that has ended.

@@ -5,11 +5,12 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
-use pathos_agent::{ApplyError, Folder, Proposals};
 use pathos_core::{
     CENTER_PAN, Command, Document, Edit, EditError, History, MAX_PAN, MAX_VOLUME, PPQ, Project,
-    Tick, UNITY_VOLUME,
+    ProjectFile, Tick, UNITY_VOLUME,
 };
+use schemars::JsonSchema;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::layout::{self, BEAT_WIDTH, Fader, Hit, View, WINDOW_HEIGHT, WINDOW_WIDTH};
 
@@ -24,7 +25,7 @@ const DECIBELS_PER_PIXEL: f32 = 0.25;
 const SILENT_DECIBELS: f32 = -60.0;
 
 /// A gesture, in window coordinates, as the view receives it.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub enum Input {
     Down { x: f32, y: f32, clicks: usize },
     Move { x: f32, y: f32 },
@@ -32,7 +33,7 @@ pub enum Input {
     Key(Key),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum Key {
     AddTrack,
     DeleteClip,
@@ -43,7 +44,7 @@ pub enum Key {
 }
 
 /// What the pointer drags from where the button went down.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 enum Drag {
     Clip {
         id: u64,
@@ -118,7 +119,7 @@ pub const SLIDER_WIDTH: f32 = 120.0;
 /// A drag of the slider of a live plugin's parameter, which the plugin hears
 /// while it moves and the project gets as one edit when it is let go, as
 /// for a volume (ADR 41).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Slide {
     pub track: u64,
     pub id: u32,
@@ -161,8 +162,138 @@ pub fn slider_fraction(value: f64, (min, max): (f64, f64)) -> f32 {
     }
 }
 
-#[derive(Debug)]
+/// How far the lanes are scrolled; `End` keeps the last lane in view without
+/// storing a non-finite float that JSON cannot encode.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+enum Scroll {
+    At(f32),
+    End,
+}
+
+impl Scroll {
+    fn clamp(self, max: f32) -> f32 {
+        match self {
+            Scroll::At(px) => px.clamp(0.0, max),
+            Scroll::End => max,
+        }
+    }
+}
+
+mod document_serde {
+    use super::*;
+
+    pub fn serialize<S: Serializer>(doc: &Document, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&doc.save())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Document, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        let file = ProjectFile::parse(&text).map_err(serde::de::Error::custom)?;
+        file.replay().map_err(serde::de::Error::custom)
+    }
+}
+
+mod edit_error_serde {
+    use super::*;
+
+    #[derive(Serialize, Deserialize)]
+    enum Repr {
+        EmptyClip,
+        UnknownTrack,
+        UnknownClip,
+        OutOfRange,
+        Overlap,
+        SplitOutsideClip,
+        InvalidTempo,
+        InitialTempo,
+        NoTempoChange,
+        EmptyNote,
+        InvalidNote,
+        NoteOutsideClip,
+        NoteOverlap,
+        UnknownNote,
+        InvalidVolume,
+        InvalidPan,
+        NoPlugin,
+        InvalidParameter,
+        InvalidAsset,
+        NothingToUndo,
+        NothingToRedo,
+    }
+
+    impl From<EditError> for Repr {
+        fn from(error: EditError) -> Self {
+            match error {
+                EditError::EmptyClip => Self::EmptyClip,
+                EditError::UnknownTrack => Self::UnknownTrack,
+                EditError::UnknownClip => Self::UnknownClip,
+                EditError::OutOfRange => Self::OutOfRange,
+                EditError::Overlap => Self::Overlap,
+                EditError::SplitOutsideClip => Self::SplitOutsideClip,
+                EditError::InvalidTempo => Self::InvalidTempo,
+                EditError::InitialTempo => Self::InitialTempo,
+                EditError::NoTempoChange => Self::NoTempoChange,
+                EditError::EmptyNote => Self::EmptyNote,
+                EditError::InvalidNote => Self::InvalidNote,
+                EditError::NoteOutsideClip => Self::NoteOutsideClip,
+                EditError::NoteOverlap => Self::NoteOverlap,
+                EditError::UnknownNote => Self::UnknownNote,
+                EditError::InvalidVolume => Self::InvalidVolume,
+                EditError::InvalidPan => Self::InvalidPan,
+                EditError::NoPlugin => Self::NoPlugin,
+                EditError::InvalidParameter => Self::InvalidParameter,
+                EditError::InvalidAsset => Self::InvalidAsset,
+                EditError::NothingToUndo => Self::NothingToUndo,
+                EditError::NothingToRedo => Self::NothingToRedo,
+            }
+        }
+    }
+
+    impl From<Repr> for EditError {
+        fn from(repr: Repr) -> Self {
+            match repr {
+                Repr::EmptyClip => Self::EmptyClip,
+                Repr::UnknownTrack => Self::UnknownTrack,
+                Repr::UnknownClip => Self::UnknownClip,
+                Repr::OutOfRange => Self::OutOfRange,
+                Repr::Overlap => Self::Overlap,
+                Repr::SplitOutsideClip => Self::SplitOutsideClip,
+                Repr::InvalidTempo => Self::InvalidTempo,
+                Repr::InitialTempo => Self::InitialTempo,
+                Repr::NoTempoChange => Self::NoTempoChange,
+                Repr::EmptyNote => Self::EmptyNote,
+                Repr::InvalidNote => Self::InvalidNote,
+                Repr::NoteOutsideClip => Self::NoteOutsideClip,
+                Repr::NoteOverlap => Self::NoteOverlap,
+                Repr::UnknownNote => Self::UnknownNote,
+                Repr::InvalidVolume => Self::InvalidVolume,
+                Repr::InvalidPan => Self::InvalidPan,
+                Repr::NoPlugin => Self::NoPlugin,
+                Repr::InvalidParameter => Self::InvalidParameter,
+                Repr::InvalidAsset => Self::InvalidAsset,
+                Repr::NothingToUndo => Self::NothingToUndo,
+                Repr::NothingToRedo => Self::NothingToRedo,
+            }
+        }
+    }
+
+    pub fn serialize<S: Serializer>(
+        error: &Option<EditError>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        error.map(Repr::from).serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<EditError>, D::Error> {
+        Option::<Repr>::deserialize(deserializer).map(|opt| opt.map(EditError::from))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Editor {
+    #[serde(with = "document_serde")]
     document: Document,
     selected: Option<u64>,
     drag: Option<Drag>,
@@ -173,8 +304,9 @@ pub struct Editor {
     height: f32,
     /// How far the lanes were last scrolled; [`Editor::view`] keeps it within
     /// the lanes the window shows (ADR 29).
-    scroll: f32,
+    scroll: Scroll,
     /// Why the last edit was rejected, until the next edit is accepted.
+    #[serde(with = "edit_error_serde")]
     rejected: Option<EditError>,
 }
 
@@ -187,7 +319,7 @@ impl Default for Editor {
             pointer: (0.0, 0.0),
             width: WINDOW_WIDTH,
             height: WINDOW_HEIGHT,
-            scroll: 0.0,
+            scroll: Scroll::At(0.0),
             rejected: None,
         }
     }
@@ -199,6 +331,13 @@ impl Editor {
             document,
             ..Editor::default()
         }
+    }
+
+    /// Replaces the open document while keeping the current viewport size.
+    pub fn replace_document(&mut self, document: Document) {
+        let (width, height) = (self.width, self.height);
+        *self = Editor::new(document);
+        (self.width, self.height) = (width, height);
     }
 
     /// Follows the window to `width` by `height`.
@@ -216,7 +355,7 @@ impl Editor {
         };
         let max = layout::max_scroll(self.history().present(), &view, self.selected().is_some());
         View {
-            scroll: self.scroll.clamp(0.0, max),
+            scroll: self.scroll.clamp(max),
             ..view
         }
     }
@@ -230,8 +369,9 @@ impl Editor {
             return false;
         }
         let max = layout::max_scroll(self.history().present(), &view, rolled);
-        self.scroll = (view.scroll + by).clamp(0.0, max);
-        self.scroll != view.scroll
+        let next = (view.scroll + by).clamp(0.0, max);
+        self.scroll = Scroll::At(next);
+        next != view.scroll
     }
 
     pub fn document(&self) -> &Document {
@@ -266,8 +406,13 @@ impl Editor {
     /// that volume or pan, so that the drag is heard before it becomes an edit
     /// (ADR 20, ADR 21).
     pub fn heard(&self) -> Cow<'_, Project> {
+        self.heard_with(self.pending())
+    }
+
+    /// Like [`heard`](Self::heard), using an explicit pending preview command.
+    pub fn heard_with(&self, pending: Option<Command>) -> Cow<'_, Project> {
         let present = self.history().present();
-        let Some(command) = self.pending() else {
+        let Some(command) = pending else {
             return Cow::Borrowed(present);
         };
         match present.apply(self.history().next_clip_id(), command) {
@@ -313,30 +458,40 @@ impl Editor {
         }
     }
 
-    /// Applies the proposal of an agent that the window shows (ADR 35), and
-    /// returns whether the project changed. When `folder` no longer has what
-    /// the proposal refers to, it returns the problem.
-    pub fn apply_proposal(
+    /// Runs `apply` against the underlying [`Document`] without altering the
+    /// clip selection or scroll position (used when applying an agent proposal,
+    /// ADR 35). Clears `rejected` first, records any returned `EditError`, and
+    /// returns whether the edit count changed.
+    pub fn apply_document_batch<E>(
         &mut self,
-        proposals: &mut Proposals,
-        folder: &impl Folder,
-    ) -> Result<bool, String> {
+        apply: impl FnOnce(&mut Document) -> Result<(), Result<EditError, E>>,
+    ) -> Result<bool, E> {
         let edits = self.document.edits().len();
         self.rejected = None;
-        match proposals.apply(&mut self.document, folder) {
+        match apply(&mut self.document) {
             Ok(()) => {}
-            Err(ApplyError::Rejected(error)) => self.rejected = Some(error),
-            Err(ApplyError::Reference(problem)) => return Err(problem),
+            Err(Ok(error)) => self.rejected = Some(error),
+            Err(Err(problem)) => return Err(problem),
         }
         Ok(self.document.edits().len() != edits)
     }
 
+    /// Applies an edit directly to the document without changing selection or
+    /// scroll (used when syncing proposal edits from the runtime).
+    pub fn edit_preserving_view(&mut self, edit: Edit) -> bool {
+        self.rejected = self.document.edit(edit).err();
+        self.rejected.is_none()
+    }
+
     /// Handles `input` and returns whether the project changed.
     pub fn handle(&mut self, input: Input) -> bool {
-        match self.edit_for(input) {
-            Some(edit) => self.edit(edit),
-            None => false,
-        }
+        self.handle_edit(input).is_some()
+    }
+
+    /// Handles `input` and returns the accepted [`Edit`], if any.
+    pub fn handle_edit(&mut self, input: Input) -> Option<Edit> {
+        let edit = self.edit_for(input)?;
+        self.edit(edit).then_some(edit)
     }
 
     /// Makes `edit` and returns whether the project changed.
@@ -349,7 +504,7 @@ impl Editor {
                     self.selected = Some(next_clip_id);
                 }
                 // The lanes end at the new track, so it is in view.
-                Edit::Apply(Command::AddTrack) => self.scroll = f32::INFINITY,
+                Edit::Apply(Command::AddTrack) => self.scroll = Scroll::End,
                 _ => {}
             }
             true
@@ -443,7 +598,7 @@ impl Editor {
                         start,
                         pitch: pitch.into(),
                     })),
-                    // The controller opens its panel.
+                    // The feature/controller opens its panel.
                     Hit::Plugin { .. } | Hit::Nothing => None,
                 }
             }
@@ -571,7 +726,6 @@ fn round_nearest(tick: Tick, step: u64) -> Tick {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::file::Saved;
     use crate::layout::{
         HEADER_WIDTH, LANE_HEIGHT, ROLL_BEAT_WIDTH, ROW_HEIGHT, Rect, TIMELINE_TOP, lane_top,
         lanes_rect, master_rect, max_scroll, mute_rect, pan_rect, row_top, solo_rect, volume_rect,
@@ -622,61 +776,6 @@ mod tests {
         assert!(editor.edit(edit("set-plugin 0 clap a")));
         assert_eq!(editor.rejected(), None);
         assert_eq!(editor.document().save(), "add-track\nset-plugin 0 clap a\n");
-    }
-
-    #[test]
-    fn a_proposal_is_applied_only_while_the_project_is_as_it_was() {
-        let mut editor = Editor::default();
-        let mut proposals = Proposals::default();
-        let folder = Saved::default();
-        let lines = ["add-track".to_string(), "add-clip 0 0 3840".to_string()];
-        proposals
-            .propose(editor.document(), &folder, String::new(), &lines)
-            .unwrap();
-        assert_eq!(editor.apply_proposal(&mut proposals, &folder), Ok(true));
-        assert_eq!(editor.document().save(), "add-track\nadd-clip 0 0 3840\n");
-        assert_eq!(editor.rejected(), None);
-
-        proposals
-            .propose(editor.document(), &folder, String::new(), &lines[..1])
-            .unwrap();
-        editor.handle(Input::Key(Key::AddTrack));
-        // The new track made the proposal stale.
-        assert_eq!(editor.apply_proposal(&mut proposals, &folder), Ok(false));
-        assert_eq!(editor.history().present().track_count(), 2);
-    }
-
-    /// The project was never saved, so it may not refer to a state. The
-    /// problem is returned, and an earlier rejected edit is not shown with it.
-    #[test]
-    fn a_proposal_whose_references_are_wrong_is_not_applied() {
-        struct Right;
-        impl Folder for Right {
-            fn project(&self) -> Option<std::path::PathBuf> {
-                None
-            }
-
-            fn check(&self, _: &[pathos_core::Reference]) -> Result<(), String> {
-                Ok(())
-            }
-        }
-        let mut editor = Editor::default();
-        let mut proposals = Proposals::default();
-        let state = format!("set-plugin-state 0 {}", "a".repeat(64));
-        let lines = ["add-track", "set-plugin 0 clap synth", &state].map(String::from);
-        proposals
-            .propose(editor.document(), &Right, String::new(), &lines)
-            .unwrap();
-        editor.handle(Input::Key(Key::Redo));
-        assert_eq!(editor.rejected(), Some(EditError::NothingToRedo));
-        let problem = editor
-            .apply_proposal(&mut proposals, &Saved::default())
-            .unwrap_err();
-        assert!(problem.starts_with("save the project first"), "{problem}");
-        assert_eq!(editor.document(), &Document::default());
-        assert_eq!(editor.rejected(), None);
-        assert_eq!(editor.apply_proposal(&mut proposals, &Right), Ok(true));
-        assert_eq!(editor.document().edits().len(), 3);
     }
 
     fn drag(editor: &mut Editor, (x, y): (f32, f32), (to_x, to_y): (f32, f32)) {
@@ -1155,42 +1254,13 @@ mod tests {
     }
 
     #[test]
-    fn a_rejected_add_clip_does_not_select_a_clip_created_later_with_that_id() {
-        let mut editor = Editor::default();
-        editor.handle(Input::Key(Key::AddTrack));
-        // Place clip 0 at beat 4..8 and deselect it.
-        click(&mut editor, in_lane(0, 4.0), 2);
-        assert_eq!(editor.selected(), Some(0));
-        click(&mut editor, in_lane(0, 0.5), 1);
-        assert_eq!(editor.selected(), None);
-
-        // Double-click at beat 2: AddClip (beat 2..6) overlaps clip 0 and is rejected.
-        // Next clip id is 1, which must not be stored as selected.
-        assert!(!editor.handle(Input::Down {
-            x: in_lane(0, 2.0).0,
-            y: in_lane(0, 2.0).1,
-            clicks: 2,
-        }));
-        assert_eq!(editor.rejected(), Some(EditError::Overlap));
-        assert_eq!(editor.selected(), None);
-
-        // An agent proposal creates clip 1 elsewhere; it must not become selected.
-        let mut proposals = Proposals::default();
-        let lines = ["add-clip 0 7680 3840".to_string()];
-        proposals
-            .propose(
-                editor.document(),
-                &Saved::default(),
-                "second clip".into(),
-                &lines,
-            )
-            .unwrap();
-        assert_eq!(
-            editor.apply_proposal(&mut proposals, &Saved::default()),
-            Ok(true)
-        );
-        assert_eq!(editor.history().present().clips().len(), 2);
-        assert_eq!(editor.selected(), None);
+    fn editor_round_trips_through_json_even_when_scrolled_to_end() {
+        let mut editor = with_tracks(10);
+        editor.handle(Input::Key(Key::Redo));
+        assert_eq!(editor.rejected(), Some(EditError::NothingToRedo));
+        let json = serde_json::to_string(&editor).unwrap();
+        let restored: Editor = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored, editor);
     }
 
     /// A drag across the slider moves a value through its whole range, from

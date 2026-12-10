@@ -158,7 +158,7 @@ dsp pathos-dsp crates/pathos-dsp
 assets pathos-assets crates/pathos-assets
 folder pathos-folder crates/pathos-folder
 agent pathos-agent crates/pathos-agent
-editor pathos src/editor.rs
+window pathos-window crates/pathos-window
 measure pathos-measure crates/pathos-measure
 render pathos-render crates/pathos-render
 plugin-ipc pathos-plugin-ipc crates/pathos-plugin-ipc
