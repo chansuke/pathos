@@ -22,7 +22,7 @@ env:
     assets crates/pathos-assets
     folder crates/pathos-folder
     agent crates/pathos-agent
-    editor src/editor.rs
+    window crates/pathos-window
     measure crates/pathos-measure
     render crates/pathos-render
     plugin-ipc crates/pathos-plugin-ipc
@@ -94,7 +94,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           if [ "$EVENT" != pull_request ]; then
-            printf '%s\n' core agent editor > "$RUNNER_TEMP/packages.txt"
+            printf '%s\n' core agent window > "$RUNNER_TEMP/packages.txt"
             exit 0
           fi
           : > "$RUNNER_TEMP/packages.txt"
@@ -120,10 +120,7 @@ jobs:
               assets) package=pathos-assets ;;
               folder) package=pathos-folder ;;
               agent) package=pathos-agent ;;
-              editor)
-                package=pathos
-                args=(-f src/editor.rs)
-                ;;
+              window) package=pathos-window ;;
               measure) package=pathos-measure ;;
               render) package=pathos-render ;;
               # Its tests play live plugins through a host in memory, so

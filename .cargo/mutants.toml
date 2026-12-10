@@ -43,4 +43,12 @@ exclude_re = [
     "replace Channel::wait_after -> Result<\\(\\), ChannelError> with Ok",
     "replace set_nonblocking -> io::Result<\\(\\)> with Ok",
     "replace Process::pid -> Option<Pid> with None",
+    # The binary search of `tick_at` narrows `low..high` until they meet.
+    # These mutants of its bounds and its middle can leave the range as it
+    # is, so the loop never ends and only the time limit stops it. Its tests
+    # check every other mutant against `sample_of`.
+    'replace < with <= in tick_at$',
+    'replace \+ with \* in tick_at$',
+    'replace - with \+ in tick_at$',
+    'replace - with / in tick_at$',
 ]

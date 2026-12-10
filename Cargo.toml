@@ -8,6 +8,10 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+# Serves the window's Silon store over loopback HTTP for agents and inspector-app.
+introspect = ["silon-gpui/introspect", "dep:silon-introspect"]
+
 [dependencies]
 futures = { version = "0.3", default-features = false, features = ["std"] }
 gpui = "0.2.2"
@@ -19,6 +23,12 @@ pathos-live = { path = "crates/pathos-live", version = "0.1.0" }
 pathos-playback = { path = "crates/pathos-playback", version = "0.1.0" }
 pathos-plugins = { path = "crates/pathos-plugins", version = "0.1.0" }
 pathos-render = { path = "crates/pathos-render", version = "0.1.0" }
+pathos-window = { path = "crates/pathos-window", version = "0.1.0" }
+silon-core = "0.1.1"
+silon-gpui = "0.1.1"
+silon-introspect = { version = "0.1.1", optional = true }
+silon-ui = "0.1.1"
+smol = "2"
 
 [dev-dependencies]
 # The tests of the live plugins give playback a link to no host.
@@ -48,6 +58,7 @@ members = [
     "crates/pathos-reaper",
     "crates/pathos-render",
     "crates/pathos-test-plugin",
+    "crates/pathos-window",
 ]
 
 [workspace.package]

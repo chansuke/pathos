@@ -57,6 +57,11 @@ const CRATES: &[(&str, &[&str])] = &[
         "pathos-agent",
         &["pathos-core", "pathos-folder", "pathos-measure"],
     ),
+    // Pure Silon Feature for the window: no gpui, no tokio, no IO.
+    (
+        "pathos-window",
+        &["pathos-core", "pathos-live", "pathos-render"],
+    ),
     (
         "pathos",
         &[
@@ -68,8 +73,19 @@ const CRATES: &[(&str, &[&str])] = &[
             "pathos-playback",
             "pathos-plugins",
             "pathos-render",
+            "pathos-window",
         ],
     ),
+];
+
+/// Crates that `pathos-window` must never depend on (Silon `<app>-core` rule:
+/// pure TEA state and update without gpui or tokio).
+const WINDOW_FORBIDDEN: &[&str] = &[
+    "gpui",
+    "silon-gpui",
+    "silon-ui",
+    "silon-introspect",
+    "tokio",
 ];
 
 /// The crates that may depend on each crate that binds a plugin format, also
@@ -95,20 +111,20 @@ const PLUGIN_WINDOWS: &[&str] = &["pathos-plugin-host", "pathos-test-plugin"];
 /// `main.rs` is above all of them.
 const LAYERS: &[&[&str]] = &[
     // Plain Rust, with no window: their tests run without one.
-    &["file", "layout", "live", "meter", "readout"],
-    &["editor", "theme"],
-    &["controller"],
-    // The views that gpui draws.
-    &["agent", "plugin_panel"],
+    &["file", "live"],
+    &["controller", "theme"],
+    // The Silon runner and the views that gpui draws.
+    &["agent", "plugin_panel", "runner"],
+    &["view"],
 ];
 
-/// The modules that draw with gpui. The others are plain Rust, so their
-/// tests need no window.
-const VIEWS: &[&str] = &["agent", "plugin_panel", "theme"];
+/// The modules that use gpui. The others are plain Rust, so their tests need
+/// no window.
+const VIEWS: &[&str] = &["agent", "plugin_panel", "runner", "theme", "view"];
 
-/// Uses of `main.rs` from a module that are allowed: the window's view,
-/// whose `Context` a view of a part of the window draws in.
-const ROOT_ITEMS: &[(&str, &str)] = &[("agent", "Pathos"), ("plugin_panel", "Pathos")];
+/// Uses of `main.rs` from a module that are allowed: none, since views
+/// dispatch actions via Silon's `Dispatcher`.
+const ROOT_ITEMS: &[(&str, &str)] = &[];
 
 #[test]
 fn crates_depend_only_on_the_crates_below_them() {
@@ -152,6 +168,12 @@ fn crates_depend_only_on_the_crates_below_them() {
                 problems.push(format!(
                     "{name} depends on {to}, a window system. Only pathos-plugin-host opens a plugin's window, in its \
                      own process (ADR 41), and gpui draws the app's: ask the host through pathos-plugin-ipc"
+                ));
+            }
+            if name == "pathos-window" && WINDOW_FORBIDDEN.contains(&to) {
+                problems.push(format!(
+                    "pathos-window depends on {to}. pathos-window is a pure Silon Feature crate: \
+                     keep gpui, silon-gpui, silon-ui, silon-introspect and tokio in the root pathos crate"
                 ));
             }
             if dependency["kind"].as_str() == Some("dev") {
@@ -201,18 +223,15 @@ fn the_check_reports_uses_of_higher_layers_and_gpui_and_ignores_tests() {
     let write = |name: &str, text: &str| std::fs::write(src.join(name), text).unwrap();
     write(
         "main.rs",
-        "mod agent;\nmod editor;\nmod file;\nmod layout;\nmod meter;\nmod readout;\nstruct Pathos;\nconst TEXT: u32 = 0;\n",
+        "mod agent;\nmod controller;\nmod file;\nmod live;\nmod theme;\nconst TEXT: u32 = 0;\n",
     );
+    write("agent.rs", "use crate::TEXT;\nuse crate::theme::MONO;\n");
     write(
-        "agent.rs",
-        "use crate::{Pathos, TEXT};\nuse crate::layout::Rect;\n",
+        "file.rs",
+        "pub struct Saved;\nfn up() { crate::controller::Controller::default(); }\n#[cfg(test)]\nmod tests { use crate::agent::Card; }\n",
     );
-    write(
-        "layout.rs",
-        "pub struct Rect;\nfn up() { crate::editor::Editor::new(); }\n#[cfg(test)]\nmod tests { use crate::agent::Card; }\n",
-    );
-    write("editor.rs", "use gpui::Div;\n");
-    for name in ["file.rs", "meter.rs", "readout.rs"] {
+    write("controller.rs", "use gpui::Div;\n");
+    for name in ["live.rs", "theme.rs"] {
         write(name, "");
     }
     let (unknown, violations) = check(&src);
@@ -224,7 +243,11 @@ fn the_check_reports_uses_of_higher_layers_and_gpui_and_ignores_tests() {
         .collect();
     assert_eq!(
         found,
-        BTreeSet::from([("agent", "TEXT"), ("layout", "editor"), ("editor", "gpui")]),
+        BTreeSet::from([
+            ("agent", "TEXT"),
+            ("file", "controller"),
+            ("controller", "gpui"),
+        ]),
     );
 }
 

@@ -1,7 +1,9 @@
-//! The colors and the font of the window, and the key caps that the footer,
-//! the toggles and the proposals of agents share.
+//! The colors and the font of the window, bridged into [`silon_ui::Theme`],
+//! and the key caps that the footer, the toggles and the proposals of agents
+//! share.
 
-use gpui::{Div, div, prelude::*, px, rgb};
+use gpui::{App, Div, div, prelude::*, px, rgb};
+use silon_ui::{Colors, Theme};
 
 pub const BACKGROUND: u32 = 0x131518;
 /// The ground of the track headers.
@@ -46,16 +48,41 @@ pub const METER_HIGH: u32 = 0xe2b54a;
 /// (ADR 31).
 pub const MONO: &str = "JetBrains Mono";
 
+/// Builds the [`silon_ui::Theme`] matching pathos's dark palette and bundled
+/// monospace font (ADR 26 to ADR 31).
+pub fn pathos_theme() -> Theme {
+    let mut theme = Theme::dark();
+    theme.colors = Colors {
+        background: rgb(BACKGROUND).into(),
+        surface: rgb(PANEL).into(),
+        border: rgb(GRID).into(),
+        text: rgb(TEXT).into(),
+        text_muted: rgb(SUBTLE_TEXT).into(),
+        neutral: rgb(CONTROL).into(),
+        neutral_hover: rgb(CONTROL_BORDER).into(),
+        accent: rgb(ACCENT).into(),
+        accent_hover: rgb(ACCENT).into(),
+        selection: rgb(SELECTION).into(),
+        on_accent: rgb(BACKGROUND).into(),
+        success: rgb(SOLOED).into(),
+        danger: rgb(ERROR).into(),
+        danger_hover: rgb(ERROR).into(),
+    };
+    theme.font_mono = MONO.into();
+    theme
+}
+
 /// A key as the footer and the toggles show it.
-pub fn key_cap(key: &'static str) -> Div {
+pub fn key_cap(key: &'static str, cx: &App) -> Div {
+    let theme = Theme::of(cx);
     div()
         .px(px(5.0))
-        .rounded(px(4.0))
+        .rounded(theme.radius_sm)
         .border_1()
         .border_b_2()
         .border_color(rgb(CONTROL_BORDER))
-        .bg(rgb(CONTROL))
-        .font_family(MONO)
+        .bg(theme.colors.neutral)
+        .font_family(theme.font_mono.clone())
         .text_size(px(11.0))
         .text_color(rgb(SOFT_TEXT))
         .child(key)

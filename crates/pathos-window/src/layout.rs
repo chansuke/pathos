@@ -6,6 +6,8 @@ use std::num::NonZeroU32;
 use std::ops::Range;
 
 use pathos_core::{Clip, MAX_TICK, Note, PPQ, Project, Tick};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 
 /// The height of the bar at the top of the window, which holds the transport
 /// and the master volume (ADR 27).
@@ -122,7 +124,7 @@ pub enum Hit {
 }
 
 /// A volume the window can change: a track's, or the master volume (ADR 24).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum Fader {
     Track(u64),
     Master,
@@ -635,7 +637,11 @@ mod tests {
             assert_eq!((plugin.y, plugin.height), (name.y, name.height));
             // The name keeps the width of three digits.
             assert!(name.width >= 34.0 && name.x + name.width <= plugin.x);
-            assert!(plugin.x + plugin.width <= mute_rect(track).x);
+            assert_eq!(
+                plugin.x + plugin.width + 6.0,
+                mute_rect(track).x,
+                "the plugin beside the buttons"
+            );
             let [name, mute, solo, pan, rect] = [
                 name_rect(track),
                 mute_rect(track),
