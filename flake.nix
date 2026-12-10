@@ -5,6 +5,11 @@
     nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
     # REAPER 7.83 crashes when it renders a project; 7.86 does not (ADR 33).
     nixpkgs-reaper.url = "github:nixos/nixpkgs/nixpkgs-unstable";
+    # Outside NixOS, the Vulkan loader from Nix finds no driver of the host.
+    # nixGL wraps a program with the host's NVIDIA driver (see cargoRunner).
+    # It keeps its own nixpkgs: the NVIDIA driver of nixos-unstable no longer
+    # takes the arguments nixGL builds it with.
+    nixgl.url = "github:nix-community/nixGL";
   };
 
   outputs =
@@ -12,6 +17,7 @@
       self,
       nixpkgs,
       nixpkgs-reaper,
+      nixgl,
     }:
     let
       systems = [
@@ -52,6 +58,41 @@
             "${pkgs.alsa-plugins}/lib/alsa-lib"
           ];
         };
+
+      # Cargo runs each program through this, so that `cargo run` inside
+      # `nix develop` finds a GPU. On a host that is not NixOS but has an
+      # NVIDIA driver, it runs the program through nixGL, which it builds once
+      # for the driver's version into ~/.cache/pathos. Anywhere else it runs
+      # the program as is. The driver is unfree, and only it is allowed there.
+      cargoRunner =
+        pkgs:
+        let
+          nvidiaVulkan = pkgs.writeText "pathos-nvidia-vulkan.nix" ''
+            version:
+            (import ${nixgl}/default.nix {
+              pkgs = import ${nixgl.inputs.nixpkgs} {
+                system = "${pkgs.stdenv.hostPlatform.system}";
+                config.allowUnfreePredicate =
+                  package: (import ${nixgl.inputs.nixpkgs}/lib).getName package == "nvidia";
+              };
+              enable32bits = false;
+              nvidiaVersion = version;
+            }).nixVulkanNvidia
+          '';
+        in
+        pkgs.writeShellScript "pathos-cargo-runner" ''
+          if [ -e /run/opengl-driver ] || [ ! -r /proc/driver/nvidia/version ]; then
+            exec "$@"
+          fi
+          version=$(${pkgs.gnused}/bin/sed -n 's/.*Kernel Module  *\([0-9.]*\) .*/\1/p' /proc/driver/nvidia/version)
+          link="''${XDG_CACHE_HOME:-$HOME/.cache}/pathos/nvidia-vulkan-$version"
+          if [ ! -e "$link" ]; then
+            echo "pathos: building nixGL for the NVIDIA driver $version, once" >&2
+            mkdir -p "$(dirname "$link")"
+            nix build --impure --out-link "$link" --expr "import ${nvidiaVulkan} \"$version\"" || exit
+          fi
+          exec "$link"/bin/nixVulkanNvidia-* "$@"
+        '';
     in
     {
       packages = forAllSystems (
@@ -149,6 +190,7 @@
               # var would be merged with them.
               "CARGO_TARGET_${cargoTarget}_LINKER" = "cc";
               RUSTFLAGS = "-C link-arg=-fuse-ld=mold";
+              "CARGO_TARGET_${cargoTarget}_RUNNER" = cargoRunner pkgs;
             }
           );
         in
