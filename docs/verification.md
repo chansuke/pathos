@@ -8,7 +8,7 @@ lists the items below that the change triggers.
 | Mode | What it runs |
 |---|---|
 | `scripts/verify quick [--staged]` | `cargo fmt`, `cargo clippy`, `cargo deny`, the tests of every crate but the core, and `scripts/check-escape-hatches.sh` on the lines added since `origin/main` (or staged lines with `--staged`); the pre-commit hook runs `scripts/verify quick --staged` |
-| `scripts/verify` | `quick`, then `lake -d spec build`, the audit of `spec/theorems.txt` and `spec/definitions.txt`, `cargo test -p pathos-core` (which defaults to `PROPTEST_CASES=2000` locally; CI's Spec workflow runs with `PROPTEST_CASES=10000`), the check that new proptest seeds are committed, the loom tests and the ADR index |
+| `scripts/verify` | `quick`, then `lake -d spec build`, the audit of `spec/theorems.txt` and `spec/definitions.txt`, the window close-policy fixture, `cargo test -p pathos-core` (which defaults to `PROPTEST_CASES=2000` locally; CI's Spec workflow runs with `PROPTEST_CASES=10000`), the check that new proptest seeds are committed, the loom tests and the ADR index |
 | `scripts/verify mutants` | `cargo mutants` on the lines of `crates/pathos-core`, `crates/pathos-dsp`, `crates/pathos-assets`, `crates/pathos-folder`, `crates/pathos-agent`, `crates/pathos-window`, `crates/pathos-measure`, `crates/pathos-render`, `crates/pathos-plugin-ipc`, `crates/pathos-plugins`, `crates/pathos-playback`, `crates/pathos-live`, `src/live.rs` and `src/controller.rs` changed since the merge-base with `origin/main`, as CI does for a pull request (weekly CI mutates `pathos-core`, `pathos-agent` and `pathos-window` in full; CI splits the mutants into shards with `--shard`; ADR 13) |
 | `scripts/verify tla` | TLC on each specification in `tla/` (ADR 17) |
 | `scripts/verify kani [--harness NAME]` | the Kani harnesses of the core, or one of them, plus the cover-property check (`scripts/check-kani-covers.sh`, ADR 11); run it outside `nix develop` |
@@ -30,6 +30,12 @@ applies. Cite the ADR or the commits behind it. Remove an item when a test,
 a lint or a CI step now catches the mistake on its own.
 
 ## Items
+
+### Window protocol and replay
+
+- Paths: `crates/pathos-window/src/*`, `src/runner.rs`, `spec/WindowProtocol.lean`, `spec/window-close.txt`
+- Check: Review the action/effect protocol, snapshot ordering assumptions, close authorization and replay compatibility in [window verification](window-verification.md). In the dev shell run `lean --run spec/WindowProtocol.lean` and compare its output with `spec/window-close.txt`, then run `cargo test --locked -p pathos-window invariants::`. The standalone window projection is not included in the core model's audit; changes to its statements and fixture need explicit human review.
+- Basis: ADR 19, ADR 42.
 
 ### The model changes first
 

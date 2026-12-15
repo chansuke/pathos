@@ -14,6 +14,9 @@ pub mod routing;
 pub mod saved;
 pub mod view_model;
 
+#[cfg(test)]
+mod invariants;
+
 use std::ops::Range;
 use std::path::PathBuf;
 
@@ -182,6 +185,21 @@ impl WindowState {
         route_key(key, secondary, shift, has_proposal)
     }
 
+    fn may_open(&mut self) -> bool {
+        if self.needs_close_confirmation()
+            || self.closing_after_save
+            || self.asking_to_close
+            || self.saving_live.is_some()
+        {
+            self.notice = Some(Notice::Failed(
+                "there are unsaved changes or a save in progress; save them first".into(),
+            ));
+            false
+        } else {
+            true
+        }
+    }
+
     fn start_save(&mut self, choose: bool) -> Command<WindowEffect> {
         if let (Some(path), false) = (self.saved.path(), choose) {
             return Command::perform(WindowEffect::SaveTo(path.to_path_buf()));
@@ -280,9 +298,12 @@ impl WindowState {
             self.saving_live = None;
         }
 
-        if self.closing_after_save && !sync.saving_live && sync.save_completed {
+        if self.closing_after_save
+            && !sync.saving_live
+            && (sync.save_completed || sync.save_failed)
+        {
             self.closing_after_save = false;
-            if !self.needs_close_confirmation() {
+            if sync.save_completed && !sync.save_failed && !self.needs_close_confirmation() {
                 return Command::perform(WindowEffect::CloseWindow);
             }
         }
@@ -375,8 +396,15 @@ pub enum WindowAction {
         number: u64,
     },
     LivePollDue,
+    /// Legacy uncorrelated timer actions remain readable in recorded histories.
     SaveWaitTick,
     SaveWaitTimeout,
+    SaveWaitTickFor {
+        generation: u64,
+    },
+    SaveWaitTimeoutFor {
+        generation: u64,
+    },
     FrameTick,
     FrameSynced {
         frame: u64,
@@ -418,6 +446,8 @@ pub enum WindowEffect {
         name: String,
     },
     CloseWindow,
+    /// Close despite unsaved changes, authorized by the active close prompt.
+    DiscardAndClose,
     ApplyProposal,
     DismissProposal,
     AnswerAgentCall {
@@ -492,7 +522,9 @@ impl Feature for PathosWindow {
                 match mapped {
                     KeyAction::ApplyProposal => Command::perform(WindowEffect::ApplyProposal),
                     KeyAction::DismissProposal => Command::perform(WindowEffect::DismissProposal),
-                    KeyAction::Save { choose } => state.start_save(choose),
+                    KeyAction::Save { choose } => {
+                        Self::update(state, WindowAction::Save { choose })
+                    }
                     KeyAction::Open => Self::update(state, WindowAction::Open),
                     KeyAction::PlayOrStop => Command::perform(WindowEffect::PlayOrStop),
                     KeyAction::Rewind => Command::perform(WindowEffect::Rewind),
@@ -589,7 +621,14 @@ impl Feature for PathosWindow {
             }
             WindowAction::ApplyProposal => Command::perform(WindowEffect::ApplyProposal),
             WindowAction::DismissProposal => Command::perform(WindowEffect::DismissProposal),
-            WindowAction::Save { choose } => state.start_save(choose),
+            WindowAction::Save { choose } => {
+                if state.closing_after_save || state.asking_to_close || state.saving_live.is_some()
+                {
+                    Command::none()
+                } else {
+                    state.start_save(choose)
+                }
+            }
             WindowAction::SavePathChosen(Some(path)) => {
                 Command::perform(WindowEffect::SaveTo(path))
             }
@@ -603,30 +642,38 @@ impl Feature for PathosWindow {
                 Command::none()
             }
             WindowAction::Open => {
-                if state.needs_close_confirmation() {
-                    state.notice = Some(Notice::Failed(
-                        "there are unsaved changes; save them first".into(),
-                    ));
-                    Command::none()
-                } else {
+                if state.may_open() {
                     Command::perform(WindowEffect::PromptOpenPath)
+                } else {
+                    Command::none()
                 }
             }
             WindowAction::OpenPathChosen(Some(path)) => {
-                Command::perform(WindowEffect::OpenPath(path))
+                if state.may_open() {
+                    Command::perform(WindowEffect::OpenPath(path))
+                } else {
+                    Command::none()
+                }
             }
             WindowAction::OpenPathChosen(None) => Command::none(),
             WindowAction::OpenPromptFailed(error) => {
                 state.notice = Some(Notice::Failed(format!("cannot ask for a file: {error}")));
                 Command::none()
             }
-            WindowAction::OpenCliPath(path) => Command::perform(WindowEffect::OpenCliPath(path)),
+            WindowAction::OpenCliPath(path) => {
+                if state.may_open() {
+                    Command::perform(WindowEffect::OpenCliPath(path))
+                } else {
+                    Command::none()
+                }
+            }
             WindowAction::CloseRequested => {
+                if state.asking_to_close || state.closing_after_save || state.saving_live.is_some()
+                {
+                    return Command::none();
+                }
                 if !state.needs_close_confirmation() {
                     return Command::perform(WindowEffect::CloseWindow);
-                }
-                if state.asking_to_close {
-                    return Command::none();
                 }
                 state.asking_to_close = true;
                 Command::perform(WindowEffect::PromptClose {
@@ -634,15 +681,22 @@ impl Feature for PathosWindow {
                 })
             }
             WindowAction::CloseChoice(choice) => {
+                if !state.asking_to_close {
+                    return Command::none();
+                }
                 state.asking_to_close = false;
                 match choice {
                     CloseChoice::Save => {
                         state.closing_after_save = true;
-                        state.start_save(false)
+                        if state.saving_live.is_some() {
+                            Command::none()
+                        } else {
+                            state.start_save(false)
+                        }
                     }
                     CloseChoice::Discard => {
                         state.closing_after_save = false;
-                        Command::perform(WindowEffect::CloseWindow)
+                        Command::perform(WindowEffect::DiscardAndClose)
                     }
                     CloseChoice::Cancel => {
                         state.closing_after_save = false;
@@ -719,8 +773,21 @@ impl Feature for PathosWindow {
                 Command::perform(WindowEffect::FinishJob { number })
             }
             WindowAction::LivePollDue => Command::perform(WindowEffect::PollLive),
-            WindowAction::SaveWaitTick => Command::perform(WindowEffect::CheckSaveWait),
-            WindowAction::SaveWaitTimeout => Command::perform(WindowEffect::FinishSave),
+            WindowAction::SaveWaitTick | WindowAction::SaveWaitTimeout => Command::none(),
+            WindowAction::SaveWaitTickFor { generation } => {
+                if state.saving_live == Some(generation) {
+                    Command::perform(WindowEffect::CheckSaveWait)
+                } else {
+                    Command::none()
+                }
+            }
+            WindowAction::SaveWaitTimeoutFor { generation } => {
+                if state.saving_live == Some(generation) {
+                    Command::perform(WindowEffect::FinishSave)
+                } else {
+                    Command::none()
+                }
+            }
             WindowAction::FrameTick => Command::perform(WindowEffect::PollFrame),
             WindowAction::FrameSynced {
                 frame,

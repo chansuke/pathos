@@ -1042,9 +1042,8 @@ impl Controller {
 
     /// Checks whether opening another file is allowed; if there are unsaved
     /// changes, records a failure notice and returns `false`.
-    #[cfg(test)]
     pub fn can_open(&mut self) -> bool {
-        if self.needs_close_confirmation() {
+        if self.needs_close_confirmation() || self.saving_live() {
             self.notice = Some(Notice::Failed(
                 "there are unsaved changes; save them first".into(),
             ));

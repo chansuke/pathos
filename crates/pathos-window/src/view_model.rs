@@ -194,6 +194,9 @@ pub struct RuntimeSync {
     pub saving_live: bool,
     /// Whether a completed save finished with nothing left unsaved (used by close-after-save).
     pub save_completed: bool,
+    /// A terminal save failure (including live changes left unsaved).
+    #[serde(default)]
+    pub save_failed: bool,
 }
 
 #[cfg(test)]
