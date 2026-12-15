@@ -83,6 +83,11 @@ jobs:
             echo "::warning file=spec/definitions.txt::$name changed; the model's definitions need human review"
             echo "- \`$name\`" >> "$GITHUB_STEP_SUMMARY"
           done
+      - name: Check the window close policy against the model
+        run: |
+          nix develop -c lean --run spec/WindowProtocol.lean > "$RUNNER_TEMP/window-close.txt"
+          diff -u spec/window-close.txt "$RUNNER_TEMP/window-close.txt"
+          nix develop -c cargo test --locked -p pathos-window invariants::
       - name: Check the Rust core against the model
         env:
           PROPTEST_CASES: 10000

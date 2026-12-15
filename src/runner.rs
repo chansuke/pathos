@@ -187,6 +187,7 @@ impl Runtime {
             audio: self.audio_snapshot(),
             saving_live: self.controller.saving_live(),
             save_completed: false,
+            save_failed: false,
         }
     }
 }
@@ -315,9 +316,16 @@ impl AppEffectRunner<PathosWindow> for PathosRunner {
             }
             WindowEffect::SaveTo(path) => {
                 let mut rt = self.runtime.borrow_mut();
+                if rt.controller.saving_live() {
+                    let sync = rt.sync();
+                    return ready(Some(WindowAction::RuntimeSynced(Box::new(sync))));
+                }
                 let saved = rt.controller.save_to(path);
                 let mut sync = rt.sync();
-                sync.save_completed = saved && !rt.controller.saving_live();
+                sync.save_completed = saved
+                    && !rt.controller.saving_live()
+                    && !rt.controller.needs_close_confirmation();
+                sync.save_failed = !saved || (!sync.saving_live && !sync.save_completed);
                 ready(Some(WindowAction::RuntimeSynced(Box::new(sync))))
             }
             WindowEffect::CheckSaveWait => {
@@ -326,17 +334,19 @@ impl AppEffectRunner<PathosWindow> for PathosRunner {
                     ready(None)
                 } else {
                     let mut sync = rt.sync();
-                    sync.save_completed = true;
+                    sync.save_completed = !rt.controller.needs_close_confirmation();
+                    sync.save_failed = !sync.save_completed;
                     ready(Some(WindowAction::RuntimeSynced(Box::new(sync))))
                 }
             }
             WindowEffect::FinishSave => {
                 let mut rt = self.runtime.borrow_mut();
                 let before = rt.controller.editor.document().edits().len();
-                let _ = rt.controller.finish_save();
+                let saved = rt.controller.finish_save();
                 let mut sync = rt.sync();
                 sync.applied_edits = rt.controller.edits_since(before);
-                sync.save_completed = true;
+                sync.save_completed = saved;
+                sync.save_failed = !saved;
                 ready(Some(WindowAction::RuntimeSynced(Box::new(sync))))
             }
             WindowEffect::PromptOpenPath => {
@@ -358,7 +368,7 @@ impl AppEffectRunner<PathosWindow> for PathosRunner {
             }
             WindowEffect::OpenPath(path) => {
                 let mut rt = self.runtime.borrow_mut();
-                let opened = rt.controller.open_path(path);
+                let opened = rt.controller.can_open() && rt.controller.open_path(path);
                 if opened {
                     rt.reset_transport_and_publish();
                 }
@@ -372,7 +382,7 @@ impl AppEffectRunner<PathosWindow> for PathosRunner {
             }
             WindowEffect::OpenCliPath(path) => {
                 let mut rt = self.runtime.borrow_mut();
-                let opened = rt.controller.open_cli_path(path);
+                let opened = rt.controller.can_open() && rt.controller.open_cli_path(path);
                 if opened {
                     rt.reset_transport_and_publish();
                 }
@@ -410,7 +420,14 @@ impl AppEffectRunner<PathosWindow> for PathosRunner {
                     Err(_) => ready(Some(WindowAction::CloseChoice(CloseChoice::Cancel))),
                 }
             }
-            WindowEffect::CloseWindow => {
+            effect @ (WindowEffect::CloseWindow | WindowEffect::DiscardAndClose) => {
+                if matches!(effect, WindowEffect::CloseWindow) {
+                    let mut rt = self.runtime.borrow_mut();
+                    if rt.controller.needs_close_confirmation() || rt.controller.saving_live() {
+                        let sync = rt.sync();
+                        return ready(Some(WindowAction::RuntimeSynced(Box::new(sync))));
+                    }
+                }
                 let handle = *self.runtime.borrow().window.borrow();
                 if let Some(handle) = handle {
                     let _ = handle.update(cx, |_, window, _| window.remove_window());
@@ -566,7 +583,10 @@ impl AppEffectRunner<PathosWindow> for PathosRunner {
                 rt.changed(any_changed);
                 let mut sync = rt.sync();
                 sync.applied_edits = rt.controller.edits_since(before);
-                sync.save_completed = was_saving && !rt.controller.saving_live();
+                if was_saving && !rt.controller.saving_live() {
+                    sync.save_completed = !rt.controller.needs_close_confirmation();
+                    sync.save_failed = !sync.save_completed;
+                }
                 ready(Some(WindowAction::RuntimeSynced(Box::new(sync))))
             }
             WindowEffect::DrainJobNews => {
@@ -707,7 +727,7 @@ impl AppEffectRunner<PathosWindow> for PathosRunner {
                     WindowAction::LivePollDue
                 }))
             }
-            WindowSubscription::SaveWait { .. } => {
+            WindowSubscription::SaveWait { generation } => {
                 let ticks = (LIVE_SAVE.as_millis() / CHECK_SAVE.as_millis()) as usize;
                 let stream = futures::stream::unfold(0_usize, move |step| async move {
                     if step >= ticks {
@@ -716,9 +736,9 @@ impl AppEffectRunner<PathosWindow> for PathosRunner {
                     smol::Timer::after(CHECK_SAVE).await;
                     let next = step + 1;
                     let action = if next >= ticks {
-                        WindowAction::SaveWaitTimeout
+                        WindowAction::SaveWaitTimeoutFor { generation }
                     } else {
-                        WindowAction::SaveWaitTick
+                        WindowAction::SaveWaitTickFor { generation }
                     };
                     Some((action, next))
                 });

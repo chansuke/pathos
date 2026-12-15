@@ -207,12 +207,19 @@ quick() {
   fi
 }
 
+window_protocol() {
+  lean --run spec/WindowProtocol.lean > "$out/window-close.txt" &&
+    diff -u spec/window-close.txt "$out/window-close.txt"
+}
+
 check() {
   quick
   step lean "fix the Lean error in the log; the model comes first (ADR 3)" \
     lake -d spec build
   step audit "regenerate the lists with (cd spec && lake env lean --run Audit.lean) and commit them (ADR 9, ADR 12)" \
     audit
+  step window-protocol "review the window model and regenerate spec/window-close.txt with lean --run spec/WindowProtocol.lean" \
+    window_protocol
   step core "the Rust core is wrong unless the model was meant to change; fix the core, not the model or the generators (ADR 3, ADR 4)" \
     cargo test --locked -p pathos-core
   step regressions "commit the new seeds in the *.proptest-regressions files the log lists" \
